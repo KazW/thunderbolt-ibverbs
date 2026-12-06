@@ -262,6 +262,11 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 			    rail->rail_id != remote->rail_id)
 				continue;
 
+			if (!!(remote->path_flags & TBV_NATIVE_WIRE_PATH_E2E) !=
+			    rail->path.cfg.e2e)
+				pr_warn_ratelimited("native rail %u: E2E mismatch (local %u, remote %u); data path will lose frames\n",
+						    rail->rail_id, rail->path.cfg.e2e,
+						    !!(remote->path_flags & TBV_NATIVE_WIRE_PATH_E2E));
 			rail->native_negotiated = true;
 			rail->remote_rail_id = remote->rail_id;
 			rail->remote_transmit_path = remote->transmit_path;
