@@ -83,12 +83,16 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		seq_printf(s, "peer %u backend=native rails=%u native_qp_rr_rail_id=%u domain=%d remote_host=%16phN\n",
+		seq_printf(s, "peer %u backend=native rails=%u native_qp_rr_rail_id=%u domain=%d remote_host=%16phN host_info=%s remote_gids=%u\n",
 			   peer->peer_id,
 			   peer->nr_rails, peer->native_qp_rr_rail_id,
 			   peer->xd && peer->xd->tb ? peer->xd->tb->index : -1,
 			   peer->remote_host_known ? peer->remote_host_id :
-			   (const u8[16]){ 0 });
+			   (const u8[16]){ 0 },
+			   peer->host_info == TBV_HOST_INFO_KNOWN ? "known" :
+			   peer->host_info == TBV_HOST_INFO_UNSUPPORTED ?
+			   "unsupported" : "unknown",
+			   peer->remote_gid_count);
 		tbv_control_debugfs_show(s, peer);
 
 		list_for_each_entry(rail, &peer->rails, node) {

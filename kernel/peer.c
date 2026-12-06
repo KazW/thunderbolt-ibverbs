@@ -105,6 +105,7 @@ void tbv_peer_put(struct tbv_state *state, struct tbv_peer *peer)
 
 	pr_info("peer %u destroyed backend=native\n", peer->peer_id);
 	ida_destroy(&peer->rail_ids);
+	kfree(peer->remote_gids);
 	tbv_control_destroy(peer);
 	tb_xdomain_put(peer->xd);
 	kfree(peer);
@@ -216,6 +217,8 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 	 */
 	tbv_dmabuf_disconnect(rail);
 	tbv_ibdev_rail_event(peer->state, rail, false);
+	/* QPs of other devices routed to this rail hold refs too. */
+	tbv_ibdev_release_rail_qps(peer->state, rail);
 
 	tbv_native_control_cancel_rail(rail);
 	tbv_rail_put(rail);

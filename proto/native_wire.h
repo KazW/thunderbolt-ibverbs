@@ -24,8 +24,10 @@ typedef uint64_t tbv_wire_u64;
 
 #define TBV_NATIVE_WIRE_MAGIC		0x31564254u /* "TBV1" little-endian */
 /*
- * Protocol revision number carried in every HELLO/READY header. Both hosts
- * must run the same revision; bump on any wire or semantic change.
+ * Protocol revision number carried in every native control header. Both
+ * hosts must run the same revision; bump it when a message both hosts must
+ * understand changes. An optional op that an older build drops unparsed
+ * (as HOST_INFO) is added without a bump.
  */
 #define TBV_NATIVE_WIRE_VERSION		3u
 #define TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE 32u
@@ -46,6 +48,16 @@ enum tbv_native_wire_op {
 	TBV_NATIVE_WIRE_OP_HELLO_ACK = 2,
 	TBV_NATIVE_WIRE_OP_READY = 3,
 	TBV_NATIVE_WIRE_OP_READY_ACK = 4,
+	/*
+	 * Optional, once a link is data-ready: the sender names its host and
+	 * the RoCE GIDs its verbs devices use, and the ACK carries the
+	 * responder's. A QP is routed to the host that owns its destination
+	 * GID. A build without these ops drops them (the type is not one it
+	 * parses), so the request times out and routing falls back. 5-12 are
+	 * the DMABUF control ops, which share the UUID.
+	 */
+	TBV_NATIVE_WIRE_OP_HOST_INFO = 16,
+	TBV_NATIVE_WIRE_OP_HOST_INFO_ACK = 17,
 };
 
 enum tbv_native_wire_cap {
@@ -291,6 +303,144 @@ tbv_native_wire_parse_hello(const void *buf, size_t size,
 	memcpy(hello->host_id, p + 40 + TBV_NATIVE_WIRE_ID_SIZE,
 	       TBV_NATIVE_WIRE_ID_SIZE);
 
+	return 0;
+}
+
+#define TBV_NATIVE_WIRE_GID_SIZE	16u
+/* Keeps the largest message under the 256-byte XDomain packet. */
+#define TBV_NATIVE_WIRE_HOST_INFO_MAX_GIDS 10u
+/* src_domain, host_id, le16 gid_count, le16 reserved (0). */
+#define TBV_NATIVE_WIRE_HOST_INFO_FIXED	(2u * TBV_NATIVE_WIRE_ID_SIZE + 4u)
+/*
+ * Header flag: the sender owns more GIDs than the message carries, so a GID
+ * that no host lists may still be one of its.
+ */
+#define TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED 0x1u
+#define TBV_NATIVE_WIRE_HOST_INFO_MSG_SIZE(gids) \
+	(TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE + TBV_NATIVE_WIRE_HDR_SIZE + \
+	 TBV_NATIVE_WIRE_HOST_INFO_FIXED + (gids) * TBV_NATIVE_WIRE_GID_SIZE)
+#define TBV_NATIVE_WIRE_HOST_INFO_MAX_MSG_SIZE \
+	TBV_NATIVE_WIRE_HOST_INFO_MSG_SIZE(TBV_NATIVE_WIRE_HOST_INFO_MAX_GIDS)
+
+struct tbv_native_wire_host_info {
+	/* As in HELLO: the sender's host router UUID on this link. */
+	tbv_wire_u8 src_domain[TBV_NATIVE_WIRE_ID_SIZE];
+	tbv_wire_u8 host_id[TBV_NATIVE_WIRE_ID_SIZE];
+	tbv_wire_u16 gid_count;
+	tbv_wire_u16 flags;
+	tbv_wire_u8 gids[TBV_NATIVE_WIRE_HOST_INFO_MAX_GIDS]
+		       [TBV_NATIVE_WIRE_GID_SIZE];
+};
+
+static inline int
+tbv_native_wire_build_host_info(void *buf, size_t size,
+				const struct tbv_native_wire_host_info *hi,
+				tbv_wire_u16 op, tbv_wire_u32 seq,
+				tbv_wire_u64 route,
+				tbv_wire_u8 xdomain_sequence)
+{
+	tbv_wire_u8 *p = buf;
+	tbv_wire_u32 msg_size;
+
+	if (!p || !hi || hi->gid_count > TBV_NATIVE_WIRE_HOST_INFO_MAX_GIDS)
+		return -EINVAL;
+	if (op != TBV_NATIVE_WIRE_OP_HOST_INFO &&
+	    op != TBV_NATIVE_WIRE_OP_HOST_INFO_ACK)
+		return -EINVAL;
+	if (hi->flags & ~TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED)
+		return -EINVAL;
+
+	msg_size = TBV_NATIVE_WIRE_HOST_INFO_MSG_SIZE(hi->gid_count);
+	if (size < msg_size)
+		return -ENOSPC;
+
+	memset(p, 0, msg_size);
+	tbv_native_wire_put_xdomain_header(p, route, xdomain_sequence, op,
+					   msg_size);
+	p += TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE;
+	tbv_native_wire_put_header(p, op, msg_size, hi->flags, seq);
+	p += TBV_NATIVE_WIRE_HDR_SIZE;
+	memcpy(p, hi->src_domain, TBV_NATIVE_WIRE_ID_SIZE);
+	memcpy(p + TBV_NATIVE_WIRE_ID_SIZE, hi->host_id,
+	       TBV_NATIVE_WIRE_ID_SIZE);
+	tbv_wire_put_le16(p + 2 * TBV_NATIVE_WIRE_ID_SIZE, hi->gid_count);
+	memcpy(p + TBV_NATIVE_WIRE_HOST_INFO_FIXED, hi->gids,
+	       hi->gid_count * TBV_NATIVE_WIRE_GID_SIZE);
+
+	return msg_size;
+}
+
+/*
+ * Returns -ENOENT when buf is not a HOST_INFO message at all, so the caller
+ * can go on to the other parsers.
+ */
+static inline int
+tbv_native_wire_parse_host_info(const void *buf, size_t size,
+				struct tbv_native_wire_host_info *hi,
+				struct tbv_native_wire_info *info)
+{
+	const tbv_wire_u8 *p = buf;
+	tbv_wire_u32 type;
+	tbv_wire_u32 msg_size;
+	tbv_wire_u16 op;
+	tbv_wire_u16 count;
+	tbv_wire_u16 flags;
+
+	if (!p || !hi ||
+	    size < TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE + TBV_NATIVE_WIRE_HDR_SIZE ||
+	    memcmp(p + 12, tbv_native_wire_uuid, sizeof(tbv_native_wire_uuid)))
+		return -ENOENT;
+	type = tbv_wire_get_le32(p + 28);
+	if (type != TBV_NATIVE_WIRE_OP_HOST_INFO &&
+	    type != TBV_NATIVE_WIRE_OP_HOST_INFO_ACK)
+		return -ENOENT;
+
+	if (info) {
+		tbv_wire_u32 length_sn = tbv_wire_get_le32(p + 8);
+
+		info->xdomain_sequence = (length_sn >> 27) & 0x3u;
+		info->route = ((tbv_wire_u64)tbv_wire_get_le32(p) << 32) |
+			      tbv_wire_get_le32(p + 4);
+		info->route &= ~(1ull << 63);
+	}
+
+	p += TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE;
+	if (tbv_wire_get_le32(p) != TBV_NATIVE_WIRE_MAGIC ||
+	    tbv_wire_get_le16(p + 4) != TBV_NATIVE_WIRE_VERSION)
+		return -EINVAL;
+	op = tbv_wire_get_le16(p + 6);
+	if (op != type)
+		return -EINVAL;
+	if (size < TBV_NATIVE_WIRE_HOST_INFO_MSG_SIZE(0))
+		return -EINVAL;
+	count = tbv_wire_get_le16(p + TBV_NATIVE_WIRE_HDR_SIZE +
+				  2 * TBV_NATIVE_WIRE_ID_SIZE);
+	if (count > TBV_NATIVE_WIRE_HOST_INFO_MAX_GIDS ||
+	    tbv_wire_get_le16(p + TBV_NATIVE_WIRE_HDR_SIZE +
+			      2 * TBV_NATIVE_WIRE_ID_SIZE + 2))
+		return -EINVAL;
+	msg_size = TBV_NATIVE_WIRE_HOST_INFO_MSG_SIZE(count);
+	if (size < msg_size || tbv_wire_get_le16(p + 8) != msg_size ||
+	    (tbv_wire_get_le32((const tbv_wire_u8 *)buf + 8) & 0x3fu) !=
+	    (msg_size - 12u) / 4u)
+		return -EINVAL;
+
+	flags = tbv_wire_get_le16(p + 10);
+	if (info) {
+		info->op = op;
+		info->flags = flags;
+		info->version = TBV_NATIVE_WIRE_VERSION;
+		info->seq = tbv_wire_get_le32(p + 12);
+	}
+	p += TBV_NATIVE_WIRE_HDR_SIZE;
+	memset(hi, 0, sizeof(*hi));
+	memcpy(hi->src_domain, p, TBV_NATIVE_WIRE_ID_SIZE);
+	memcpy(hi->host_id, p + TBV_NATIVE_WIRE_ID_SIZE,
+	       TBV_NATIVE_WIRE_ID_SIZE);
+	hi->gid_count = count;
+	hi->flags = flags & TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED;
+	memcpy(hi->gids, p + TBV_NATIVE_WIRE_HOST_INFO_FIXED,
+	       count * TBV_NATIVE_WIRE_GID_SIZE);
 	return 0;
 }
 

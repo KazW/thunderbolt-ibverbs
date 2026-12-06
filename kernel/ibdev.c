@@ -333,10 +333,13 @@ struct tbv_qp {
 	struct ib_qp base;
 	struct tbv_state *owner;
 	/*
-	 * QP rail invariant: every QP is bound to exactly one rail at
-	 * create time and unbound at destroy time. Native non-GSI QPs may be
-	 * assigned to any ready rail for the same peer so multi-QP workloads
-	 * can use all cables while preserving per-QP FIFO ordering.
+	 * QP rail invariant: every QP is bound to exactly one rail from
+	 * create to destroy. Native non-GSI QPs may be assigned to any ready
+	 * rail for the same peer so multi-QP workloads can use all cables
+	 * while preserving per-QP FIFO ordering. The binding changes only
+	 * on INIT->RTR, to a link to the destination host (tbv_modify_qp()),
+	 * and when a link of another device goes away, after the QP is in
+	 * ERR (tbv_ibdev_release_rail_qps()).
 	 */
 	struct tbv_rail *rail;
 	spinlock_t lock;
@@ -411,9 +414,11 @@ struct tbv_ibdev {
 	struct net_device *netdev;
 	struct tbv_qp *gsi_qp;
 	/*
-	 * Per-rail device identity. GSI QPs stay on this rail.
-	 * Native data QPs created on this device may be assigned to sibling
-	 * rails for the same peer by tbv_select_qp_rail_locked().
+	 * Per-rail device identity. GSI QPs stay bound to this rail, though
+	 * their MADs leave on a link to the destination host. Native data
+	 * QPs created on this device may be assigned to sibling rails for
+	 * the same peer by tbv_select_qp_rail_locked(), and at RTR to a link
+	 * to another host by tbv_qp_select_dest_rail_locked().
 	 */
 	struct tbv_rail *rail;
 };
@@ -1688,11 +1693,21 @@ static bool tbv_ibdev_rail_publish_ready_locked(struct tbv_state *state,
 	return tbv_rail_data_ready(rail);
 }
 
-static struct tbv_rail *
-tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
+/* A rail a QP may bind to: data-ready and published as an ib_device. */
+static bool tbv_rail_bindable_locked(struct tbv_rail *rail)
 {
-	struct tbv_rail *home = dev->rail;
-	struct tbv_peer *peer;
+	return tbv_rail_data_ready(rail) && !rail->removing &&
+	       (!tbv_dmabuf_verbs_enabled() || tbv_dmabuf_rail_ready(rail)) &&
+	       READ_ONCE(rail->ibdev);
+}
+
+/*
+ * The least loaded published, data-ready rail of one peer. Takes a rail
+ * reference and counts the QP binding.
+ */
+static struct tbv_rail *
+tbv_select_peer_rail_locked(struct tbv_peer *peer, bool *counted)
+{
 	struct tbv_rail *rail;
 	struct tbv_rail *best = NULL;
 	u32 best_qps = U32_MAX;
@@ -1701,33 +1716,16 @@ tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
 	u32 best_rail_id = U32_MAX;
 	u32 next_rail_id;
 
-	lockdep_assert_held(&dev->state->lock);
+	lockdep_assert_held(&peer->state->lock);
 
 	*counted = false;
-	if (WARN_ON_ONCE(!home))
-		return NULL;
-	if (home->removing)
-		return NULL;
-
-	if (gsi) {
-		refcount_inc(&home->refcnt);
-		return home;
-	}
-
-	peer = home->peer;
-	if (!peer)
-		return NULL;
-
 	next_rail_id = peer->native_qp_rr_rail_id;
 	list_for_each_entry(rail, &peer->rails, node) {
 		u32 qps;
 		u32 pending;
 		u32 rr_distance;
 
-		if (!tbv_rail_data_ready(rail) || rail->removing ||
-		    (tbv_dmabuf_verbs_enabled() && !tbv_dmabuf_rail_ready(rail)))
-			continue;
-		if (!READ_ONCE(rail->ibdev))
+		if (!tbv_rail_bindable_locked(rail))
 			continue;
 
 		qps = max_t(int, atomic_read(&rail->native_qp_bind_count), 0);
@@ -1758,17 +1756,428 @@ tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
 	return best;
 }
 
+static struct tbv_rail *
+tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
+{
+	struct tbv_rail *home = dev->rail;
+
+	lockdep_assert_held(&dev->state->lock);
+
+	*counted = false;
+	if (WARN_ON_ONCE(!home))
+		return NULL;
+	if (home->removing)
+		return NULL;
+
+	if (gsi) {
+		refcount_inc(&home->refcnt);
+		return home;
+	}
+
+	if (!home->peer)
+		return NULL;
+	return tbv_select_peer_rail_locked(home->peer, counted);
+}
+
+static void tbv_rail_release_binding(struct tbv_rail *rail, bool counted)
+{
+	if (!rail)
+		return;
+	if (counted)
+		atomic_dec(&rail->native_qp_bind_count);
+	tbv_rail_put(rail);
+}
+
 static void tbv_qp_unbind_rail(struct tbv_qp *tqp)
 {
 	if (!tqp->rail)
 		return;
 
-	if (tqp->rail_binding_counted) {
-		atomic_dec(&tqp->rail->native_qp_bind_count);
-		tqp->rail_binding_counted = false;
-	}
-	tbv_rail_put(tqp->rail);
+	tbv_rail_release_binding(tqp->rail, tqp->rail_binding_counted);
+	tqp->rail_binding_counted = false;
 	tqp->rail = NULL;
+}
+
+static bool tbv_peer_is_self_locked(const struct tbv_peer *peer)
+{
+	return peer->remote_host_known &&
+	       !memcmp(peer->remote_host_id, peer->state->native_host_id,
+		       sizeof(peer->remote_host_id));
+}
+
+static bool tbv_peer_same_nhi(const struct tbv_peer *a,
+			      const struct tbv_peer *b)
+{
+	return a && b && a->xd && b->xd && a->xd->tb == b->xd->tb;
+}
+
+/* Whether the QP's destination GID is one of this host's own GIDs. */
+static bool tbv_ah_dgid_is_local(struct tbv_ibdev *dev,
+				 const struct rdma_ah_attr *ah)
+{
+	const struct ib_gid_attr *gid_attr;
+	const union ib_gid *dgid;
+
+	if (!(rdma_ah_get_ah_flags(ah) & IB_AH_GRH))
+		return false;
+	dgid = &rdma_ah_read_grh(ah)->dgid;
+	gid_attr = rdma_find_gid_by_port(&dev->base, dgid,
+					 IB_GID_TYPE_ROCE_UDP_ENCAP, 1, NULL);
+	if (IS_ERR(gid_attr))
+		gid_attr = rdma_find_gid_by_port(&dev->base, dgid,
+						 IB_GID_TYPE_ROCE, 1, NULL);
+	if (IS_ERR(gid_attr))
+		return false;
+	rdma_put_gid_attr(gid_attr);
+	return true;
+}
+
+static bool tbv_peer_has_gid_locked(const struct tbv_peer *peer,
+				    const union ib_gid *gid)
+{
+	u32 i;
+
+	for (i = 0; i < peer->remote_gid_count; i++)
+		if (!memcmp(peer->remote_gids[i], gid->raw, sizeof(gid->raw)))
+			return true;
+	return false;
+}
+
+/*
+ * The host that owns @dgid. This host when the GID is local. Otherwise the
+ * host whose HOST_INFO lists it; failing that, the one candidate host: one
+ * that has not said which GIDs it owns (a build without HOST_INFO) or said
+ * it owns more than it sent. With several candidates, the host behind
+ * @home, the link of the QP's device, if it is one. Sets @gid_missed when
+ * no host lists the GID.
+ */
+static bool tbv_resolve_dest_host_locked(struct tbv_state *state,
+					 const union ib_gid *dgid, bool local,
+					 const struct tbv_peer *home,
+					 u8 host[16], bool *gid_missed)
+{
+	const struct tbv_peer *candidate = NULL;
+	bool several_candidates = false;
+	bool home_candidate = false;
+	struct tbv_peer *pos;
+	bool found = false;
+
+	lockdep_assert_held(&state->lock);
+
+	*gid_missed = false;
+	if (local) {
+		memcpy(host, state->native_host_id, 16);
+		return true;
+	}
+
+	list_for_each_entry(pos, &state->peers, node) {
+		if (!pos->remote_host_known || tbv_peer_is_self_locked(pos))
+			continue;
+		if (pos->host_info == TBV_HOST_INFO_KNOWN) {
+			if (tbv_peer_has_gid_locked(pos, dgid)) {
+				if (found &&
+				    memcmp(host, pos->remote_host_id, 16)) {
+					pr_warn_ratelimited("GID %pI6 is claimed by two hosts\n",
+							    dgid->raw);
+					return false;
+				}
+				memcpy(host, pos->remote_host_id, 16);
+				found = true;
+				continue;
+			}
+			if (!pos->host_info_truncated)
+				continue;
+		}
+		if (!candidate)
+			candidate = pos;
+		else if (memcmp(candidate->remote_host_id,
+				pos->remote_host_id, 16))
+			several_candidates = true;
+		if (pos == home)
+			home_candidate = true;
+	}
+	if (found)
+		return true;
+
+	*gid_missed = true;
+	if (candidate && !several_candidates) {
+		memcpy(host, candidate->remote_host_id, 16);
+		return true;
+	}
+	if (home_candidate) {
+		memcpy(host, home->remote_host_id, 16);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * The link (peer) to @host for a QP: one with a bindable rail, those on
+ * @home's NHI first, then the one with the fewest bound QPs, not counting
+ * the QP's own binding (@own, @own_counted).
+ */
+static struct tbv_peer *
+tbv_pick_peer_for_host_locked(struct tbv_state *state, const u8 host[16],
+			      const struct tbv_peer *home,
+			      const struct tbv_rail *own, bool own_counted)
+{
+	struct tbv_peer *chosen = NULL;
+	bool chosen_near = false;
+	u32 chosen_qps = U32_MAX;
+	struct tbv_peer *pos;
+	struct tbv_rail *rail;
+
+	lockdep_assert_held(&state->lock);
+
+	list_for_each_entry(pos, &state->peers, node) {
+		bool ready = false;
+		bool near;
+		u32 qps = 0;
+
+		if (!pos->remote_host_known ||
+		    memcmp(pos->remote_host_id, host, 16))
+			continue;
+		list_for_each_entry(rail, &pos->rails, node) {
+			qps += max_t(int,
+				     atomic_read(&rail->native_qp_bind_count), 0);
+			ready |= tbv_rail_bindable_locked(rail);
+		}
+		if (!ready)
+			continue;
+		if (own && own_counted && own->peer == pos && qps)
+			qps--;
+		near = tbv_peer_same_nhi(pos, home);
+		if (!chosen || (near && !chosen_near) ||
+		    (near == chosen_near && qps < chosen_qps)) {
+			chosen = pos;
+			chosen_near = near;
+			chosen_qps = qps;
+		}
+	}
+	return chosen;
+}
+
+/* The longest one modify_qp spends asking hosts for their GIDs. */
+#define TBV_HOST_INFO_REFRESH_BUDGET_MS 700
+#define TBV_HOST_INFO_REFRESH_MAX_HOSTS 8
+
+/*
+ * Asks the other hosts this host links to for their current GIDs, for a
+ * destination GID none of them listed: one link per host, skipping links
+ * busy with another exchange and UNSUPPORTED peers still in their backoff,
+ * and starting no query after TBV_HOST_INFO_REFRESH_BUDGET_MS.
+ */
+static void tbv_refresh_host_info(struct tbv_state *state)
+{
+	unsigned long deadline = jiffies +
+				 msecs_to_jiffies(TBV_HOST_INFO_REFRESH_BUDGET_MS);
+	u8 asked[TBV_HOST_INFO_REFRESH_MAX_HOSTS][16];
+	u32 nasked = 0;
+	u32 next_id = 0;
+
+	while (nasked < ARRAY_SIZE(asked) && time_before(jiffies, deadline)) {
+		struct tbv_peer *peer = NULL;
+		struct tbv_peer *pos;
+		u8 host[16];
+		u32 i;
+
+		mutex_lock(&state->lock);
+		list_for_each_entry(pos, &state->peers, node) {
+			if (pos->peer_id < next_id || !pos->xd ||
+			    !pos->remote_host_known ||
+			    tbv_peer_is_self_locked(pos) ||
+			    (pos->host_info == TBV_HOST_INFO_UNSUPPORTED &&
+			     time_before(jiffies, pos->host_info_retry_at)))
+				continue;
+			for (i = 0; i < nasked && i < ARRAY_SIZE(asked); i++)
+				if (!memcmp(asked[i], pos->remote_host_id, 16))
+					break;
+			if (i < nasked)
+				continue;
+			if (!peer || pos->peer_id < peer->peer_id)
+				peer = pos;
+		}
+		if (peer) {
+			refcount_inc(&peer->refcnt);
+			memcpy(host, peer->remote_host_id, 16);
+		}
+		mutex_unlock(&state->lock);
+		if (!peer)
+			return;
+
+		next_id = peer->peer_id + 1;
+		if (!tbv_native_control_query_host_info(state, peer, false))
+			memcpy(asked[nasked++], host, 16);
+		tbv_peer_put(state, peer);
+	}
+}
+
+/*
+ * Whether a QP's binding follows its destination: a connected (not GSI) QP
+ * with a GRH, on a link with an XDomain (software loopback links keep the
+ * binding they were created with).
+ */
+static bool tbv_qp_routes_by_dest(const struct tbv_qp *tqp,
+				  const struct rdma_ah_attr *ah)
+{
+	return tqp->type != IB_QPT_GSI &&
+	       (rdma_ah_get_ah_flags(ah) & IB_AH_GRH) &&
+	       tqp->rail && tqp->rail->peer && tqp->rail->peer->xd;
+}
+
+/*
+ * Before a QP is routed, without locks: whether its destination GID is this
+ * host's, and when no host lists the GID, one bounded refresh of the other
+ * hosts' GIDs (a host may have gained it since it said).
+ */
+static bool tbv_qp_prepare_dest(struct tbv_ibdev *dev,
+				const struct rdma_ah_attr *ah)
+{
+	struct tbv_state *state = dev->state;
+	bool gid_missed;
+	u8 host[16];
+
+	if (tbv_ah_dgid_is_local(dev, ah))
+		return true;
+
+	mutex_lock(&state->lock);
+	tbv_resolve_dest_host_locked(state, &rdma_ah_read_grh(ah)->dgid, false,
+				     dev->rail ? dev->rail->peer : NULL, host,
+				     &gid_missed);
+	mutex_unlock(&state->lock);
+	if (gid_missed)
+		tbv_refresh_host_info(state);
+	return false;
+}
+
+/*
+ * The rail for a QP whose destination GID is @dgid. An ib_device is named
+ * after one rail, but its NHI may link to several hosts, several times to
+ * one host, and back to this host through a loop cable; the device's data
+ * QPs reach any host the GID resolves to (tbv_resolve_dest_host_locked()).
+ * Among the links to that host, tbv_pick_peer_for_host_locked() picks one;
+ * the QP then stripes over the rails of every link to that host
+ * (tbv_collect_native_data_paths_for_qp_locked()). Returns 0 with *@railp
+ * NULL when the QP keeps its rail, else a referenced, counted rail for the
+ * caller to bind.
+ */
+static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
+					  struct tbv_ibdev *dev,
+					  const struct rdma_ah_attr *ah,
+					  bool local, struct tbv_rail **railp,
+					  bool *counted)
+{
+	struct tbv_state *state = dev->state;
+	const union ib_gid *dgid = &rdma_ah_read_grh(ah)->dgid;
+	struct tbv_peer *home;
+	struct tbv_peer *chosen;
+	struct tbv_rail *rail;
+	bool gid_missed;
+	u8 host[16];
+
+	lockdep_assert_held(&state->lock);
+
+	*railp = NULL;
+	*counted = false;
+	if (!tqp->rail || !tqp->rail->peer)
+		return 0;
+	home = dev->rail ? dev->rail->peer : tqp->rail->peer;
+	if (!tbv_resolve_dest_host_locked(state, dgid, local, home, host,
+					  &gid_missed)) {
+		pr_warn_ratelimited("qp %u: no linked host owns GID %pI6\n",
+				    tqp->base.qp_num, dgid->raw);
+		return -EHOSTUNREACH;
+	}
+
+	chosen = tbv_pick_peer_for_host_locked(state, host, home, tqp->rail,
+					       tqp->rail_binding_counted);
+	if (!chosen) {
+		pr_warn_ratelimited("qp %u: no data-ready link to host %16phN\n",
+				    tqp->base.qp_num, host);
+		return -ENETUNREACH;
+	}
+	if (chosen == tqp->rail->peer)
+		return 0;
+
+	rail = tbv_select_peer_rail_locked(chosen, counted);
+	if (!rail)
+		return -ENETUNREACH;
+	pr_debug("qp %u: bound to peer %u rail %u for host %16phN\n",
+		 tqp->base.qp_num, chosen->peer_id, rail->rail_id, host);
+	*railp = rail;
+	return 0;
+}
+
+/*
+ * Moves a QP routed to another device's link off @rail, which is going
+ * away: to ERR, and bound back to its own device's rail. A QP whose own
+ * device is going away too keeps the binding; its destroy drops it.
+ */
+static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
+					struct tbv_rail *rail)
+{
+	struct tbv_ibdev *dev = container_of(tqp->base.device,
+					     struct tbv_ibdev, base);
+	struct tbv_state *state = tqp->owner;
+	struct tbv_rail *home;
+	bool counted = false;
+	bool moved = false;
+
+	tbv_qp_mark_error(tqp);
+
+	mutex_lock(&tqp->post_lock);
+	mutex_lock(&state->lock);
+	home = dev->rail;
+	if (tqp->rail == rail && home && home != rail && !home->removing) {
+		refcount_inc(&home->refcnt);
+		counted = tqp->rail_binding_counted;
+		WRITE_ONCE(tqp->rail, home);
+		tqp->rail_binding_counted = false;
+		moved = true;
+	}
+	mutex_unlock(&state->lock);
+	mutex_unlock(&tqp->post_lock);
+	if (!moved)
+		return;
+
+	pr_info("qp %u: its link (peer %u rail %u) is going away; QP moved to error\n",
+		tqp->base.qp_num, rail->peer->peer_id, rail->rail_id);
+	/* Let RX handlers that read the old rail before the error finish. */
+	wait_event_timeout(tqp->refs_wait, refcount_read(&tqp->refs) <= 2,
+			   msecs_to_jiffies(1000));
+	tbv_rail_release_binding(rail, counted);
+}
+
+/*
+ * Called when @rail's own ib_device is gone, before the rail waits for its
+ * references: a QP of another device routed to this rail holds one that
+ * the device teardown did not drop.
+ */
+void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
+{
+	unsigned long index = 0;
+
+	for (;;) {
+		struct tbv_qp *found = NULL;
+		struct tbv_qp *tqp;
+		unsigned long flags;
+
+		xa_lock_irqsave(&state->verbs_qps_xa, flags);
+		xa_for_each_start(&state->verbs_qps_xa, index, tqp, index) {
+			if (READ_ONCE(tqp->rail) == rail && !tqp->closing &&
+			    refcount_inc_not_zero(&tqp->refs)) {
+				found = tqp;
+				break;
+			}
+		}
+		xa_unlock_irqrestore(&state->verbs_qps_xa, flags);
+		if (!found)
+			return;
+
+		index++;
+		tbv_qp_release_foreign_rail(found, rail);
+		tbv_qp_put(found);
+	}
 }
 
 static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
@@ -1819,6 +2228,14 @@ static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 		    memcmp(pos->remote_host_id, peer->remote_host_id,
 			   sizeof(pos->remote_host_id)))
 			continue;
+		/*
+		 * A loop cable back to this host is two peers, one per end.
+		 * Use each cable once, from the ends on this link's NHI, so
+		 * the data crosses it one way as on a link to another host.
+		 */
+		if (tbv_peer_is_self_locked(peer) &&
+		    !tbv_peer_same_nhi(pos, peer))
+			continue;
 		count = tbv_collect_peer_data_paths_locked(pos, paths, count,
 							   max_paths);
 	}
@@ -1835,6 +2252,41 @@ tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
 	if (!tbv_rail_get_data_ready_locked(rail))
 		return NULL;
 	return &rail->path;
+}
+
+/*
+ * A MAD goes to the host that owns its destination GID, as a data QP's
+ * traffic does, over a bindable rail of the link chosen for that host; no
+ * GIDs are refreshed here. When no host is known to own the GID it leaves on
+ * the GSI QP's own rail. Returns a referenced path.
+ */
+static struct tbv_path *
+tbv_select_gsi_path_locked(struct tbv_qp *tqp, const union ib_gid *dgid,
+			   bool local)
+{
+	struct tbv_peer *home = tqp->rail ? tqp->rail->peer : NULL;
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+	bool gid_missed;
+	u8 host[16];
+
+	lockdep_assert_held(&tqp->owner->lock);
+
+	if (home && home->xd &&
+	    tbv_resolve_dest_host_locked(tqp->owner, dgid, local, home, host,
+					 &gid_missed)) {
+		peer = tbv_pick_peer_for_host_locked(tqp->owner, host, home,
+						     NULL, false);
+		if (peer && peer != home)
+			list_for_each_entry(rail, &peer->rails, node) {
+				/* MADs are taken in by the rail's ib_device. */
+				if (!tbv_rail_bindable_locked(rail))
+					continue;
+				refcount_inc(&rail->refcnt);
+				return &rail->path;
+			}
+	}
+	return tbv_select_native_data_path_for_qp_locked(tqp);
 }
 
 static void tbv_native_control_path_score(struct tbv_path *path,
@@ -2606,10 +3058,16 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 			 int attr_mask, struct ib_udata *udata)
 {
 	struct tbv_qp *tqp = container_of(qp, struct tbv_qp, base);
+	struct tbv_ibdev *dev = container_of(qp->device, struct tbv_ibdev, base);
+	struct tbv_rail *route_rail = NULL;
+	struct tbv_rail *old_rail = NULL;
 	enum ib_qp_state cur_state;
 	enum ib_qp_state next_state;
 	unsigned long flags;
 	bool flush_error = false;
+	bool route_counted = false;
+	bool old_counted = false;
+	bool route;
 	int ret = 0;
 
 	if (!attr)
@@ -2622,11 +3080,45 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	    attr->max_rd_atomic > TBV_IBDEV_MAX_READ_CTX)
 		return -EINVAL;
 
+	/*
+	 * Route by destination on the way from INIT to RTR, before the QP can
+	 * carry traffic: once it can, RX and post paths read tqp->rail without
+	 * locks. state->lock is held from choosing the rail until the
+	 * transition is validated and the binding swapped, so a rail that
+	 * starts going away meanwhile is either not chosen or found bound
+	 * (tbv_ibdev_release_rail_qps()).
+	 */
+	route = (attr_mask & IB_QP_AV) && (attr_mask & IB_QP_STATE) &&
+		attr->qp_state == IB_QPS_RTR &&
+		READ_ONCE(tqp->state) == IB_QPS_INIT &&
+		tbv_qp_routes_by_dest(tqp, &attr->ah_attr);
+	if (route) {
+		bool local = tbv_qp_prepare_dest(dev, &attr->ah_attr);
+
+		mutex_lock(&dev->state->lock);
+		ret = tbv_qp_select_dest_rail_locked(tqp, dev, &attr->ah_attr,
+						     local, &route_rail,
+						     &route_counted);
+		if (ret) {
+			mutex_unlock(&dev->state->lock);
+			return ret;
+		}
+	}
+
 	spin_lock_irqsave(&tqp->lock, flags);
 	ret = tbv_validate_modify_qp_locked(tqp, attr, attr_mask, &cur_state,
 					    &next_state);
 	if (ret)
 		goto out_unlock;
+
+	if (route_rail && cur_state == IB_QPS_INIT &&
+	    next_state == IB_QPS_RTR) {
+		old_rail = tqp->rail;
+		old_counted = tqp->rail_binding_counted;
+		WRITE_ONCE(tqp->rail, route_rail);
+		tqp->rail_binding_counted = route_counted;
+		route_rail = NULL;
+	}
 
 	if (attr_mask & IB_QP_STATE) {
 		flush_error = cur_state != IB_QPS_ERR &&
@@ -2674,6 +3166,12 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 		tqp->attr.max_rd_atomic = attr->max_rd_atomic;
 out_unlock:
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (route) {
+		/* The rail not taken, or the one given up. */
+		tbv_rail_release_binding(route_rail, route_counted);
+		tbv_rail_release_binding(old_rail, old_counted);
+		mutex_unlock(&dev->state->lock);
+	}
 	if (ret)
 		return ret;
 	if (flush_error)
@@ -4730,6 +5228,7 @@ static int tbv_post_gsi_send(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	u32 packet_len;
 	u32 offset;
 	u8 *frame = NULL;
+	bool local;
 	int len;
 	int ret;
 	int i;
@@ -4812,8 +5311,11 @@ static int tbv_post_gsi_send(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		offset += sge->length;
 	}
 
+	local = tbv_ah_dgid_is_local(container_of(tqp->base.device,
+						  struct tbv_ibdev, base),
+				     &tah->attr);
 	mutex_lock(&tqp->owner->lock);
-	path = tbv_select_native_data_path_for_qp_locked(tqp);
+	path = tbv_select_gsi_path_locked(tqp, &grh->dgid, local);
 	mutex_unlock(&tqp->owner->lock);
 	if (!path) {
 		ret = -ENOTCONN;
@@ -8717,11 +9219,28 @@ static int tbv_ibdev_rail_name_index(const struct tbv_rail *rail)
 	return domain_idx * (TBV_NATIVE_MAX_LANES + 1) + rail->native_lane;
 }
 
+/* How many links (peers with an XDomain) share @rail's NHI. */
+static u32 tbv_ibdev_nhi_links(struct tbv_state *state,
+			       const struct tbv_rail *rail)
+{
+	struct tbv_peer *peer;
+	u32 links = 0;
+
+	if (!rail->peer->xd)
+		return 0;
+	mutex_lock(&state->lock);
+	list_for_each_entry(peer, &state->peers, node)
+		if (peer->xd && peer->xd->tb == rail->peer->xd->tb)
+			links++;
+	mutex_unlock(&state->lock);
+	return links;
+}
+
 int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 			 bool joined)
 {
 	struct tbv_ibdev *dev;
-	char name[16];
+	char name[IB_DEVICE_NAME_MAX];
 	bool ready;
 	int idx;
 	int ret;
@@ -8798,9 +9317,29 @@ int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 			rail->peer->peer_id, rail->rail_id, idx);
 		return idx;
 	}
-	snprintf(name, sizeof(name), "usb4_rdma%d", idx);
+	/*
+	 * usb4_rdma<N> is per NHI and lane. When the NHI carries more than one
+	 * link, every link's rail is named after its route as well, so a name
+	 * does not depend on which link came up first:
+	 * usb4_rdma<N>_<route in hex>. Links that are all present at load get
+	 * these names; a rail that registered while its link was the NHI's
+	 * only one keeps usb4_rdma<N> until it registers again, and a link
+	 * added beside it takes the route name.
+	 */
+	if (tbv_ibdev_nhi_links(state, rail) > 1)
+		snprintf(name, sizeof(name), "usb4_rdma%d_%llx", idx,
+			 (unsigned long long)rail->peer->xd->route);
+	else
+		snprintf(name, sizeof(name), "usb4_rdma%d", idx);
 	dev = NULL;
 	ret = tbv_ibdev_register_one(state, rail, name, &dev);
+	if (ret == -ENFILE && rail->peer->xd &&
+	    !strchr(name + strlen("usb4_rdma"), '_')) {
+		/* Another link on the NHI took usb4_rdma<N> before this one. */
+		snprintf(name, sizeof(name), "usb4_rdma%d_%llx", idx,
+			 (unsigned long long)rail->peer->xd->route);
+		ret = tbv_ibdev_register_one(state, rail, name, &dev);
+	}
 	if (ret) {
 		if (ret == -EPROBE_DEFER) {
 			rail->ibdev_register_deferred = true;
