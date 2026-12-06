@@ -43,6 +43,46 @@ static int check_hello_revision_mismatch(const unsigned char *v3)
 	return 0;
 }
 
+/* HOST_INFO round-trips GIDs, the sequence and the truncated flag, and a
+ * nonzero reserved field after gid_count is rejected. */
+static int check_host_info(void)
+{
+	unsigned char buf[TBV_NATIVE_WIRE_HOST_INFO_MAX_MSG_SIZE];
+	struct tbv_native_wire_host_info hi, parsed;
+	struct tbv_native_wire_info info;
+	int len;
+
+	memset(&hi, 0, sizeof(hi));
+	memset(hi.src_domain, 0x11, sizeof(hi.src_domain));
+	memset(hi.host_id, 0x22, sizeof(hi.host_id));
+	hi.gid_count = 2;
+	hi.flags = TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED;
+	memset(hi.gids[0], 0x33, sizeof(hi.gids[0]));
+	memset(hi.gids[1], 0x44, sizeof(hi.gids[1]));
+	len = tbv_native_wire_build_host_info(buf, sizeof(buf), &hi,
+					      TBV_NATIVE_WIRE_OP_HOST_INFO_ACK,
+					      77, 0x3, 1);
+	if (len != (int)TBV_NATIVE_WIRE_HOST_INFO_MSG_SIZE(2))
+		return -1;
+	memset(&parsed, 0, sizeof(parsed));
+	if (tbv_native_wire_parse_host_info(buf, (size_t)len, &parsed, &info))
+		return -1;
+	if (info.op != TBV_NATIVE_WIRE_OP_HOST_INFO_ACK || info.seq != 77 ||
+	    parsed.gid_count != 2 ||
+	    parsed.flags != TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED ||
+	    memcmp(parsed.host_id, hi.host_id, sizeof(hi.host_id)) ||
+	    memcmp(parsed.src_domain, hi.src_domain, sizeof(hi.src_domain)) ||
+	    memcmp(parsed.gids, hi.gids, 2 * sizeof(hi.gids[0])))
+		return -1;
+	tbv_wire_put_le16(buf + TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE +
+			  TBV_NATIVE_WIRE_HDR_SIZE +
+			  2 * TBV_NATIVE_WIRE_ID_SIZE + 2, 1);
+	if (tbv_native_wire_parse_host_info(buf, (size_t)len, &parsed,
+					    &info) != -EINVAL)
+		return -1;
+	return 0;
+}
+
 static int data_header_equal(const struct tbv_native_data_header *a,
 			     const struct tbv_native_data_header *b)
 {
@@ -290,6 +330,8 @@ int main(void)
 		return 4;
 	if (check_hello_revision_mismatch(hello_buf))
 		return 30;
+	if (check_host_info())
+		return 31;
 
 	ret = tbv_native_data_build_header(data_buf, sizeof(data_buf), &hdr);
 	if (ret != (int)sizeof(data_buf))

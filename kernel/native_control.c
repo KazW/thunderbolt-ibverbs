@@ -4,10 +4,16 @@
 
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/inetdevice.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/netdevice.h>
+#include <linux/slab.h>
 #include <linux/thunderbolt.h>
 #include <linux/workqueue.h>
+#include <net/addrconf.h>
+#include <net/if_inet6.h>
+#include <net/ipv6.h>
 
 #include "../proto/native_wire.h"
 #include "tbv.h"
@@ -19,6 +25,12 @@
 #define TBV_NATIVE_HELLO_TIMEOUT_MS 1000
 #define TBV_NATIVE_HELLO_RETRY_DELAY_MS 200
 #define TBV_NATIVE_HELLO_INITIAL_DELAY_MS 100
+/* Short: a peer whose build lacks HOST_INFO never answers. */
+#define TBV_NATIVE_HOST_INFO_TIMEOUT_MS 300
+#define TBV_NATIVE_HOST_INFO_TRIES 2
+/* How long an UNSUPPORTED peer waits before it is asked again. */
+#define TBV_NATIVE_HOST_INFO_BACKOFF_MS 10000u
+#define TBV_NATIVE_HOST_INFO_BACKOFF_MAX_MS 600000u
 
 static void tbv_native_control_work(struct work_struct *work);
 
@@ -85,7 +97,7 @@ tbv_native_control_find_source(struct tbv_state *state,
 
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
-		if (!peer->xd->remote_uuid)
+		if (!peer->xd || !peer->xd->remote_uuid)
 			continue;
 		if (memcmp(peer->xd->remote_uuid, remote->src_domain,
 			   sizeof(remote->src_domain)))
@@ -272,6 +284,19 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 			rail->remote_transmit_path = remote->transmit_path;
 			rail->remote_tx_hop = remote->tx_hop;
 			rail->remote_rx_hop = remote->rx_hop;
+			if (peer->remote_host_known &&
+			    memcmp(peer->remote_host_id, remote->host_id,
+				   sizeof(peer->remote_host_id))) {
+				/* The remote host restarted: its GIDs are unknown. */
+				kfree(peer->remote_gids);
+				peer->remote_gids = NULL;
+				peer->remote_gid_count = 0;
+				peer->host_info = TBV_HOST_INFO_UNKNOWN;
+				peer->host_info_failures = 0;
+				peer->host_info_queried = false;
+				peer->host_info_truncated = false;
+				peer->host_info_backoff_ms = 0;
+			}
 			memcpy(peer->remote_host_id, remote->host_id,
 			       sizeof(peer->remote_host_id));
 			peer->remote_host_known = true;
@@ -401,6 +426,319 @@ static bool tbv_native_control_rail_data_ready(struct tbv_state *state,
 	return ready;
 }
 
+/*
+ * This host's RoCE GIDs: the IPv4 (as v4-mapped) and IPv6 addresses of the
+ * RoCE netdev, which is where the verbs devices take their GID tables from.
+ * IPv6 addresses that new connections do not use (tentative, deprecated,
+ * temporary) are left out. Sets @truncated when more remain than fit.
+ */
+static u32 tbv_native_control_local_gids(u8 (*gids)[16], u32 max,
+					 bool *truncated)
+{
+	const char *name = tbv_ibdev_roce_netdev_name();
+	const struct in_ifaddr *ifa;
+	struct net_device *ndev;
+	struct in_device *in_dev;
+	u32 n = 0;
+
+	*truncated = false;
+	if (!name || !*name)
+		return 0;
+	ndev = dev_get_by_name(&init_net, name);
+	if (!ndev)
+		return 0;
+
+	rcu_read_lock();
+	in_dev = __in_dev_get_rcu(ndev);
+	if (in_dev) {
+		in_dev_for_each_ifa_rcu(ifa, in_dev) {
+			if (n == max) {
+				*truncated = true;
+				break;
+			}
+			ipv6_addr_set_v4mapped(ifa->ifa_local,
+					       (struct in6_addr *)gids[n]);
+			n++;
+		}
+	}
+	rcu_read_unlock();
+
+#if IS_ENABLED(CONFIG_IPV6)
+	{
+		struct inet6_dev *in6 = in6_dev_get(ndev);
+		struct inet6_ifaddr *ifp;
+
+		if (in6) {
+			read_lock_bh(&in6->lock);
+			list_for_each_entry(ifp, &in6->addr_list, if_list) {
+				if (ifp->flags & (IFA_F_TENTATIVE |
+						  IFA_F_DEPRECATED |
+						  IFA_F_TEMPORARY |
+						  IFA_F_DADFAILED))
+					continue;
+				if (n == max) {
+					*truncated = true;
+					break;
+				}
+				memcpy(gids[n++], &ifp->addr, 16);
+			}
+			read_unlock_bh(&in6->lock);
+			in6_dev_put(in6);
+		}
+	}
+#endif
+	dev_put(ndev);
+	return n;
+}
+
+static void tbv_native_control_fill_host_info(const struct tbv_state *state,
+					      const struct tb_xdomain *xd,
+					      struct tbv_native_wire_host_info *hi)
+{
+	bool truncated;
+
+	memset(hi, 0, sizeof(*hi));
+	if (xd && xd->local_uuid)
+		memcpy(hi->src_domain, xd->local_uuid, sizeof(hi->src_domain));
+	memcpy(hi->host_id, state->native_host_id, sizeof(hi->host_id));
+	hi->gid_count = tbv_native_control_local_gids(
+		hi->gids, TBV_NATIVE_WIRE_HOST_INFO_MAX_GIDS, &truncated);
+	if (truncated)
+		hi->flags |= TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED;
+}
+
+/* Records a host's GIDs on every peer that links to that host. */
+static void
+tbv_native_control_apply_host_info(struct tbv_state *state,
+				   const struct tbv_native_wire_host_info *hi)
+{
+	struct tbv_peer *peer;
+
+	mutex_lock(&state->lock);
+	list_for_each_entry(peer, &state->peers, node) {
+		u8 (*gids)[16] = NULL;
+
+		if (!peer->remote_host_known ||
+		    memcmp(peer->remote_host_id, hi->host_id,
+			   sizeof(peer->remote_host_id)))
+			continue;
+		if (hi->gid_count) {
+			gids = kmemdup(hi->gids, hi->gid_count * sizeof(*gids),
+				       GFP_KERNEL);
+			if (!gids)
+				continue;
+		}
+		kfree(peer->remote_gids);
+		peer->remote_gids = gids;
+		peer->remote_gid_count = hi->gid_count;
+		peer->host_info_truncated =
+			hi->flags & TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED;
+		peer->host_info = TBV_HOST_INFO_KNOWN;
+		peer->host_info_failures = 0;
+		peer->host_info_backoff_ms = 0;
+	}
+	mutex_unlock(&state->lock);
+}
+
+/*
+ * The peer of the link a HOST_INFO message came over: the source XDomain
+ * when the handler knows it, else the link whose remote end names
+ * @src_domain. Caller holds state->lock.
+ */
+static struct tbv_peer *
+tbv_native_control_host_info_peer_locked(struct tbv_state *state,
+					 struct tb_xdomain *source_xd,
+					 const u8 *src_domain)
+{
+	struct tbv_peer *peer;
+
+	lockdep_assert_held(&state->lock);
+
+	list_for_each_entry(peer, &state->peers, node) {
+		if (!peer->xd)
+			continue;
+		if (source_xd) {
+			if (peer->xd == source_xd)
+				return peer;
+		} else if (peer->xd->remote_uuid &&
+			   !memcmp(peer->xd->remote_uuid, src_domain, 16)) {
+			return peer;
+		}
+	}
+	return NULL;
+}
+
+static int tbv_native_control_handle_host_info(struct tbv_state *state,
+					       struct tb_xdomain *source_xd,
+					       const void *buf, size_t size)
+{
+	struct tbv_native_wire_host_info remote;
+	struct tbv_native_wire_host_info local;
+	struct tbv_native_wire_info info;
+	u8 reply[TBV_NATIVE_WIRE_HOST_INFO_MAX_MSG_SIZE];
+	struct tbv_peer *peer;
+	struct tb_xdomain *xd;
+	bool trusted;
+	bool ours;
+	int ret;
+
+	ret = tbv_native_wire_parse_host_info(buf, size, &remote, &info);
+	if (ret == -ENOENT)
+		return -ENOENT;
+	if (ret)
+		return 1;
+
+	mutex_lock(&state->lock);
+	peer = tbv_native_control_host_info_peer_locked(state, source_xd,
+							remote.src_domain);
+	if (!peer) {
+		mutex_unlock(&state->lock);
+		return 1;
+	}
+	if (info.op == TBV_NATIVE_WIRE_OP_HOST_INFO_ACK) {
+		/*
+		 * tb_xdomain_request() must see the ACK it waits for, so pass
+		 * that one on. Consume any other: the request matcher goes by
+		 * route and UUID only, and would take a late ACK as the reply
+		 * to the next request on this link.
+		 */
+		ours = READ_ONCE(peer->host_info_waiting) &&
+		       info.seq == READ_ONCE(peer->host_info_seq);
+		mutex_unlock(&state->lock);
+		return ours ? 0 : 1;
+	}
+	trusted = peer->remote_host_known &&
+		  !memcmp(peer->remote_host_id, remote.host_id,
+			  sizeof(remote.host_id));
+	xd = tb_xdomain_get(peer->xd);
+	mutex_unlock(&state->lock);
+
+	if (trusted)
+		tbv_native_control_apply_host_info(state, &remote);
+	else
+		pr_warn_ratelimited("native HOST_INFO route=0x%llx names host %16phN, not the link's; ignored\n",
+				    xd->route, remote.host_id);
+
+	tbv_native_control_fill_host_info(state, xd, &local);
+	ret = tbv_native_wire_build_host_info(reply, sizeof(reply), &local,
+					      TBV_NATIVE_WIRE_OP_HOST_INFO_ACK,
+					      info.seq, xd->route,
+					      info.xdomain_sequence);
+	if (ret >= 0)
+		ret = tb_xdomain_response(xd, reply, ret,
+					  TB_CFG_PKG_XDOMAIN_RESP);
+	if (ret < 0)
+		pr_warn_ratelimited("native HOST_INFO_ACK route=0x%llx failed: %d\n",
+				    xd->route, ret);
+	tb_xdomain_put(xd);
+	return 1;
+}
+
+/*
+ * Swaps host identity and GIDs with the host behind @peer's link. Only
+ * timeouts count against the peer: after TBV_NATIVE_HOST_INFO_TRIES in a row
+ * it is marked UNSUPPORTED (a build without HOST_INFO) and asked again only
+ * after a backoff that doubles up to TBV_NATIVE_HOST_INFO_BACKOFF_MAX_MS.
+ * Without @wait, returns -EBUSY instead of waiting for another exchange on
+ * the link.
+ */
+int tbv_native_control_query_host_info(struct tbv_state *state,
+				       struct tbv_peer *peer, bool wait)
+{
+	struct tbv_native_wire_host_info local;
+	struct tbv_native_wire_host_info remote;
+	struct tbv_native_wire_info info;
+	u8 request[TBV_NATIVE_WIRE_HOST_INFO_MAX_MSG_SIZE];
+	u8 response[TBV_NATIVE_WIRE_HOST_INFO_MAX_MSG_SIZE];
+	unsigned int backoff;
+	u32 seq;
+	int len;
+	int ret;
+
+	/* Software loopback peers have no XDomain to ask. */
+	if (!peer->xd)
+		return -ENODEV;
+
+	mutex_lock(&state->lock);
+	if (peer->host_info == TBV_HOST_INFO_UNSUPPORTED &&
+	    time_before(jiffies, peer->host_info_retry_at)) {
+		mutex_unlock(&state->lock);
+		return -EOPNOTSUPP;
+	}
+	mutex_unlock(&state->lock);
+
+	tbv_native_control_fill_host_info(state, peer->xd, &local);
+
+	/* See tbv_native_control_exchange_once() for why this is serialized. */
+	if (wait)
+		mutex_lock(&peer->control_lock);
+	else if (!mutex_trylock(&peer->control_lock))
+		return -EBUSY;
+	seq = peer->host_info_seq + 1;
+	len = tbv_native_wire_build_host_info(request, sizeof(request), &local,
+					      TBV_NATIVE_WIRE_OP_HOST_INFO, seq,
+					      peer->xd->route, 0);
+	if (len < 0) {
+		mutex_unlock(&peer->control_lock);
+		return len;
+	}
+	WRITE_ONCE(peer->host_info_seq, seq);
+	WRITE_ONCE(peer->host_info_waiting, true);
+	memset(response, 0, sizeof(response));
+	ret = tb_xdomain_request(peer->xd, request, len,
+				 TB_CFG_PKG_XDOMAIN_REQ, response,
+				 sizeof(response), TB_CFG_PKG_XDOMAIN_RESP,
+				 TBV_NATIVE_HOST_INFO_TIMEOUT_MS);
+	WRITE_ONCE(peer->host_info_waiting, false);
+	mutex_unlock(&peer->control_lock);
+
+	if (!ret) {
+		ret = tbv_native_wire_parse_host_info(response,
+						      sizeof(response),
+						      &remote, &info);
+		if (!ret && (info.op != TBV_NATIVE_WIRE_OP_HOST_INFO_ACK ||
+			     info.seq != seq))
+			ret = -EPROTO;
+	}
+	if (!ret) {
+		mutex_lock(&state->lock);
+		if (!peer->remote_host_known ||
+		    memcmp(peer->remote_host_id, remote.host_id,
+			   sizeof(remote.host_id)))
+			ret = -EPROTO;
+		mutex_unlock(&state->lock);
+		if (ret)
+			pr_warn_ratelimited("peer %u: HOST_INFO_ACK names host %16phN, not the link's; ignored\n",
+					    peer->peer_id, remote.host_id);
+	}
+	if (!ret) {
+		tbv_native_control_apply_host_info(state, &remote);
+		pr_debug("peer %u: host %16phN has %u GID(s)%s\n",
+			 peer->peer_id, remote.host_id, remote.gid_count,
+			 remote.flags & TBV_NATIVE_WIRE_HOST_INFO_F_TRUNCATED ?
+			 " and more" : "");
+		return 0;
+	}
+
+	mutex_lock(&state->lock);
+	if (ret == -ETIMEDOUT && peer->host_info != TBV_HOST_INFO_KNOWN &&
+	    (peer->host_info == TBV_HOST_INFO_UNSUPPORTED ||
+	     ++peer->host_info_failures >= TBV_NATIVE_HOST_INFO_TRIES)) {
+		backoff = peer->host_info_backoff_ms ?
+			  min(2 * peer->host_info_backoff_ms,
+			      TBV_NATIVE_HOST_INFO_BACKOFF_MAX_MS) :
+			  TBV_NATIVE_HOST_INFO_BACKOFF_MS;
+		peer->host_info_backoff_ms = backoff;
+		peer->host_info_retry_at = jiffies + msecs_to_jiffies(backoff);
+		if (peer->host_info != TBV_HOST_INFO_UNSUPPORTED)
+			pr_info("peer %u: no HOST_INFO from the remote host; routing to it by link, asking again in %u ms\n",
+				peer->peer_id, backoff);
+		peer->host_info = TBV_HOST_INFO_UNSUPPORTED;
+	}
+	mutex_unlock(&state->lock);
+	return ret;
+}
+
 int tbv_native_control_handle_packet(struct tbv_state *state,
 				     struct tb_xdomain *source_xd,
 				     const void *buf, size_t size)
@@ -416,6 +754,9 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 		return 0;
 	if (tbv_dmabuf_handle_packet(state, source_xd, buf, size))
 		return 1;
+	ret = tbv_native_control_handle_host_info(state, source_xd, buf, size);
+	if (ret != -ENOENT)
+		return ret;
 
 	ret = tbv_native_wire_parse_hello(buf, size, &remote, &info);
 	if (ret == -EPROTONOSUPPORT) {
@@ -821,6 +1162,30 @@ static void tbv_native_control_work(struct work_struct *work)
 			tbv_ibdev_rail_event(state, rail, true);
 			tbv_rail_put(rail);
 		} else {
+			mutex_unlock(&state->lock);
+		}
+	}
+
+	if (tbv_rail_data_ready(rail)) {
+		bool query;
+
+		mutex_lock(&state->lock);
+		query = !peer->host_info_queried;
+		peer->host_info_queried = true;
+		mutex_unlock(&state->lock);
+		ret = 0;
+		for (attempt = 0; query && attempt < TBV_NATIVE_HOST_INFO_TRIES;
+		     attempt++) {
+			ret = tbv_native_control_query_host_info(state, peer,
+								 true);
+			if (!ret || ret == -EOPNOTSUPP || ret == -ENODEV)
+				break;
+		}
+		/* A link flap is not an answer: ask on the next run. */
+		if (query && ret && ret != -EOPNOTSUPP && ret != -ENODEV &&
+		    ret != -ETIMEDOUT) {
+			mutex_lock(&state->lock);
+			peer->host_info_queried = false;
 			mutex_unlock(&state->lock);
 		}
 	}

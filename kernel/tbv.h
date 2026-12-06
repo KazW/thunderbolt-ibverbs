@@ -300,6 +300,13 @@ struct tbv_rail {
 	bool native_work_stop;
 };
 
+enum tbv_host_info_state {
+	TBV_HOST_INFO_UNKNOWN,
+	TBV_HOST_INFO_KNOWN,
+	/* The peer's build does not answer HOST_INFO. */
+	TBV_HOST_INFO_UNSUPPORTED,
+};
+
 struct tbv_peer {
 	struct list_head node;
 	refcount_t refcnt;
@@ -324,6 +331,28 @@ struct tbv_peer {
 	 */
 	u8 remote_host_id[16];
 	bool remote_host_known;
+	/*
+	 * The remote host's RoCE GIDs from HOST_INFO (state->lock), used to
+	 * route a QP to the host that owns its destination GID.
+	 */
+	u8 (*remote_gids)[16];
+	u32 remote_gid_count;
+	u8 host_info;
+	/* HOST_INFO timeouts in a row; UNSUPPORTED at TRIES. */
+	u8 host_info_failures;
+	bool host_info_queried;
+	/* The host owns more GIDs than it sent: a candidate for any GID. */
+	bool host_info_truncated;
+	/* When an UNSUPPORTED peer may be asked again, and the next backoff. */
+	unsigned long host_info_retry_at;
+	unsigned int host_info_backoff_ms;
+	/*
+	 * The sequence number of the outstanding HOST_INFO request, if
+	 * host_info_waiting; written under control_lock, read by the RX
+	 * handler to tell its ACK from a late one.
+	 */
+	u32 host_info_seq;
+	bool host_info_waiting;
 	/* Descriptor rendezvous replay watermark, protected by state->lock. */
 	u64 dmabuf_rx_token;
 };
@@ -443,6 +472,8 @@ const char *tbv_ibdev_roce_netdev_name(void);
  * negative errno if an up event failed to publish (the rail is then
  * permanently marked failed and will be skipped on retry).
  */
+void tbv_ibdev_release_rail_qps(struct tbv_state *state,
+				struct tbv_rail *rail);
 int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 			 bool joined);
 void tbv_ibdev_rx_frame(struct tbv_state *state, struct tbv_path *rx_path,
@@ -464,6 +495,8 @@ void tbv_native_control_legacy_stop(void);
 int tbv_native_control_handle_packet(struct tbv_state *state,
 				     struct tb_xdomain *source_xd,
 				     const void *buf, size_t size);
+int tbv_native_control_query_host_info(struct tbv_state *state,
+				       struct tbv_peer *peer, bool wait);
 void tbv_native_control_init_rail(struct tbv_rail *rail,
 				  struct tbv_peer *peer);
 void tbv_native_control_queue_rail(struct tbv_state *state,
