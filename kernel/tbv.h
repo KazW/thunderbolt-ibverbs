@@ -168,6 +168,18 @@ struct tbv_path {
 	u16 tx_data_seq;
 	u16 rx_data_seq_next;
 	bool rx_data_seq_valid;
+	/*
+	 * Cumulative credit return (TBV_NATIVE_WIRE_CAP_CREDIT_SYNC at both
+	 * ends): rx_credit_total counts the credits this end has returned,
+	 * tx_credit_seen the total last heard from the remote receiver.
+	 * credit_probe_work asks for the total when the path stays stalled.
+	 */
+	bool credit_sync;
+	bool credit_probe_armed;
+	u32 rx_credit_total;
+	u32 tx_credit_seen;
+	s64 credit_probe_mark;
+	struct delayed_work credit_probe_work;
 	spinlock_t tx_lock;
 	struct list_head tx_free;
 	struct list_head tx_control_free;
@@ -201,6 +213,14 @@ struct tbv_path {
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;
 	atomic64_t data_rx_lost;
+	atomic64_t data_rx_crc_error;
+	atomic64_t credit_sync_received;
+	atomic64_t credit_sync_adopted;
+	atomic64_t credit_requests_sent;
+	atomic64_t credit_requests_answered;
+	atomic64_t credit_requests_ignored;
+	atomic64_t credit_tail_lost;
+	atomic64_t credit_test_dropped;
 	/* Frame bytes, headers included, of every frame this path moved. */
 	atomic64_t tx_bytes;
 	atomic64_t rx_bytes;
@@ -527,7 +547,11 @@ int tbv_path_start_rings(struct tbv_path *path);
 int tbv_path_enable_tunnel(struct tbv_path *path, struct tb_xdomain *xd,
 			   int remote_transmit_path);
 int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd);
-void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size);
+#ifdef TBV_DEV_PARAMS
+extern u32 tbv_path_credit_drop;
+#endif
+void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size,
+				     bool credit_sync);
 void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits);
 int tbv_path_claim_tx_frames(struct tbv_path *path, u32 frames,
 			     struct list_head *list);

@@ -66,6 +66,13 @@ enum tbv_native_wire_cap {
 	TBV_NATIVE_WIRE_CAP_MULTI_RAIL = 1u << 2,
 	/* Verbs-owned descriptor transport and kernel USB4 rendezvous. */
 	TBV_NATIVE_WIRE_CAP_DMABUF_VERBS = 1u << 4,
+	/*
+	 * PATH_CREDIT frames carry the receiver's cumulative credit total
+	 * (TBV_NATIVE_DATA_F_CREDIT_SYNC) and a stalled sender may ask for it
+	 * (TBV_NATIVE_DATA_F_CREDIT_REQUEST). Used on a path only when both
+	 * ends advertise it; older builds ignore the bit and keep deltas.
+	 */
+	TBV_NATIVE_WIRE_CAP_CREDIT_SYNC = 1u << 5,
 };
 
 enum tbv_native_wire_path_flag {

@@ -335,7 +335,7 @@ int tbv_loopback_start(struct tbv_state *state)
 		tbv_loop_rails[i]->remote_tx_hop = 1;
 		tbv_loop_rails[i]->remote_rx_hop = 1;
 		tbv_path_set_remote_rx_capacity(&tbv_loop_rails[i]->path,
-			tbv_loop_rails[1 - i]->path.cfg.rx_ring_size);
+			tbv_loop_rails[1 - i]->path.cfg.rx_ring_size, false);
 		mutex_unlock(&state->lock);
 	}
 
