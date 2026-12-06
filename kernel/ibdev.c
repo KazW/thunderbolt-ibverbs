@@ -575,6 +575,9 @@ static void tbv_qp_return_remote_recv_credit(struct tbv_qp *tqp);
 static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 						       struct tbv_path **paths,
 						       u32 max_paths);
+static u32 tbv_get_qp_cancel_paths(struct tbv_qp *tqp,
+				   struct tbv_path ***pathsp);
+static void tbv_put_qp_cancel_paths(struct tbv_path **paths, u32 count);
 static void tbv_release_path_refs(struct tbv_path **paths, u32 path_count);
 static int tbv_send_ack(struct tbv_qp *tqp, u32 dest_qp, u32 src_qp,
 			u32 psn, int status);
@@ -1612,7 +1615,7 @@ static void tbv_qp_flush_reads(struct tbv_qp *tqp, struct list_head *flush)
 static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 {
 	struct tbv_qp *tqp;
-	struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS] = {};
+	struct tbv_path **paths;
 	u32 path_count = 0;
 	u32 i;
 
@@ -1634,28 +1637,39 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 		return;
 	}
 
-	mutex_lock(&tqp->owner->lock);
-	path_count = tbv_collect_native_data_paths_for_qp_locked(
-		tqp, paths, ARRAY_SIZE(paths));
-	mutex_unlock(&tqp->owner->lock);
-
-	if (!path_count) {
+	path_count = tbv_get_qp_cancel_paths(tqp, &paths);
+	if (!paths) {
+		/* None holds frames, or no memory: the QP's own rail. */
 		tbv_path_cancel_data_owner_ctx(&tqp->rail->path, send);
 		return;
 	}
 
 	for (i = 0; i < path_count; i++)
 		tbv_path_cancel_data_owner_ctx(paths[i], send);
-	tbv_release_path_refs(paths, path_count);
+	tbv_put_qp_cancel_paths(paths, path_count);
 }
 
 static void tbv_cancel_read_ctx_packets(struct tbv_read_ctx *read)
 {
-	/* See tbv_cancel_send_ctx_packets() for the per-rail invariant. */
+	struct tbv_path **paths;
+	struct tbv_qp *tqp;
+	u32 path_count;
+	u32 i;
+
 	if (!read || !read->tqp || !read->tqp->rail)
 		return;
-	tbv_path_cancel_data_done_ctx(&read->tqp->rail->path,
-				      tbv_read_tx_done, read);
+	tqp = read->tqp;
+	/* The request may have left on another link to the host. */
+	path_count = tbv_get_qp_cancel_paths(tqp, &paths);
+	if (!paths) {
+		tbv_path_cancel_data_done_ctx(&tqp->rail->path,
+					      tbv_read_tx_done, read);
+		return;
+	}
+	for (i = 0; i < path_count; i++)
+		tbv_path_cancel_data_done_ctx(paths[i], tbv_read_tx_done,
+					      read);
+	tbv_put_qp_cancel_paths(paths, path_count);
 }
 
 static bool tbv_rail_get_data_ready_locked(struct tbv_rail *rail)
@@ -2256,9 +2270,15 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 	}
 }
 
+/*
+ * @any: every rail that holds TX frames, ready or not, as for
+ * cancellation; otherwise only the rails data may use now. With @paths
+ * NULL (@any only) counts them and takes no reference.
+ */
 static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
 					      struct tbv_path **paths,
-					      u32 count, u32 max_paths)
+					      u32 count, u32 max_paths,
+					      bool any)
 {
 	struct tbv_rail *rail;
 
@@ -2267,12 +2287,31 @@ static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
 	list_for_each_entry(rail, &peer->rails, node) {
 		if (count == max_paths)
 			break;
-		if (!tbv_rail_get_data_ready_locked(rail))
+		if (any) {
+			/*
+			 * The rail stays allocated while listed under
+			 * state->lock; a path that is idle or torn down
+			 * has nothing to cancel.
+			 */
+			if (!tbv_path_tx_busy(&rail->path))
+				continue;
+			if (!paths) {
+				count++;
+				continue;
+			}
+			if (!refcount_inc_not_zero(&rail->refcnt))
+				continue;
+		} else if (!tbv_rail_get_data_ready_locked(rail)) {
 			continue;
+		}
 		paths[count++] = &rail->path;
 	}
 	return count;
 }
+
+static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
+				       struct tbv_path **paths, u32 max_paths,
+				       bool any);
 
 /*
  * The ready data paths of a native QP: its own link's rails first, then
@@ -2283,19 +2322,62 @@ static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 						       struct tbv_path **paths,
 						       u32 max_paths)
 {
+	return tbv_collect_qp_paths_locked(tqp, paths, max_paths, false);
+}
+
+/*
+ * Every path the QP's frames may sit on, ready or not, that holds TX
+ * frames. Cancellation must reach a rail that has left data selection
+ * (quarantined, or its remote end gone): the frames queued or in flight
+ * there hold the QP's references until they are canceled, and a destroy
+ * would time out. Returns referenced paths in *@pathsp, an array to free
+ * with tbv_put_qp_cancel_paths(); sized by the busy rails, not by the cap
+ * on data paths.
+ */
+static u32 tbv_get_qp_cancel_paths(struct tbv_qp *tqp,
+				   struct tbv_path ***pathsp)
+{
+	struct tbv_path **paths = NULL;
+	u32 count;
+
+	*pathsp = NULL;
+	mutex_lock(&tqp->owner->lock);
+	count = tbv_collect_qp_paths_locked(tqp, NULL, U32_MAX, true);
+	if (count)
+		paths = kcalloc(count, sizeof(*paths), GFP_KERNEL);
+	if (paths)
+		count = tbv_collect_qp_paths_locked(tqp, paths, count, true);
+	else
+		count = 0;
+	mutex_unlock(&tqp->owner->lock);
+	*pathsp = paths;
+	return count;
+}
+
+static void tbv_put_qp_cancel_paths(struct tbv_path **paths, u32 count)
+{
+	tbv_release_path_refs(paths, count);
+	kfree(paths);
+}
+
+static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
+				       struct tbv_path **paths, u32 max_paths,
+				       bool any)
+{
 	struct tbv_peer *peer;
 	struct tbv_peer *pos;
 	u32 count;
 
 	lockdep_assert_held(&tqp->owner->lock);
 
-	if (!tqp->rail || max_paths == 0)
+	if (!tqp->rail || max_paths == 0 || (!paths && !any))
 		return 0;
 	peer = tqp->rail->peer;
 	if (!peer)
 		return 0;
 
-	count = tbv_collect_peer_data_paths_locked(peer, paths, 0, max_paths);
+	count = tbv_collect_peer_data_paths_locked(peer, paths, 0, max_paths,
+						   any);
 	if (!peer->remote_host_known)
 		return count;
 
@@ -2313,7 +2395,7 @@ static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 		    !tbv_peer_same_nhi(pos, peer))
 			continue;
 		count = tbv_collect_peer_data_paths_locked(pos, paths, count,
-							   max_paths);
+							   max_paths, any);
 	}
 	return count;
 }

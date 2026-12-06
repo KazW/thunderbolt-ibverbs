@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/thunderbolt.h>
+#include <linux/wait_bit.h>
 
 #include "../proto/native_data.h"
 #include "tbv.h"
@@ -1084,6 +1085,7 @@ void tbv_path_init(struct tbv_path *path,
 	INIT_DELAYED_WORK(&path->credit_probe_work,
 			  tbv_path_credit_probe_work);
 	atomic_set(&path->tx_inflight, 0);
+	atomic_set(&path->tx_cancel_users, 0);
 	path->local_transmit_path = -1;
 	path->local_tx_hop = -1;
 	path->local_rx_hop = -1;
@@ -3322,6 +3324,47 @@ static bool tbv_path_frame_matches(const struct tbv_data_frame *f,
 	return done && done_ctx && f->done == done && f->done_ctx == done_ctx;
 }
 
+/*
+ * Whether a cancellation has anything to look at: the path runs (not torn
+ * down) and holds TX frames, queued or in flight. Caller holds tx_lock.
+ */
+static bool tbv_path_tx_busy_locked(struct tbv_path *path)
+{
+	lockdep_assert_held(&path->tx_lock);
+
+	if (path->tx_cancel_closed ||
+	    (path->state != TBV_PATH_RING_STARTED &&
+	     path->state != TBV_PATH_TUNNEL_ENABLED))
+		return false;
+	return path->tx_data_queued || path->tx_zcopy_queued ||
+	       path->tx_raw_stream_active ||
+	       !list_empty(&path->tx_zcopy_inflight) ||
+	       atomic_read(&path->tx_inflight);
+}
+
+bool tbv_path_tx_busy(struct tbv_path *path)
+{
+	unsigned long flags;
+	bool busy;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	busy = tbv_path_tx_busy_locked(path);
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	return busy;
+}
+
+static void tbv_path_cancel_users_put(struct tbv_path *path)
+{
+	if (atomic_dec_and_test(&path->tx_cancel_users))
+		wake_up_var(&path->tx_cancel_users);
+}
+
+/*
+ * Cancels the matching frames of a running path. One that is idle or
+ * being torn down is left alone before anything is allocated; past the
+ * check, tx_cancel_users keeps tbv_path_destroy() from freeing the frames
+ * this still uses.
+ */
 static void tbv_path_cancel_data_match(struct tbv_path *path,
 				       tbv_path_tx_done_fn done, void *done_ctx,
 				       void *owner_ctx)
@@ -3341,6 +3384,8 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 
 	if ((!done || !done_ctx) && !owner_ctx)
 		return;
+	if (!tbv_path_tx_busy(path))
+		return;
 
 	done_max = max_t(u32, path->tx_frame_count, 1);
 	done_list = kvcalloc(done_max, sizeof(*done_list), GFP_KERNEL);
@@ -3348,6 +3393,12 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 		return;
 
 	spin_lock_irqsave(&path->tx_lock, flags);
+	if (!tbv_path_tx_busy_locked(path)) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		kvfree(done_list);
+		return;
+	}
+	atomic_inc(&path->tx_cancel_users);
 	if (owner_ctx && path->tx_raw_stream_active &&
 	    path->tx_raw_stream_owner == owner_ctx) {
 		path->tx_raw_stream_active = false;
@@ -3445,6 +3496,7 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 
 	if (raw_stream_canceled)
 		tbv_path_schedule_tx(path);
+	tbv_path_cancel_users_put(path);
 }
 
 void tbv_path_cancel_data_done_ctx(struct tbv_path *path,
@@ -3583,6 +3635,19 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 	bool tunnel_enabled = path->state == TBV_PATH_TUNNEL_ENABLED;
 	bool rings_started = tunnel_enabled ||
 			     path->state == TBV_PATH_RING_STARTED;
+	unsigned long flags;
+
+	/*
+	 * A QP's cancellation may walk a rail that is not ready
+	 * (tbv_collect_qp_cancel_paths_locked()), and shutdown destroys the
+	 * path while the rail is still listed: close the path to them and
+	 * wait for the ones under way, which use the frames freed below.
+	 */
+	spin_lock_irqsave(&path->tx_lock, flags);
+	path->tx_cancel_closed = true;
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	wait_var_event(&path->tx_cancel_users,
+		       !atomic_read(&path->tx_cancel_users));
 
 	/* Build jobs hold rail references, so none is left by now. */
 	cancel_delayed_work_sync(&path->build_work);

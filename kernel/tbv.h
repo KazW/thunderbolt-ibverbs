@@ -221,6 +221,14 @@ struct tbv_path {
 	u32 build_active;
 	struct delayed_work build_work;
 	atomic_t tx_inflight;
+	/*
+	 * Frame cancellation (tbv_path_cancel_data_match()) against teardown:
+	 * tbv_path_destroy() sets tx_cancel_closed under tx_lock, then waits
+	 * for tx_cancel_users, the cancellations still using the frames, to
+	 * drop to zero before it frees them.
+	 */
+	bool tx_cancel_closed;
+	atomic_t tx_cancel_users;
 	atomic64_t data_tx_enqueued;
 	atomic64_t data_tx_posted;
 	atomic64_t data_tx_completed;
@@ -614,6 +622,7 @@ void tbv_path_kick_tx(struct tbv_path *path);
 void tbv_path_cancel_data_done_ctx(struct tbv_path *path,
 				   tbv_path_tx_done_fn done, void *done_ctx);
 void tbv_path_cancel_data_owner_ctx(struct tbv_path *path, void *owner_ctx);
+bool tbv_path_tx_busy(struct tbv_path *path);
 void tbv_native_rx_progress_debugfs_show(struct seq_file *s);
 void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd);
 
