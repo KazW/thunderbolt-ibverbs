@@ -455,6 +455,13 @@ struct tbv_qp {
 	bool destroying;
 	bool destroy_failed;
 	bool destroyed;
+	/*
+	 * Multi-hop (route.h): set at INIT->RTR when the QP reaches its
+	 * destination node through neighbour route_via; every frame it sends
+	 * then carries a routed header. 0: a direct link.
+	 */
+	u16 route_dst;
+	u16 route_via;
 };
 
 struct tbv_ah {
@@ -2642,10 +2649,62 @@ static bool tbv_qp_prepare_dest(struct tbv_ibdev *dev,
 	tbv_resolve_dest_host_locked(state, &rdma_ah_read_grh(ah)->dgid, false,
 				     dev->rail ? dev->rail->peer : NULL, host,
 				     &gid_missed);
+	if (gid_missed) {
+		u16 node;
+
+		/* A host further away, known from its advertisements. */
+		gid_missed = !tbv_route_find_gid_locked(
+			state, rdma_ah_read_grh(ah)->dgid.raw, host, &node);
+	}
 	mutex_unlock(&state->lock);
 	if (gid_missed)
 		tbv_refresh_host_info(state);
 	return false;
+}
+
+static bool tbv_peer_multihop_locked(const struct tbv_peer *peer)
+{
+	const struct tbv_rail *rail;
+
+	list_for_each_entry(rail, &peer->rails, node)
+		if (tbv_rail_data_ready(rail) && !rail->removing &&
+		    READ_ONCE(rail->path.multihop))
+			return true;
+	return false;
+}
+
+/*
+ * When the QP's destination host has no usable direct link, or a test rule
+ * sends its traffic through a neighbour (route_force in debugfs), the QP is
+ * routed: bound to the links of the next hop (@via), with @dst and @via
+ * set to the node ids its frames are tagged with. Returns 0 with *@dst 0
+ * when the QP goes direct.
+ */
+static int tbv_qp_route_locked(struct tbv_qp *tqp, struct tbv_state *state,
+			       u16 dst_node, bool direct,
+			       u8 via[16], u16 *dst, u16 *via_node)
+{
+	int ret;
+
+	*dst = 0;
+	*via_node = 0;
+	if (!dst_node)
+		return direct ? 0 : -ENETUNREACH;
+	ret = tbv_route_forced_locked(state, dst_node, via, via_node);
+	if (ret == -ENOENT) {
+		if (direct)
+			return 0;
+		ret = tbv_route_next_hop_locked(state, dst_node, via, via_node);
+	}
+	if (ret)
+		return ret == -EHOSTUNREACH ? -ENETUNREACH : ret;
+	if (tbv_dmabuf_verbs_enabled()) {
+		pr_warn_ratelimited("qp %u: DMA-BUF verbs cannot be routed through another host\n",
+				    tqp->base.qp_num);
+		return -EOPNOTSUPP;
+	}
+	*dst = dst_node;
+	return 0;
 }
 
 /*
@@ -2655,15 +2714,19 @@ static bool tbv_qp_prepare_dest(struct tbv_ibdev *dev,
  * QPs reach any host the GID resolves to (tbv_resolve_dest_host_locked()).
  * Among the links to that host, tbv_pick_peer_for_host_locked() picks one;
  * the QP then stripes over the rails of every link to that host
- * (tbv_collect_native_data_paths_for_qp_locked()). Returns 0 with *@railp
- * NULL when the QP keeps its rail, else a referenced, counted rail for the
- * caller to bind.
+ * (tbv_collect_native_data_paths_for_qp_locked()). A host with no usable
+ * direct link, or one a route_force rule names, is reached through the
+ * routing table instead (tbv_qp_route_locked()): the QP is bound to a link
+ * to the next hop and *@route_dst and *@route_via are set. Returns 0 with
+ * *@railp NULL when the QP keeps its rail, else a referenced, counted rail
+ * for the caller to bind.
  */
 static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 					  struct tbv_ibdev *dev,
 					  const struct rdma_ah_attr *ah,
 					  bool local, struct tbv_rail **railp,
-					  bool *counted)
+					  bool *counted, u16 *route_dst,
+					  u16 *route_via)
 {
 	struct tbv_state *state = dev->state;
 	const union ib_gid *dgid = &rdma_ah_read_grh(ah)->dgid;
@@ -2671,28 +2734,57 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 	struct tbv_peer *chosen;
 	struct tbv_rail *rail;
 	bool gid_missed;
+	bool resolved;
+	u16 dst_node = 0;
 	u8 host[16];
+	u8 via[16];
+	int ret;
 
 	lockdep_assert_held(&state->lock);
 
 	*railp = NULL;
 	*counted = false;
+	*route_dst = 0;
+	*route_via = 0;
 	if (!tqp->rail || !tqp->rail->peer)
 		return 0;
 	home = dev->rail ? dev->rail->peer : tqp->rail->peer;
-	if (!tbv_resolve_dest_host_locked(state, dgid, local, home, host,
-					  &gid_missed)) {
+	resolved = tbv_resolve_dest_host_locked(state, dgid, local, home, host,
+						&gid_missed);
+	if (!local && (!resolved || gid_missed) &&
+	    tbv_route_find_gid_locked(state, dgid->raw, host, &dst_node))
+		resolved = true;
+	if (!resolved) {
 		pr_warn_ratelimited("qp %u: no linked host owns GID %pI6\n",
 				    tqp->base.qp_num, dgid->raw);
 		return -EHOSTUNREACH;
 	}
+	if (!dst_node)
+		dst_node = tbv_route_host_node_locked(state, host);
 
 	chosen = tbv_pick_peer_for_host_locked(state, host, home, tqp->rail,
 					       tqp->rail_binding_counted);
-	if (!chosen) {
-		pr_warn_ratelimited("qp %u: no data-ready link to host %16phN\n",
-				    tqp->base.qp_num, host);
-		return -ENETUNREACH;
+	ret = tbv_qp_route_locked(tqp, state, dst_node, chosen != NULL,
+				  via, route_dst, route_via);
+	if (ret) {
+		pr_warn_ratelimited("qp %u: no data-ready link or route to host %16phN (%d)\n",
+				    tqp->base.qp_num, host, ret);
+		return ret;
+	}
+	if (*route_dst) {
+		chosen = tbv_pick_peer_for_host_locked(state, via, home,
+						       tqp->rail,
+						       tqp->rail_binding_counted);
+		if (!chosen || !tbv_peer_multihop_locked(chosen)) {
+			pr_warn_ratelimited("qp %u: no multi-hop link to relay host %16phN\n",
+					    tqp->base.qp_num, via);
+			*route_dst = 0;
+			*route_via = 0;
+			return -ENETUNREACH;
+		}
+		pr_info("qp %u: routed to node 0x%04x through node 0x%04x (peer %u)\n",
+			tqp->base.qp_num, *route_dst, *route_via,
+			chosen->peer_id);
 	}
 	if (chosen == tqp->rail->peer)
 		return 0;
@@ -2709,8 +2801,9 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 /*
  * Another link to the host @rail leads to, for a QP bound to @rail, which
  * is going away: a referenced, counted rail of the link picked as for a
- * new binding, or NULL. Not with DMA-BUF verbs (a transfer runs on the
- * bound rail itself).
+ * new binding, or NULL. Not for a routed QP (the routing table decides
+ * where its relay is) nor with DMA-BUF verbs (a transfer runs on the bound
+ * rail itself).
  */
 static struct tbv_rail *
 tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
@@ -2722,7 +2815,7 @@ tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
 	lockdep_assert_held(&tqp->owner->lock);
 
 	*counted = false;
-	if (tbv_dmabuf_verbs_enabled() ||
+	if (READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||
 	    tqp->type == IB_QPT_GSI || !rail->peer ||
 	    !rail->peer->remote_host_known ||
 	    READ_ONCE(tqp->state) == IB_QPS_ERR)
@@ -2742,9 +2835,9 @@ tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
  * (tbv_collect_qp_paths_locked()) and sends again what @rail lost. Such a
  * QP's data and cancel paths follow tqp->rail only under state->lock, which
  * the swap holds, so the old binding is dropped at once (the lockless
- * readers are DMA-BUF QPs, which are not moved this way). Without another
- * link (or for a DMA-BUF QP, tbv_qp_sibling_rail_locked()) the QP goes to
- * ERR and binds back to its
+ * readers are routed and DMA-BUF QPs, which are not moved this way).
+ * Without another link (or for a routed or DMA-BUF QP,
+ * tbv_qp_sibling_rail_locked()) the QP goes to ERR and binds back to its
  * own device's rail. A QP whose own device is going away too keeps the
  * binding; its destroy drops it.
  */
@@ -2902,6 +2995,51 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 			continue;
 		}
 		tbv_qp_release_foreign_rail(found, rail);
+		tbv_qp_put(found);
+	}
+}
+
+/*
+ * After the routing table changed: routed QPs whose relay is no longer a
+ * neighbour, or whose destination is no longer reachable, go to ERR, so
+ * their work requests fail now instead of after their retries.
+ */
+void tbv_ibdev_check_routed_qps(struct tbv_state *state)
+{
+	unsigned long index = 0;
+
+	for (;;) {
+		struct tbv_qp *found = NULL;
+		struct tbv_qp *tqp;
+		unsigned long flags;
+		bool ok;
+
+		xa_lock_irqsave(&state->verbs_qps_xa, flags);
+		xa_for_each_start(&state->verbs_qps_xa, index, tqp, index) {
+			if (READ_ONCE(tqp->route_dst) && !tqp->closing &&
+			    READ_ONCE(tqp->state) != IB_QPS_ERR &&
+			    refcount_inc_not_zero(&tqp->refs)) {
+				found = tqp;
+				break;
+			}
+		}
+		xa_unlock_irqrestore(&state->verbs_qps_xa, flags);
+		if (!found)
+			return;
+
+		index++;
+		mutex_lock(&state->lock);
+		ok = tbv_route_qp_reachable_locked(state,
+						   READ_ONCE(found->route_dst),
+						   READ_ONCE(found->route_via));
+		mutex_unlock(&state->lock);
+		if (!ok && tbv_qp_mark_error(found)) {
+			if (state->route)
+				atomic64_inc(&state->route->qp_route_lost);
+			pr_info("qp %u: route to node 0x%04x through node 0x%04x is gone; QP moved to error\n",
+				found->base.qp_num, found->route_dst,
+				found->route_via);
+		}
 		tbv_qp_put(found);
 	}
 }
@@ -3264,8 +3402,16 @@ tbv_select_read_response_path(struct tbv_state *state, struct tbv_qp *tqp,
 
 	*selected_ref = false;
 
+	/*
+	 * A routed QP's responses take its own links: the request may have
+	 * come over a link to another host on an asymmetric route.
+	 */
 	if (rx_path && tbv_rail_data_ready(rx_path->rail) &&
-	    !rx_path->rail->removing)
+	    !rx_path->rail->removing &&
+	    (!READ_ONCE(tqp->route_dst) ||
+	     (rx_path->rail->peer->remote_host_known &&
+	      !memcmp(rx_path->rail->peer->remote_host_id,
+		      tqp->rail->peer->remote_host_id, 16))))
 		return rx_path;
 
 	mutex_lock(&state->lock);
@@ -3988,6 +4134,8 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	u32 gen = 0;
 	bool route_counted = false;
 	bool old_counted = false;
+	u16 route_dst = 0;
+	u16 route_via = 0;
 	bool route;
 	int ret = 0;
 
@@ -4019,7 +4167,8 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 		mutex_lock(&dev->state->lock);
 		ret = tbv_qp_select_dest_rail_locked(tqp, dev, &attr->ah_attr,
 						     local, &route_rail,
-						     &route_counted);
+						     &route_counted,
+						     &route_dst, &route_via);
 		if (ret) {
 			mutex_unlock(&dev->state->lock);
 			return ret;
@@ -4032,6 +4181,10 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	if (ret)
 		goto out_unlock;
 
+	if (route && cur_state == IB_QPS_INIT && next_state == IB_QPS_RTR) {
+		WRITE_ONCE(tqp->route_dst, route_dst);
+		WRITE_ONCE(tqp->route_via, route_via);
+	}
 	if (route_rail && cur_state == IB_QPS_INIT &&
 	    next_state == IB_QPS_RTR) {
 		old_rail = tqp->rail;
@@ -5446,7 +5599,7 @@ static bool tbv_send_ctx_allows_raw_zcopy(const struct tbv_send_ctx *ctx)
 	 * that is still consuming raw bytes from the earlier attempt, and
 	 * arbitrary user payload cannot be distinguished from a new frame header.
 	 */
-	return ctx && !ctx->retryable;
+	return ctx && !ctx->retryable && !READ_ONCE(ctx->tqp->route_dst);
 }
 
 static bool tbv_page_zcopy_safe(struct page *page)
@@ -5526,6 +5679,20 @@ static bool tbv_send_ctx_has_imm(const struct tbv_send_ctx *ctx)
 	       ctx->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
 }
 
+/* Routed QPs tag every frame they send with the route (route.h). */
+static void tbv_qp_route_header(const struct tbv_qp *tqp,
+				struct tbv_native_data_header *hdr)
+{
+	u16 dst = tqp ? READ_ONCE(tqp->route_dst) : 0;
+
+	if (!dst)
+		return;
+	hdr->routed = 1;
+	hdr->hop_limit = TBV_NATIVE_DATA_ROUTE_HOP_LIMIT;
+	hdr->route_dst = dst;
+	hdr->route_src = tbv_route_local_node(tqp->owner);
+}
+
 static void tbv_send_ctx_build_native_header(struct tbv_send_ctx *ctx,
 					     u32 offset, u32 payload_len,
 					     bool last, bool block,
@@ -5562,6 +5729,7 @@ static void tbv_send_ctx_build_native_header(struct tbv_send_ctx *ctx,
 		hdr->frag_offset = offset;
 		hdr->rkey = ctx->rkey;
 	}
+	tbv_qp_route_header(tqp, hdr);
 }
 
 /*
@@ -5778,6 +5946,7 @@ static int tbv_read_resp_build_chunk(struct tbv_read_resp_ctx *ctx,
 		resp.imm_data = total_len;
 		resp.remote_addr = 0;
 		resp.frag_offset = offset;
+		tbv_qp_route_header(ctx->tqp, &resp);
 
 		len = tbv_native_data_build_header(f->buf, packet_len, &resp);
 		if (len < 0) {
@@ -6534,6 +6703,7 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 		hdr.imm_data = read->total_len;
 		hdr.remote_addr = read->remote_addr;
 		hdr.rkey = read->rkey;
+		tbv_qp_route_header(tqp, &hdr);
 
 		len = tbv_native_data_build_header(frame, sizeof(frame), &hdr);
 		if (len < 0) {
@@ -7380,6 +7550,7 @@ static int tbv_send_ack_on_path(struct tbv_qp *tqp,
 	hdr.src_qp = src_qp;
 	hdr.psn = psn;
 	hdr.imm_data = status;
+	tbv_qp_route_header(tqp, &hdr);
 
 	len = tbv_native_data_build_header(frame, sizeof(frame), &hdr);
 	if (len < 0)
@@ -7455,6 +7626,7 @@ static int tbv_send_read_ack_on_path(struct tbv_qp *tqp,
 	hdr.src_qp = src_qp;
 	hdr.psn = psn;
 	hdr.imm_data = status;
+	tbv_qp_route_header(tqp, &hdr);
 
 	len = tbv_native_data_build_header(frame, sizeof(frame), &hdr);
 	if (len < 0)
@@ -7489,6 +7661,7 @@ static int tbv_send_read_status_on_path(struct tbv_qp *tqp,
 	hdr.psn = psn;
 	hdr.imm_data = total_len;
 	hdr.rkey = status ? 1 : 0;
+	tbv_qp_route_header(tqp, &hdr);
 
 	len = tbv_native_data_build_header(frame, sizeof(frame), &hdr);
 	if (len < 0)
@@ -7518,6 +7691,7 @@ static int tbv_send_recv_credit(struct tbv_qp *tqp, u32 dest_qp,
 	hdr.dest_qp = dest_qp;
 	hdr.src_qp = src_qp;
 	hdr.imm_data = credits;
+	tbv_qp_route_header(tqp, &hdr);
 
 	len = tbv_native_data_build_header(frame, sizeof(frame), &hdr);
 	if (len < 0)
@@ -10122,6 +10296,19 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 	if (!tqp) {
 		atomic64_inc(&state->data_rx_no_qp);
 		return;
+	}
+
+	if (hdr->routed && state->route) {
+		u16 dst = READ_ONCE(tqp->route_dst);
+
+		atomic64_inc(&state->route->endpoint_rx);
+		/* A routed QP takes routed frames only from its destination. */
+		if (dst && hdr->route_src != dst) {
+			atomic64_inc(&state->route->endpoint_rx_bad_src);
+			atomic64_inc(&state->data_rx_bad_peer);
+			tbv_qp_put(tqp);
+			return;
+		}
 	}
 
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_RECV_CREDIT) {

@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Multi-hop routing: node ids, distance-vector advertisements, the routing
+ * table (RIB) and the forwarding table (FIB) the relay uses. See route.h.
+ *
+ * Advertisements are TBV_NATIVE_DATA_OP_ROUTE control frames on the data
+ * rings, one per known host, sent every TBV_ROUTE_ADV_MS and at once when
+ * a link comes up or goes away. They take no data credit and may be lost;
+ * an entry lives TBV_ROUTE_HOLD_MS after its last advertisement, so it
+ * survives two lost rounds. Loops: split horizon with poisoned reverse (a
+ * route learned from a neighbour goes back to it as unreachable), a
+ * TBV_ROUTE_MAX_HOPS metric limit (counting to infinity stops there), a
+ * hop limit in every routed frame, and hosts lost from the FIB are
+ * advertised as unreachable for TBV_ROUTE_WITHDRAW_MS. A link going away
+ * drops the routes learned over it at once.
+ */
+
+#define pr_fmt(fmt) "thunderbolt_ibverbs: " fmt
+
+#include <linux/debugfs.h>
+#include <linux/jhash.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/thunderbolt.h>
+#include <linux/uaccess.h>
+
+#include "tbv.h"
+
+#define TBV_ROUTE_ADV_MS 1000
+#define TBV_ROUTE_HOLD_MS 3500
+#define TBV_ROUTE_WITHDRAW_MS 3000
+#define TBV_ROUTE_RX_QUEUE_MAX 256u
+/* Frames one neighbour gets in a round: self, hosts, withdrawn hosts. */
+#define TBV_ROUTE_ADV_MAX_FRAMES 48u
+
+static ushort route_node_id;
+module_param(route_node_id, ushort, 0444);
+MODULE_PARM_DESC(route_node_id,
+		 "Multi-hop node id of this host (1-65534); 0 derives one from the per-boot host id");
+
+struct tbv_route_rx_item {
+	struct list_head node;
+	u8 from[16];
+	struct tbv_native_route_adv adv;
+};
+
+static const u8 tbv_route_zero_host[16];
+
+u16 tbv_route_local_node(const struct tbv_state *state)
+{
+	return state->route ? state->route->node_id : 0;
+}
+
+static u32 tbv_route_link_lanes(u32 width)
+{
+	/* enum tb_link_width bits: SINGLE 1, DUAL 2, ASYM_TX 4, ASYM_RX 8. */
+	if (width & BIT(1))
+		return 2;
+	if (width & BIT(2))
+		return 3;
+	return 1;
+}
+
+static bool tbv_route_rail_usable_locked(struct tbv_rail *rail)
+{
+	return tbv_rail_data_ready(rail) && !rail->removing &&
+	       READ_ONCE(rail->path.multihop);
+}
+
+static bool tbv_route_peer_is_self_locked(const struct tbv_peer *peer)
+{
+	return peer->remote_host_known &&
+	       !memcmp(peer->remote_host_id, peer->state->native_host_id, 16);
+}
+
+static bool tbv_route_peer_to_locked(const struct tbv_peer *peer,
+				     const u8 host[16])
+{
+	return peer->remote_host_known && !tbv_route_peer_is_self_locked(peer) &&
+	       !memcmp(peer->remote_host_id, host, 16);
+}
+
+/*
+ * Bandwidth of the direct links to neighbour @host that can carry routed
+ * frames, in Mb/s: link speed times lanes per cable, once per cable with a
+ * usable rail (the rails of one cable share it). 0: none.
+ */
+static u32 tbv_route_link_bw_locked(struct tbv_state *state, const u8 host[16])
+{
+	struct tbv_peer *peer;
+	u64 bw = 0;
+
+	lockdep_assert_held(&state->lock);
+	list_for_each_entry(peer, &state->peers, node) {
+		struct tbv_rail *rail;
+
+		if (!tbv_route_peer_to_locked(peer, host))
+			continue;
+		list_for_each_entry(rail, &peer->rails, node) {
+			if (!tbv_route_rail_usable_locked(rail))
+				continue;
+			bw += (u64)max_t(u32, rail->link_speed, 1) * 1000 *
+			      tbv_route_link_lanes(rail->link_width);
+			break;
+		}
+	}
+	return min_t(u64, bw, U32_MAX - 1);
+}
+
+static void tbv_route_entry_del(struct tbv_route_entry *e)
+{
+	list_del(&e->node);
+	kfree(e);
+}
+
+/* The best RIB entry for @host: fewest hops, most bandwidth, lowest via. */
+static struct tbv_route_entry *
+tbv_route_best_locked(struct tbv_route_state *rs, const u8 host[16])
+{
+	struct tbv_route_entry *best = NULL;
+	struct tbv_route_entry *e;
+
+	list_for_each_entry(e, &rs->rib, node) {
+		if (memcmp(e->host, host, 16))
+			continue;
+		if (!best || e->hops < best->hops ||
+		    (e->hops == best->hops &&
+		     (e->bw_mbps > best->bw_mbps ||
+		      (e->bw_mbps == best->bw_mbps &&
+		       memcmp(e->via, best->via, 16) < 0))))
+			best = e;
+	}
+	return best;
+}
+
+static bool tbv_route_is_best_locked(struct tbv_route_state *rs,
+				     struct tbv_route_entry *e)
+{
+	return tbv_route_best_locked(rs, e->host) == e;
+}
+
+/* Whether another best route's host uses @e's node id. */
+static bool tbv_route_node_clash_locked(struct tbv_route_state *rs,
+					struct tbv_route_entry *e)
+{
+	struct tbv_route_entry *o;
+
+	if (e->node_id == rs->node_id)
+		return true;
+	list_for_each_entry(o, &rs->rib, node) {
+		if (o->node_id != e->node_id || !memcmp(o->host, e->host, 16))
+			continue;
+		if (tbv_route_is_best_locked(rs, o))
+			return true;
+	}
+	return false;
+}
+
+static void tbv_route_fib_put_paths(struct tbv_fib *fib)
+{
+	u32 i;
+	u32 j;
+
+	for (i = 0; i < fib->count; i++)
+		for (j = 0; j < fib->e[i].npaths; j++)
+			tbv_rail_put(fib->e[i].paths[j]->rail);
+}
+
+static void tbv_route_fib_free_rcu(struct rcu_head *head)
+{
+	struct tbv_fib *fib = container_of(head, struct tbv_fib, rcu);
+
+	tbv_route_fib_put_paths(fib);
+	kfree(fib);
+}
+
+/* The FIB from the RIB and the links that are up now. */
+static struct tbv_fib *tbv_route_fib_build_locked(struct tbv_route_state *rs)
+{
+	struct tbv_state *state = rs->state;
+	struct tbv_route_entry *e;
+	struct tbv_fib *fib;
+	u32 n = 0;
+
+	lockdep_assert_held(&state->lock);
+	list_for_each_entry(e, &rs->rib, node)
+		n++;
+	fib = kzalloc(struct_size(fib, e, n), GFP_KERNEL);
+	if (!fib)
+		return NULL;
+
+	list_for_each_entry(e, &rs->rib, node) {
+		struct tbv_fib_entry *fe = &fib->e[fib->count];
+		struct tbv_route_entry *via_best;
+		struct tbv_peer *peer;
+
+		if (!tbv_route_is_best_locked(rs, e))
+			continue;
+		if (tbv_route_node_clash_locked(rs, e)) {
+			atomic64_inc(&rs->node_collisions);
+			pr_warn_ratelimited("route: node 0x%04x is claimed by host %16phN and another; not routing to it\n",
+					    e->node_id, e->host);
+			continue;
+		}
+		via_best = tbv_route_best_locked(rs, e->via);
+		fe->node_id = e->node_id;
+		fe->via_node = via_best ? via_best->node_id : 0;
+		fe->hops = e->hops;
+		fe->bw_mbps = e->bw_mbps;
+		memcpy(fe->host, e->host, 16);
+		memcpy(fe->via, e->via, 16);
+		list_for_each_entry(peer, &state->peers, node) {
+			struct tbv_rail *rail;
+
+			if (!tbv_route_peer_to_locked(peer, e->via))
+				continue;
+			list_for_each_entry(rail, &peer->rails, node) {
+				if (fe->npaths == TBV_FIB_MAX_PATHS)
+					break;
+				if (!tbv_route_rail_usable_locked(rail))
+					continue;
+				refcount_inc(&rail->refcnt);
+				fe->paths[fe->npaths++] = &rail->path;
+			}
+		}
+		if (fe->npaths)
+			fib->count++;
+	}
+	return fib;
+}
+
+static bool tbv_route_fib_equal(const struct tbv_fib *a,
+				const struct tbv_fib *b)
+{
+	u32 i;
+
+	if (!a || !b)
+		return a == b;
+	if (a->count != b->count)
+		return false;
+	for (i = 0; i < a->count; i++) {
+		const struct tbv_fib_entry *x = &a->e[i];
+		const struct tbv_fib_entry *y = &b->e[i];
+
+		if (x->node_id != y->node_id || x->via_node != y->via_node ||
+		    x->hops != y->hops || x->bw_mbps != y->bw_mbps ||
+		    x->npaths != y->npaths || memcmp(x->host, y->host, 16) ||
+		    memcmp(x->via, y->via, 16) ||
+		    memcmp(x->paths, y->paths, x->npaths * sizeof(x->paths[0])))
+			return false;
+	}
+	return true;
+}
+
+static const struct tbv_fib_entry *
+tbv_route_fib_find(const struct tbv_fib *fib, u16 node_id)
+{
+	u32 i;
+
+	if (!fib)
+		return NULL;
+	for (i = 0; i < fib->count; i++)
+		if (fib->e[i].node_id == node_id)
+			return &fib->e[i];
+	return NULL;
+}
+
+static void tbv_route_note_withdrawn_locked(struct tbv_route_state *rs,
+					    const struct tbv_fib_entry *fe)
+{
+	u32 i;
+	u32 slot = 0;
+
+	for (i = 0; i < TBV_ROUTE_MAX_WITHDRAWN; i++) {
+		if (!memcmp(rs->withdrawn[i].host, fe->host, 16)) {
+			slot = i;
+			break;
+		}
+		if (time_before(rs->withdrawn[i].until,
+				rs->withdrawn[slot].until))
+			slot = i;
+	}
+	memcpy(rs->withdrawn[slot].host, fe->host, 16);
+	rs->withdrawn[slot].node_id = fe->node_id;
+	rs->withdrawn[slot].until = jiffies +
+				    msecs_to_jiffies(TBV_ROUTE_WITHDRAW_MS);
+}
+
+/*
+ * Rebuilds the FIB and publishes it when it changed. Returns whether it
+ * did. Hosts that left it are advertised as unreachable for a while.
+ */
+static bool tbv_route_fib_update_locked(struct tbv_route_state *rs)
+{
+	struct tbv_fib *old;
+	struct tbv_fib *fib;
+	u32 i;
+
+	lockdep_assert_held(&rs->state->lock);
+	fib = tbv_route_fib_build_locked(rs);
+	if (!fib)
+		return false;
+	old = rcu_dereference_protected(rs->fib,
+					lockdep_is_held(&rs->state->lock));
+	if (tbv_route_fib_equal(old, fib)) {
+		tbv_route_fib_put_paths(fib);
+		kfree(fib);
+		return false;
+	}
+	for (i = 0; old && i < old->count; i++) {
+		const struct tbv_fib_entry *ne;
+
+		ne = tbv_route_fib_find(fib, old->e[i].node_id);
+		if (!ne || memcmp(ne->host, old->e[i].host, 16))
+			tbv_route_note_withdrawn_locked(rs, &old->e[i]);
+	}
+	for (i = 0; i < fib->count; i++) {
+		u32 j;
+
+		for (j = 0; j < TBV_ROUTE_MAX_WITHDRAWN; j++)
+			if (!memcmp(rs->withdrawn[j].host, fib->e[i].host, 16))
+				memset(&rs->withdrawn[j], 0,
+				       sizeof(rs->withdrawn[j]));
+	}
+	rcu_assign_pointer(rs->fib, fib);
+	if (old)
+		call_rcu(&old->rcu, tbv_route_fib_free_rcu);
+	atomic64_inc(&rs->fib_changes);
+	return true;
+}
+
+/*
+ * Drops RIB entries that expired or whose neighbour has no usable link
+ * left. Returns whether any went.
+ */
+static bool tbv_route_expire_locked(struct tbv_route_state *rs)
+{
+	struct tbv_route_entry *e;
+	struct tbv_route_entry *tmp;
+	bool changed = false;
+
+	list_for_each_entry_safe(e, tmp, &rs->rib, node) {
+		if (time_after(jiffies, e->expires) ||
+		    !tbv_route_link_bw_locked(rs->state, e->via)) {
+			tbv_route_entry_del(e);
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+/* Applies one advertisement from neighbour @from. Returns whether the RIB changed. */
+static bool tbv_route_apply_adv_locked(struct tbv_route_state *rs,
+				       const u8 from[16],
+				       const struct tbv_native_route_adv *adv)
+{
+	struct tbv_state *state = rs->state;
+	struct tbv_route_entry *e;
+	struct tbv_route_entry *found = NULL;
+	u32 link_bw;
+	u8 hops;
+
+	if (!memcmp(adv->host_id, state->native_host_id, 16))
+		return false;
+	if (adv->node == rs->node_id) {
+		atomic64_inc(&rs->node_collisions);
+		pr_warn_ratelimited("route: host %16phN uses this host's node id 0x%04x; set route_node_id\n",
+				    adv->host_id, adv->node);
+		return false;
+	}
+	/* Only a neighbour's own advertisement may name it as its own host. */
+	if (!memcmp(adv->host_id, from, 16) && adv->hops)
+		return false;
+	link_bw = tbv_route_link_bw_locked(state, from);
+	if (!link_bw)
+		return false;
+
+	list_for_each_entry(e, &rs->rib, node) {
+		if (!memcmp(e->host, adv->host_id, 16) &&
+		    !memcmp(e->via, from, 16)) {
+			found = e;
+			break;
+		}
+	}
+	hops = adv->hops + 1;
+	if (adv->hops >= TBV_NATIVE_ROUTE_HOPS_INFINITY ||
+	    hops > TBV_ROUTE_MAX_HOPS) {
+		if (!found)
+			return false;
+		tbv_route_entry_del(found);
+		return true;
+	}
+
+	if (!found) {
+		found = kzalloc(sizeof(*found), GFP_KERNEL);
+		if (!found)
+			return false;
+		memcpy(found->host, adv->host_id, 16);
+		memcpy(found->via, from, 16);
+		list_add_tail(&found->node, &rs->rib);
+		e = NULL;
+	} else {
+		e = found;
+	}
+	found->expires = jiffies + msecs_to_jiffies(TBV_ROUTE_HOLD_MS);
+	if (e && e->node_id == adv->node && e->hops == hops &&
+	    e->bw_mbps == min(adv->bw_mbps, link_bw) &&
+	    e->flags == adv->flags && e->gid_count == adv->gid_count &&
+	    !memcmp(e->gids, adv->gids, adv->gid_count * 16))
+		return false;
+	found->node_id = adv->node;
+	found->hops = hops;
+	found->flags = adv->flags;
+	found->bw_mbps = min(adv->bw_mbps, link_bw);
+	found->gid_count = adv->gid_count;
+	memcpy(found->gids, adv->gids, sizeof(found->gids));
+	return true;
+}
+
+static void tbv_route_schedule_adv(struct tbv_route_state *rs,
+				   unsigned long delay)
+{
+	if (!READ_ONCE(rs->stopping))
+		mod_delayed_work(rs->state->workqueue, &rs->adv_work, delay);
+}
+
+static void tbv_route_schedule_qp_check(struct tbv_route_state *rs)
+{
+	if (!READ_ONCE(rs->stopping))
+		queue_work(rs->state->workqueue, &rs->qp_work);
+}
+
+static void tbv_route_rx_work(struct work_struct *work)
+{
+	struct tbv_route_state *rs = container_of(work, struct tbv_route_state,
+						  rx_work);
+	struct tbv_state *state = rs->state;
+	LIST_HEAD(items);
+	bool changed = false;
+	bool fib_changed = false;
+	unsigned long flags;
+
+	spin_lock_irqsave(&rs->rx_lock, flags);
+	list_splice_init(&rs->rx_queue, &items);
+	rs->rx_queued = 0;
+	spin_unlock_irqrestore(&rs->rx_lock, flags);
+
+	mutex_lock(&state->lock);
+	while (!list_empty(&items)) {
+		struct tbv_route_rx_item *it =
+			list_first_entry(&items, struct tbv_route_rx_item, node);
+
+		list_del(&it->node);
+		changed |= tbv_route_apply_adv_locked(rs, it->from, &it->adv);
+		kfree(it);
+	}
+	if (changed)
+		fib_changed = tbv_route_fib_update_locked(rs);
+	mutex_unlock(&state->lock);
+
+	if (fib_changed) {
+		/* Triggered update: tell the neighbours now. */
+		tbv_route_schedule_adv(rs, 0);
+		tbv_route_schedule_qp_check(rs);
+	}
+}
+
+void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
+		      const struct tbv_native_data_header *hdr,
+		      const void *buf, u32 len)
+{
+	struct tbv_route_state *rs = state->route;
+	struct tbv_route_rx_item *it;
+	struct tbv_peer *peer;
+	unsigned long flags;
+
+	if (!rs || READ_ONCE(rs->stopping))
+		return;
+	atomic64_inc(&rs->adv_rx);
+	peer = path->rail ? path->rail->peer : NULL;
+	if (!READ_ONCE(path->multihop) || !peer || !peer->remote_host_known ||
+	    tbv_route_peer_is_self_locked(peer)) {
+		atomic64_inc(&rs->adv_rx_dropped);
+		return;
+	}
+	it = kmalloc(sizeof(*it), GFP_ATOMIC);
+	if (!it) {
+		atomic64_inc(&rs->adv_rx_dropped);
+		return;
+	}
+	if (len < TBV_NATIVE_DATA_HDR_SIZE ||
+	    tbv_native_route_parse(hdr,
+				   (const u8 *)buf + TBV_NATIVE_DATA_HDR_SIZE,
+				   len - TBV_NATIVE_DATA_HDR_SIZE, &it->adv)) {
+		atomic64_inc(&rs->adv_rx_bad);
+		kfree(it);
+		return;
+	}
+	/* Set under state->lock when the link negotiated; checked again. */
+	memcpy(it->from, peer->remote_host_id, 16);
+
+	spin_lock_irqsave(&rs->rx_lock, flags);
+	if (rs->rx_queued >= TBV_ROUTE_RX_QUEUE_MAX) {
+		spin_unlock_irqrestore(&rs->rx_lock, flags);
+		atomic64_inc(&rs->adv_rx_dropped);
+		kfree(it);
+		return;
+	}
+	list_add_tail(&it->node, &rs->rx_queue);
+	rs->rx_queued++;
+	spin_unlock_irqrestore(&rs->rx_lock, flags);
+	queue_work(state->workqueue, &rs->rx_work);
+}
+
+struct tbv_route_adv_out {
+	struct tbv_path *path;
+	u8 host[16];
+};
+
+/* One frame per advertised host, for the neighbour @to. */
+static u32 tbv_route_build_advs_locked(struct tbv_route_state *rs,
+				       const u8 to[16],
+				       const struct tbv_native_route_adv *self,
+				       u8 (*frames)[256], u32 *lens, u32 max)
+{
+	struct tbv_native_route_adv adv;
+	struct tbv_route_entry *e;
+	u32 n = 0;
+	u32 i;
+	int len;
+
+	len = tbv_native_route_build(frames[n], 256, self);
+	if (len > 0)
+		lens[n++] = len;
+
+	list_for_each_entry(e, &rs->rib, node) {
+		if (n == max)
+			break;
+		if (!tbv_route_is_best_locked(rs, e) ||
+		    tbv_route_node_clash_locked(rs, e))
+			continue;
+		memset(&adv, 0, sizeof(adv));
+		memcpy(adv.host_id, e->host, 16);
+		adv.node = e->node_id;
+		/* Split horizon, poisoned reverse. */
+		adv.hops = !memcmp(e->via, to, 16) ?
+			   TBV_NATIVE_ROUTE_HOPS_INFINITY : e->hops;
+		adv.flags = e->flags;
+		adv.bw_mbps = e->bw_mbps;
+		adv.gid_count = e->gid_count;
+		memcpy(adv.gids, e->gids, sizeof(adv.gids));
+		len = tbv_native_route_build(frames[n], 256, &adv);
+		if (len > 0)
+			lens[n++] = len;
+	}
+	for (i = 0; i < TBV_ROUTE_MAX_WITHDRAWN && n < max; i++) {
+		struct tbv_route_withdrawn *w = &rs->withdrawn[i];
+
+		if (!w->node_id || time_after(jiffies, w->until))
+			continue;
+		memset(&adv, 0, sizeof(adv));
+		memcpy(adv.host_id, w->host, 16);
+		adv.node = w->node_id;
+		adv.hops = TBV_NATIVE_ROUTE_HOPS_INFINITY;
+		len = tbv_native_route_build(frames[n], 256, &adv);
+		if (len > 0)
+			lens[n++] = len;
+	}
+	return n;
+}
+
+static void tbv_route_adv_work(struct work_struct *work)
+{
+	struct tbv_route_state *rs = container_of(to_delayed_work(work),
+						  struct tbv_route_state,
+						  adv_work);
+	struct tbv_state *state = rs->state;
+	struct tbv_native_route_adv *self;
+	struct tbv_peer *peer;
+	u8 (*frames)[256];
+	u32 *lens;
+	bool truncated = false;
+	bool fib_changed;
+
+	if (READ_ONCE(rs->stopping))
+		return;
+
+	self = kzalloc(sizeof(*self), GFP_KERNEL);
+	frames = kmalloc_array(TBV_ROUTE_ADV_MAX_FRAMES, 256, GFP_KERNEL);
+	lens = kcalloc(TBV_ROUTE_ADV_MAX_FRAMES, sizeof(*lens), GFP_KERNEL);
+	if (!self || !frames || !lens)
+		goto out;
+
+	memcpy(self->host_id, state->native_host_id, 16);
+	self->node = rs->node_id;
+	self->hops = 0;
+	self->bw_mbps = U32_MAX;
+	self->gid_count = tbv_native_control_local_gids(
+		self->gids, TBV_NATIVE_ROUTE_MAX_GIDS, &truncated);
+	if (truncated)
+		self->flags |= TBV_NATIVE_ROUTE_F_TRUNCATED;
+
+	mutex_lock(&state->lock);
+	fib_changed = tbv_route_expire_locked(rs);
+	fib_changed = tbv_route_fib_update_locked(rs) || fib_changed;
+
+	/*
+	 * One usable rail per cable to every neighbour host. state->lock is
+	 * held across the sends: tbv_path_send() only queues a control frame,
+	 * and the rail cannot go away under it.
+	 */
+	list_for_each_entry(peer, &state->peers, node) {
+		struct tbv_rail *rail;
+		struct tbv_path *path = NULL;
+		u32 n;
+		u32 i;
+
+		if (!peer->remote_host_known ||
+		    tbv_route_peer_is_self_locked(peer))
+			continue;
+		list_for_each_entry(rail, &peer->rails, node) {
+			if (tbv_route_rail_usable_locked(rail)) {
+				path = &rail->path;
+				break;
+			}
+		}
+		if (!path)
+			continue;
+		n = tbv_route_build_advs_locked(rs, peer->remote_host_id, self,
+						frames, lens,
+						TBV_ROUTE_ADV_MAX_FRAMES);
+		for (i = 0; i < n; i++) {
+			if (tbv_path_send(path, frames[i], lens[i],
+					  TBV_PATH_SEND_CONTROL, NULL, NULL))
+				atomic64_inc(&rs->adv_tx_error);
+			else
+				atomic64_inc(&rs->adv_tx);
+		}
+	}
+	mutex_unlock(&state->lock);
+
+	if (fib_changed)
+		tbv_route_schedule_qp_check(rs);
+out:
+	kfree(lens);
+	kfree(frames);
+	kfree(self);
+	tbv_route_schedule_adv(rs, msecs_to_jiffies(TBV_ROUTE_ADV_MS));
+}
+
+static void tbv_route_qp_work(struct work_struct *work)
+{
+	struct tbv_route_state *rs = container_of(work, struct tbv_route_state,
+						  qp_work);
+
+	tbv_ibdev_check_routed_qps(rs->state);
+}
+
+void tbv_route_links_changed(struct tbv_state *state)
+{
+	if (state->route)
+		tbv_route_schedule_adv(state->route, 0);
+}
+
+void tbv_route_rail_down(struct tbv_state *state, struct tbv_rail *rail)
+{
+	struct tbv_route_state *rs = state->route;
+	bool fib_changed;
+
+	if (!rs)
+		return;
+
+	mutex_lock(&state->lock);
+	tbv_route_expire_locked(rs);
+	fib_changed = tbv_route_fib_update_locked(rs);
+	mutex_unlock(&state->lock);
+	if (fib_changed) {
+		tbv_route_schedule_adv(rs, 0);
+		tbv_route_schedule_qp_check(rs);
+	}
+}
+
+bool tbv_route_find_gid_locked(struct tbv_state *state, const u8 gid[16],
+			       u8 host[16], u16 *node_id)
+{
+	struct tbv_route_state *rs = state->route;
+	const struct tbv_fib *fib;
+	u32 i;
+
+	lockdep_assert_held(&state->lock);
+	if (!rs)
+		return false;
+	fib = rcu_dereference_protected(rs->fib, lockdep_is_held(&state->lock));
+	for (i = 0; fib && i < fib->count; i++) {
+		struct tbv_route_entry *e =
+			tbv_route_best_locked(rs, fib->e[i].host);
+		u32 g;
+
+		if (!e)
+			continue;
+		for (g = 0; g < e->gid_count; g++) {
+			if (memcmp(e->gids[g], gid, 16))
+				continue;
+			memcpy(host, e->host, 16);
+			*node_id = e->node_id;
+			return true;
+		}
+	}
+	return false;
+}
+
+u16 tbv_route_host_node_locked(struct tbv_state *state, const u8 host[16])
+{
+	struct tbv_route_state *rs = state->route;
+	struct tbv_route_entry *e;
+
+	lockdep_assert_held(&state->lock);
+	if (!rs)
+		return 0;
+	if (!memcmp(host, state->native_host_id, 16))
+		return rs->node_id;
+	e = tbv_route_best_locked(rs, host);
+	return e ? e->node_id : 0;
+}
+
+/* A neighbour that can take routed frames now: a direct FIB entry. */
+static const struct tbv_fib_entry *
+tbv_route_neighbour_locked(struct tbv_route_state *rs, u16 node_id)
+{
+	const struct tbv_fib *fib;
+	const struct tbv_fib_entry *fe;
+
+	fib = rcu_dereference_protected(rs->fib,
+					lockdep_is_held(&rs->state->lock));
+	fe = tbv_route_fib_find(fib, node_id);
+	if (!fe || fe->hops != 1 || memcmp(fe->via, fe->host, 16))
+		return NULL;
+	return fe;
+}
+
+int tbv_route_next_hop_locked(struct tbv_state *state, u16 dst, u8 via[16],
+			      u16 *via_node)
+{
+	struct tbv_route_state *rs = state->route;
+	const struct tbv_fib *fib;
+	const struct tbv_fib_entry *fe;
+
+	lockdep_assert_held(&state->lock);
+	if (!rs || !dst)
+		return -EHOSTUNREACH;
+	fib = rcu_dereference_protected(rs->fib, lockdep_is_held(&state->lock));
+	fe = tbv_route_fib_find(fib, dst);
+	if (!fe || !fe->via_node)
+		return -EHOSTUNREACH;
+	memcpy(via, fe->via, 16);
+	*via_node = fe->via_node;
+	return 0;
+}
+
+int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
+			    u16 *via_node)
+{
+	struct tbv_route_state *rs = state->route;
+	const struct tbv_fib_entry *fe;
+	u32 i;
+
+	lockdep_assert_held(&state->lock);
+	if (!rs || !dst)
+		return -ENOENT;
+	for (i = 0; i < rs->nforce; i++) {
+		if (rs->force[i].dst != dst)
+			continue;
+		fe = tbv_route_neighbour_locked(rs, rs->force[i].via);
+		if (!fe) {
+			pr_warn_ratelimited("route: forced relay node 0x%04x for node 0x%04x is not a multi-hop neighbour\n",
+					    rs->force[i].via, dst);
+			return -ENETUNREACH;
+		}
+		memcpy(via, fe->host, 16);
+		*via_node = fe->node_id;
+		return 0;
+	}
+	return -ENOENT;
+}
+
+bool tbv_route_qp_reachable_locked(struct tbv_state *state, u16 dst, u16 via)
+{
+	struct tbv_route_state *rs = state->route;
+	const struct tbv_fib *fib;
+
+	lockdep_assert_held(&state->lock);
+	if (!rs)
+		return false;
+	if (!tbv_route_neighbour_locked(rs, via))
+		return false;
+	if (dst == rs->node_id || dst == via)
+		return true;
+	fib = rcu_dereference_protected(rs->fib, lockdep_is_held(&state->lock));
+	return tbv_route_fib_find(fib, dst) != NULL;
+}
+
+static void tbv_route_show_peer_path(struct seq_file *s,
+				     const struct tbv_path *path)
+{
+	const struct tbv_rail *rail = path->rail;
+
+	seq_printf(s, " peer%u/rail%u", rail->peer->peer_id, rail->rail_id);
+}
+
+static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
+{
+	struct tbv_state *state = s->private;
+	struct tbv_route_state *rs = state->route;
+	struct tbv_route_entry *e;
+	const struct tbv_fib *fib;
+	struct tbv_peer *peer;
+	u32 i;
+
+	if (!rs)
+		return 0;
+	mutex_lock(&state->lock);
+	seq_printf(s, "node 0x%04x host %16phN\n", rs->node_id,
+		   state->native_host_id);
+	seq_puts(s, "links:\n");
+	list_for_each_entry(peer, &state->peers, node) {
+		struct tbv_rail *rail;
+
+		seq_printf(s, "  peer%u host %16phN%s rails", peer->peer_id,
+			   peer->remote_host_known ? peer->remote_host_id :
+			   tbv_route_zero_host,
+			   tbv_route_peer_is_self_locked(peer) ? " (self)" : "");
+		list_for_each_entry(rail, &peer->rails, node)
+			seq_printf(s, " %u:%s%s", rail->rail_id,
+				   tbv_rail_data_ready(rail) ? "up" : "down",
+				   READ_ONCE(rail->path.multihop) ?
+				   "/multihop" : "");
+		seq_putc(s, '\n');
+	}
+	for (i = 0; i < rs->nforce; i++)
+		seq_printf(s, "force node 0x%04x via 0x%04x\n",
+			   rs->force[i].dst, rs->force[i].via);
+	seq_puts(s, "rib:\n");
+	list_for_each_entry(e, &rs->rib, node)
+		seq_printf(s, "  host %16phN node 0x%04x via %16phN hops %u bw %u Mb/s gids %u%s expires %d ms%s\n",
+			   e->host, e->node_id, e->via, e->hops, e->bw_mbps,
+			   e->gid_count,
+			   e->flags & TBV_NATIVE_ROUTE_F_TRUNCATED ? "+" : "",
+			   time_after(e->expires, jiffies) ?
+			   (int)jiffies_to_msecs(e->expires - jiffies) : 0,
+			   tbv_route_is_best_locked(rs, e) ? " best" : "");
+	seq_puts(s, "fib:\n");
+	fib = rcu_dereference_protected(rs->fib, lockdep_is_held(&state->lock));
+	for (i = 0; fib && i < fib->count; i++) {
+		const struct tbv_fib_entry *fe = &fib->e[i];
+		u32 j;
+
+		seq_printf(s, "  node 0x%04x host %16phN hops %u bw %u Mb/s via node 0x%04x paths",
+			   fe->node_id, fe->host, fe->hops, fe->bw_mbps,
+			   fe->via_node);
+		for (j = 0; j < fe->npaths; j++)
+			tbv_route_show_peer_path(s, fe->paths[j]);
+		seq_putc(s, '\n');
+	}
+	for (i = 0; i < TBV_ROUTE_MAX_WITHDRAWN; i++)
+		if (rs->withdrawn[i].node_id &&
+		    time_before(jiffies, rs->withdrawn[i].until))
+			seq_printf(s, "withdrawn node 0x%04x host %16phN\n",
+				   rs->withdrawn[i].node_id,
+				   rs->withdrawn[i].host);
+	mutex_unlock(&state->lock);
+
+#define TBV_ROUTE_SHOW(name) \
+	seq_printf(s, #name ": %lld\n", atomic64_read(&rs->name))
+	seq_printf(s, "relay_inflight: %d\n",
+		   atomic_read(&rs->relay_inflight));
+	TBV_ROUTE_SHOW(adv_tx);
+	TBV_ROUTE_SHOW(adv_tx_error);
+	TBV_ROUTE_SHOW(adv_rx);
+	TBV_ROUTE_SHOW(adv_rx_bad);
+	TBV_ROUTE_SHOW(adv_rx_dropped);
+	TBV_ROUTE_SHOW(fib_changes);
+	TBV_ROUTE_SHOW(node_collisions);
+	TBV_ROUTE_SHOW(relay_rx);
+	TBV_ROUTE_SHOW(relay_fwd_data);
+	TBV_ROUTE_SHOW(relay_fwd_control);
+	TBV_ROUTE_SHOW(relay_drop_ttl);
+	TBV_ROUTE_SHOW(relay_drop_noroute);
+	TBV_ROUTE_SHOW(relay_drop_nopath);
+	TBV_ROUTE_SHOW(relay_drop_full);
+	TBV_ROUTE_SHOW(relay_drop_test);
+	TBV_ROUTE_SHOW(relay_drop_error);
+	TBV_ROUTE_SHOW(relay_tx_done);
+	TBV_ROUTE_SHOW(relay_tx_canceled);
+	TBV_ROUTE_SHOW(relay_stall_cancel);
+	TBV_ROUTE_SHOW(endpoint_rx);
+	TBV_ROUTE_SHOW(endpoint_rx_bad_src);
+	TBV_ROUTE_SHOW(qp_route_lost);
+#undef TBV_ROUTE_SHOW
+	return 0;
+}
+
+DEFINE_SHOW_ATTRIBUTE(tbv_route_debugfs);
+
+#ifdef TBV_DEV_PARAMS
+/*
+ * Test only. "<node> <via>": QPs to <node> ("self" for this host) go
+ * through neighbour <via>, even when <node> has a direct link. "del
+ * <node>" and "clear" remove rules. Applies to QPs reaching RTR later.
+ */
+static ssize_t tbv_route_force_write(struct file *file, const char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	struct tbv_state *state = file->private_data;
+	struct tbv_route_state *rs = state->route;
+	char buf[64];
+	char a[16];
+	char b[16];
+	u16 dst;
+	u16 via;
+	u32 i;
+	int ret = count;
+
+	if (!rs || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = 0;
+
+	mutex_lock(&state->lock);
+	if (sscanf(buf, "%15s %15s", a, b) == 1 && !strcmp(a, "clear")) {
+		rs->nforce = 0;
+		goto out;
+	}
+	if (sscanf(buf, "%15s %15s", a, b) != 2) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!strcmp(a, "del")) {
+		if (kstrtou16(b, 0, &dst)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		for (i = 0; i < rs->nforce; i++)
+			if (rs->force[i].dst == dst)
+				rs->force[i--] = rs->force[--rs->nforce];
+		goto out;
+	}
+	if (!strcmp(a, "self"))
+		dst = rs->node_id;
+	else if (kstrtou16(a, 0, &dst) || !dst) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (kstrtou16(b, 0, &via) || !via || via == rs->node_id) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < rs->nforce; i++)
+		if (rs->force[i].dst == dst)
+			break;
+	if (i == TBV_ROUTE_MAX_FORCE) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	rs->force[i].dst = dst;
+	rs->force[i].via = via;
+	if (i == rs->nforce)
+		rs->nforce++;
+out:
+	mutex_unlock(&state->lock);
+	return ret;
+}
+
+static const struct file_operations tbv_route_force_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = tbv_route_force_write,
+	.llseek = noop_llseek,
+};
+#endif
+
+void tbv_route_debugfs_init(struct tbv_state *state)
+{
+	struct tbv_route_state *rs = state->route;
+
+	if (!rs || !state->debugfs_dir)
+		return;
+	rs->debugfs_routes = debugfs_create_file("routes", 0444,
+						 state->debugfs_dir, state,
+						 &tbv_route_debugfs_fops);
+#ifdef TBV_DEV_PARAMS
+	rs->debugfs_force = debugfs_create_file("route_force", 0200,
+						state->debugfs_dir, state,
+						&tbv_route_force_fops);
+#endif
+}
+
+int tbv_route_init(struct tbv_state *state)
+{
+	struct tbv_route_state *rs;
+	u16 node;
+
+	rs = kzalloc(sizeof(*rs), GFP_KERNEL);
+	if (!rs)
+		return -ENOMEM;
+	rs->state = state;
+	INIT_LIST_HEAD(&rs->rib);
+	INIT_LIST_HEAD(&rs->rx_queue);
+	spin_lock_init(&rs->rx_lock);
+	INIT_DELAYED_WORK(&rs->adv_work, tbv_route_adv_work);
+	INIT_WORK(&rs->rx_work, tbv_route_rx_work);
+	INIT_WORK(&rs->qp_work, tbv_route_qp_work);
+	INIT_DELAYED_WORK(&rs->watchdog_work, tbv_relay_watchdog_work);
+
+	node = route_node_id;
+	if (!node || node == U16_MAX) {
+		node = jhash(state->native_host_id, 16, 0x7476) & 0xffff;
+		if (!node || node == U16_MAX)
+			node = 1;
+	}
+	rs->node_id = node;
+	state->route = rs;
+	pr_info("route: node 0x%04x\n", node);
+	tbv_route_schedule_adv(rs, msecs_to_jiffies(TBV_ROUTE_ADV_MS));
+	return 0;
+}
+
+void tbv_route_stop(struct tbv_state *state)
+{
+	struct tbv_route_state *rs = state->route;
+
+	if (!rs)
+		return;
+	WRITE_ONCE(rs->stopping, true);
+	cancel_delayed_work_sync(&rs->adv_work);
+	cancel_work_sync(&rs->rx_work);
+	cancel_work_sync(&rs->qp_work);
+	cancel_delayed_work_sync(&rs->watchdog_work);
+}
+
+void tbv_route_exit(struct tbv_state *state)
+{
+	struct tbv_route_state *rs = state->route;
+	struct tbv_route_entry *e;
+	struct tbv_route_entry *tmp;
+	struct tbv_fib *fib;
+
+	if (!rs)
+		return;
+	tbv_route_stop(state);
+	while (!list_empty(&rs->rx_queue)) {
+		struct tbv_route_rx_item *it =
+			list_first_entry(&rs->rx_queue,
+					 struct tbv_route_rx_item, node);
+
+		list_del(&it->node);
+		kfree(it);
+	}
+	mutex_lock(&state->lock);
+	list_for_each_entry_safe(e, tmp, &rs->rib, node)
+		tbv_route_entry_del(e);
+	fib = rcu_dereference_protected(rs->fib, lockdep_is_held(&state->lock));
+	RCU_INIT_POINTER(rs->fib, NULL);
+	mutex_unlock(&state->lock);
+	if (fib)
+		call_rcu(&fib->rcu, tbv_route_fib_free_rcu);
+	rcu_barrier();
+	if (atomic_read(&rs->relay_inflight))
+		pr_warn("route: unloading with %d relayed frames in flight\n",
+			atomic_read(&rs->relay_inflight));
+	state->route = NULL;
+	kfree(rs);
+}

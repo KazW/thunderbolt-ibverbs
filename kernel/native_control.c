@@ -55,6 +55,7 @@ static u32 tbv_native_control_caps(const struct tbv_state *state,
 		caps |= TBV_NATIVE_WIRE_CAP_DMABUF_VERBS;
 	if (credit_sync)
 		caps |= TBV_NATIVE_WIRE_CAP_CREDIT_SYNC;
+	caps |= TBV_NATIVE_WIRE_CAP_MULTIHOP;
 	caps |= TBV_NATIVE_WIRE_CAP_RAIL_DOWN;
 	return caps;
 }
@@ -386,6 +387,9 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 					credit_sync &&
 					(remote->capabilities &
 					 TBV_NATIVE_WIRE_CAP_CREDIT_SYNC));
+			WRITE_ONCE(rail->path.multihop,
+				   !!(remote->capabilities &
+				      TBV_NATIVE_WIRE_CAP_MULTIHOP));
 			ret = 0;
 			goto out;
 		}
@@ -455,6 +459,7 @@ out:
 	if (publish) {
 		tbv_ibdev_rail_event(state, publish, true);
 		tbv_rail_put(publish);
+		tbv_route_links_changed(state);
 	}
 	return ret;
 }
@@ -495,6 +500,7 @@ out:
 	if (publish) {
 		tbv_ibdev_rail_event(state, publish, true);
 		tbv_rail_put(publish);
+		tbv_route_links_changed(state);
 	}
 	return ret;
 }
@@ -516,8 +522,7 @@ static bool tbv_native_control_rail_data_ready(struct tbv_state *state,
  * IPv6 addresses that new connections do not use (tentative, deprecated,
  * temporary) are left out. Sets @truncated when more remain than fit.
  */
-static u32 tbv_native_control_local_gids(u8 (*gids)[16], u32 max,
-					 bool *truncated)
+u32 tbv_native_control_local_gids(u8 (*gids)[16], u32 max, bool *truncated)
 {
 	const char *name = tbv_ibdev_roce_netdev_name();
 	const struct in_ifaddr *ifa;

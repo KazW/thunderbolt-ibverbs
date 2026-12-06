@@ -40,9 +40,17 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 	if (ret)
 		goto err_destroy_wq;
 
+	ret = tbv_route_init(state);
+	if (ret) {
+		tbv_debugfs_exit(state);
+		goto err_destroy_wq;
+	}
+	tbv_route_debugfs_init(state);
+
 	ret = tbv_configfs_start(state);
 	if (ret) {
 		tbv_debugfs_exit(state);
+		tbv_route_exit(state);
 		goto err_destroy_wq;
 	}
 
@@ -64,6 +72,7 @@ void tbv_core_exit(struct tbv_state *state)
 	if (!list_empty(&state->peers))
 		pr_warn("unloading with live peers after service teardown\n");
 
+	tbv_route_stop(state);
 	tbv_configfs_stop(state);
 	configured_link_count = tbv_link_count(state);
 	if (configured_link_count)
@@ -77,6 +86,7 @@ void tbv_core_exit(struct tbv_state *state)
 	}
 
 	tbv_debugfs_exit(state);
+	tbv_route_exit(state);
 	if (!xa_empty(&state->verbs_mrs_xa))
 		pr_warn("unloading with live MR registry entries\n");
 	if (!xa_empty(&state->verbs_qps_xa))

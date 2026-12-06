@@ -190,6 +190,17 @@ struct tbv_path {
 	u32 tx_credit_seen;
 	s64 credit_probe_mark;
 	struct delayed_work credit_probe_work;
+	/*
+	 * Multi-hop (route.c, relay.c). multihop: the remote end set
+	 * TBV_NATIVE_WIRE_CAP_MULTIHOP, so routed and ROUTE frames may go
+	 * out here. relay_queued: frames relayed out here that have not left
+	 * yet. The other relay_* fields are the stall watchdog's.
+	 */
+	bool multihop;
+	atomic_t relay_queued;
+	s64 relay_progress_mark;
+	u32 relay_stall_ticks;
+	u32 relay_check_tick;
 	spinlock_t tx_lock;
 	struct list_head tx_free;
 	struct list_head tx_control_free;
@@ -517,8 +528,12 @@ struct tbv_configured_link {
 	char name[TBV_CONFIGURED_LINK_NAME_LEN];
 };
 
+struct tbv_route_state;
+
 struct tbv_state {
 	struct tbv_config cfg;
+	/* Multi-hop routing (route.c); set from core init to exit. */
+	struct tbv_route_state *route;
 	struct mutex lock;
 	struct list_head peers;
 	struct list_head configured_links;
@@ -640,6 +655,7 @@ void tbv_native_control_legacy_stop(void);
 int tbv_native_control_handle_packet(struct tbv_state *state,
 				     struct tb_xdomain *source_xd,
 				     const void *buf, size_t size);
+u32 tbv_native_control_local_gids(u8 (*gids)[16], u32 max, bool *truncated);
 int tbv_native_control_query_host_info(struct tbv_state *state,
 				       struct tbv_peer *peer, bool wait);
 void tbv_native_control_init_rail(struct tbv_rail *rail,
@@ -689,6 +705,12 @@ extern u32 tbv_path_credit_drop;
 void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size,
 				     bool credit_sync);
 void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits);
+void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits);
+int tbv_path_relay_send(struct tbv_path *path, const void *data, u32 len,
+			u32 max, tbv_path_tx_done_fn done,
+			tbv_path_tx_done_batch_fn done_batch);
+u32 tbv_path_cancel_queued_done_fn(struct tbv_path *path,
+				   tbv_path_tx_done_fn done);
 int tbv_path_claim_tx_frames(struct tbv_path *path, u32 frames,
 			     struct list_head *list);
 void tbv_path_release_tx_frames(struct tbv_path *path,
@@ -741,5 +763,6 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg);
 void tbv_core_exit(struct tbv_state *state);
 
 #include "verbs_dmabuf.h"
+#include "route.h"
 
 #endif

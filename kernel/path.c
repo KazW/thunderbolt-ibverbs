@@ -795,7 +795,7 @@ static int tbv_path_send_rx_credit(struct tbv_path *path, u32 credits,
 	return tbv_path_send(path, frame, len, TBV_PATH_SEND_CONTROL, NULL, NULL);
 }
 
-static void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits)
+void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits)
 {
 	struct tbv_state *state;
 	unsigned long flags;
@@ -1987,7 +1987,33 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 			tbv_path_rx_raw_payload(path, state, f->buf, len);
 		} else {
 				ret = tbv_native_data_parse_header(f->buf, len, &hdr);
-				if (!ret && hdr.opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT) {
+				if (!ret && hdr.routed &&
+				    hdr.route_dst != tbv_route_local_node(state)) {
+					/* Not for this host: relay it. */
+					bool consumes =
+						tbv_native_data_consumes_rx_credit(
+							hdr.opcode);
+
+					if (consumes)
+						return_rx_credits = 1 +
+							tbv_path_rx_note_seq(
+								path, f->buf);
+					/*
+					 * The credit goes back at repost, as
+					 * for any frame: a relay holds none.
+					 */
+					if (hdr.length >
+					    len - TBV_NATIVE_DATA_HDR_SIZE)
+						atomic64_inc(&state->data_rx_bad_frame);
+					else
+						tbv_relay_forward(state, path,
+								  f->buf, len,
+								  &hdr,
+								  consumes);
+				} else if (!ret && hdr.opcode == TBV_NATIVE_DATA_OP_ROUTE) {
+					tbv_route_rx_adv(state, path, &hdr,
+							 f->buf, len);
+				} else if (!ret && hdr.opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT) {
 					if ((tbv_native_data_valid_path_credit(&hdr) ||
 					     tbv_native_data_valid_credit_sync(&hdr)) &&
 					    tbv_path_take_credit_drop()) {
@@ -3333,6 +3359,109 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 out_arm:
 	if (posted_any)
 		tbv_path_arm_polls(path);
+}
+
+/*
+ * Relay (relay.c): one copy of a routed frame into a staging frame of
+ * @path, queued as a data frame so it waits for @path's data credit.
+ * path->relay_queued counts such frames until @done or @done_batch (ctx
+ * @path) runs; at most @max of them, and never more than half of the
+ * path's staging frames, so the path's own QPs always find the other half.
+ * Returns -ENOMEM when the relay queue is full.
+ */
+int tbv_path_relay_send(struct tbv_path *path, const void *data, u32 len,
+			u32 max, tbv_path_tx_done_fn done,
+			tbv_path_tx_done_batch_fn done_batch)
+{
+	struct tbv_data_frame *f;
+	unsigned long flags;
+	LIST_HEAD(frames);
+
+	if (!len || len > TBV_DATA_FRAME_SIZE)
+		return -EINVAL;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		return -ENOTCONN;
+	}
+	max = min_t(u32, max, path->tx_frame_count / 2);
+	if ((u32)atomic_read(&path->relay_queued) >= max ||
+	    path->tx_free_count <= tbv_path_tx_control_frame_reserve(path)) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		return -ENOMEM;
+	}
+	f = list_first_entry(&path->tx_free, struct tbv_data_frame, node);
+	list_del_init(&f->node);
+	path->tx_free_count--;
+	path->tx_claimed++;
+	atomic_inc(&path->relay_queued);
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+
+	f->packet = NULL;
+	f->start_credit_group_frames = 0;
+	f->sof = TBV_DATA_PDF_FRAME_START;
+	f->eof = TBV_DATA_PDF_FRAME_END;
+	f->queued = false;
+	f->inflight = false;
+	memcpy(f->buf, data, len);
+	f->len = len;
+	f->done = done;
+	f->done_batch = done_batch;
+	f->done_ctx = path;
+	f->owner_ctx = NULL;
+	list_add_tail(&f->node, &frames);
+	/* A failed enqueue returns the frame without calling @done. */
+	if (tbv_path_enqueue_tx_frames(path, &frames, 1, 0)) {
+		atomic_dec(&path->relay_queued);
+		return -ENOTCONN;
+	}
+	return 0;
+}
+
+/*
+ * Takes the frames still queued (not yet in the ring) whose done callback
+ * is @done off @path and completes them with -ECANCELED. Does not sleep.
+ * Returns how many.
+ */
+u32 tbv_path_cancel_queued_done_fn(struct tbv_path *path,
+				   tbv_path_tx_done_fn done)
+{
+	struct tbv_data_frame *f;
+	struct tbv_data_frame *tmp;
+	unsigned long flags;
+	LIST_HEAD(cancel);
+	u32 n = 0;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	list_for_each_entry_safe(f, tmp, &path->tx_data_queue, node) {
+		if (f->done != done)
+			continue;
+		list_del_init(&f->node);
+		f->queued = false;
+		if (path->tx_data_queued)
+			path->tx_data_queued--;
+		list_add_tail(&f->node, &cancel);
+		n++;
+	}
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	if (!n)
+		return 0;
+
+	list_for_each_entry(f, &cancel, node) {
+		void *ctx = f->done_ctx;
+
+		f->done = NULL;
+		f->done_batch = NULL;
+		f->done_ctx = NULL;
+		f->owner_ctx = NULL;
+		done(ctx, -ECANCELED);
+	}
+	spin_lock_irqsave(&path->tx_lock, flags);
+	tbv_path_return_tx_frames_locked(path, &cancel, false);
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	atomic64_sub(n, &path->data_tx_enqueued);
+	return n;
 }
 
 void tbv_path_kick_tx(struct tbv_path *path)

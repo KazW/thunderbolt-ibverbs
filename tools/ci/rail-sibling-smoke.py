@@ -74,6 +74,7 @@ struct tbv_qp {
 	struct tbv_state *owner;
 	enum ib_qp_type type;
 	enum ib_qp_state state;
+	unsigned short route_dst;
 	struct tbv_rail *rail;
 	bool rail_binding_counted;
 };
@@ -145,7 +146,10 @@ int main(void)
 	rails[2].removing = true;
 	assert(!tbv_qp_sibling_rail_locked(&qp, &devs[0], &rails[1], &counted));
 
-	/* DMA-BUF, GSI and failed QPs are not moved. */
+	/* Routed, DMA-BUF, GSI and failed QPs are not moved. */
+	setup();
+	qp.route_dst = 0x12;
+	assert(!tbv_qp_sibling_rail_locked(&qp, &devs[0], &rails[1], &counted));
 	setup();
 	dmabuf = true;
 	assert(!tbv_qp_sibling_rail_locked(&qp, &devs[0], &rails[1], &counted));
@@ -161,7 +165,7 @@ int main(void)
 	rails[2].ibdev = NULL;
 	assert(!tbv_qp_sibling_rail_locked(&qp, &devs[0], &rails[1], &counted));
 
-	puts("rail sibling: PASS (moves to the host's other link; none for the last link, DMA-BUF, GSI, ERR)");
+	puts("rail sibling: PASS (moves to the host's other link; none for the last link, routed, DMA-BUF, GSI, ERR)");
 	return 0;
 }
 '''

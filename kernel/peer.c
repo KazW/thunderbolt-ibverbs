@@ -293,6 +293,8 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 	tbv_ibdev_rail_event(state, rail, false);
 	/* QPs of other devices routed to this rail hold refs too. */
 	tbv_ibdev_release_rail_qps(state, rail);
+	/* So does the multi-hop forwarding table. */
+	tbv_route_rail_down(state, rail);
 
 	tbv_native_control_cancel_rail(rail);
 	tbv_rail_put(rail);
