@@ -1627,16 +1627,11 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 	}
 
 	tqp = send->tqp;
-	if (!tqp->owner->native_fragment_striping) {
-		/*
-		 * Without native SEND striping, a send_ctx's QP is pinned to
-		 * exactly one rail and that rail's path is the only place this
-		 * send_ctx could have been queued for TX.
-		 */
-		tbv_path_cancel_data_owner_ctx(&tqp->rail->path, send);
-		return;
-	}
-
+	/*
+	 * Even without striping a send may have left on another link to the
+	 * host, when its QP's own link was down (see
+	 * tbv_select_native_data_path_for_qp_locked()).
+	 */
 	path_count = tbv_get_qp_cancel_paths(tqp, &paths);
 	if (!paths) {
 		/* None holds frames, or no memory: the QP's own rail. */
@@ -2400,16 +2395,52 @@ static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
 	return count;
 }
 
+/*
+ * Picks the least loaded of @count referenced paths and drops the
+ * references of the others.
+ */
+static struct tbv_path *tbv_pick_least_loaded_path(struct tbv_path **paths,
+						   u32 count)
+{
+	u32 best_pending = U32_MAX;
+	u32 best = 0;
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		u32 pending = tbv_rail_pending_data_frames(paths[i]->rail);
+
+		if (pending < best_pending) {
+			best = i;
+			best_pending = pending;
+		}
+	}
+	for (i = 0; i < count; i++)
+		if (i != best)
+			tbv_rail_put(paths[i]->rail);
+	return count ? paths[best] : NULL;
+}
+
+/*
+ * The QP's own rail; when that is not ready (its remote end went away, it
+ * is quarantined or being reset), the least loaded ready rail of the
+ * host's links, as striped data uses them. Returns a referenced path.
+ */
 static struct tbv_path *
 tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
 {
+	struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS];
 	struct tbv_rail *rail = tqp->rail;
+	u32 count;
 
 	lockdep_assert_held(&tqp->owner->lock);
 
-	if (!tbv_rail_get_data_ready_locked(rail))
+	if (tbv_rail_get_data_ready_locked(rail))
+		return &rail->path;
+	if (!rail)
 		return NULL;
-	return &rail->path;
+	count = tbv_collect_native_data_paths_for_qp_locked(tqp, paths,
+							    ARRAY_SIZE(paths));
+	return tbv_pick_least_loaded_path(paths, count);
 }
 
 /*
@@ -2511,8 +2542,18 @@ tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 
 		tbv_rail_put(rail);
 	}
+	if (best)
+		return &best->path;
 
-	return best ? &best->path : NULL;
+	/* No rail of this link is ready: use the host's other links. */
+	{
+		struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS];
+		u32 count;
+
+		count = tbv_collect_native_data_paths_for_qp_locked(
+			tqp, paths, ARRAY_SIZE(paths));
+		return tbv_pick_least_loaded_path(paths, count);
+	}
 }
 
 static struct tbv_qp *tbv_path_get_gsi_qp(struct tbv_path *path)
