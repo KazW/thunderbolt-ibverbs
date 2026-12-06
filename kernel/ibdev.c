@@ -4650,8 +4650,10 @@ void tbv_ibdev_path_build_work(struct work_struct *work)
 		spin_lock_irqsave(&path->build_lock, flags);
 		job = list_first_entry_or_null(&path->build_jobs,
 					       struct tbv_send_build_job, node);
-		if (job)
+		if (job) {
 			list_del(&job->node);
+			path->build_active++;
+		}
 		spin_unlock_irqrestore(&path->build_lock, flags);
 		if (!job)
 			break;
@@ -4669,11 +4671,15 @@ void tbv_ibdev_path_build_work(struct work_struct *work)
 			 */
 			spin_lock_irqsave(&path->build_lock, flags);
 			list_add(&job->node, &path->build_jobs);
+			path->build_active--;
 			spin_unlock_irqrestore(&path->build_lock, flags);
 			if (tbv_path_arm_build_wake(path, needed))
 				break;
 			continue;
 		}
+		spin_lock_irqsave(&path->build_lock, flags);
+		path->build_active--;
+		spin_unlock_irqrestore(&path->build_lock, flags);
 		list_add_tail(&job->node, &done);
 	}
 
@@ -4690,6 +4696,28 @@ void tbv_ibdev_path_build_work(struct work_struct *work)
 		tbv_release_path_refs(&job->path, 1);
 		kfree(job);
 	}
+}
+
+/*
+ * Whether any of the paths still has send blocks to build: queued, or taken
+ * by the build work and building chunk by chunk.
+ */
+static bool tbv_native_paths_building(struct tbv_path **paths, u32 path_count)
+{
+	u32 p;
+
+	for (p = 0; p < path_count; p++) {
+		unsigned long flags;
+		bool busy;
+
+		spin_lock_irqsave(&paths[p]->build_lock, flags);
+		busy = !list_empty(&paths[p]->build_jobs) ||
+		       paths[p]->build_active;
+		spin_unlock_irqrestore(&paths[p]->build_lock, flags);
+		if (busy)
+			return true;
+	}
+	return false;
 }
 
 /*
@@ -4821,11 +4849,6 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		struct tbv_native_data_header hdr = {};
 		struct tbv_send_page_stream *stream;
 
-		if (reason == TBV_SEND_POST_INITIAL)
-			atomic64_inc(&tqp->owner->data_wr_zcopy);
-		tbv_send_ctx_build_native_header(ctx, 0, ctx->total_len,
-						 true, false, &hdr);
-
 		mutex_lock(&tqp->owner->lock);
 		path = tbv_select_native_data_path_for_qp_locked(tqp);
 		mutex_unlock(&tqp->owner->lock);
@@ -4833,6 +4856,19 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 			atomic64_inc(&tqp->owner->data_wr_no_path);
 			return -ENOTCONN;
 		}
+		/*
+		 * A page stream enters the TX queue at once: copy instead, so
+		 * the send queues behind the blocks the path is still building.
+		 */
+		if (ctx->retryable && tbv_native_paths_building(&path, 1)) {
+			tbv_release_path_refs(&path, 1);
+			path = NULL;
+			goto copied;
+		}
+		if (reason == TBV_SEND_POST_INITIAL)
+			atomic64_inc(&tqp->owner->data_wr_zcopy);
+		tbv_send_ctx_build_native_header(ctx, 0, ctx->total_len,
+						 true, false, &hdr);
 
 		stream = kzalloc(sizeof(*stream), GFP_KERNEL);
 		if (!stream) {
@@ -4865,6 +4901,7 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		return 0;
 	}
 
+copied:
 	if (reason == TBV_SEND_POST_INITIAL) {
 		if (zcopy_requested) {
 			atomic64_inc(&tqp->owner->data_wr_zcopy_fallback);
@@ -4908,9 +4945,13 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 
 	/*
 	 * Sends larger than one build chunk may exceed a path's free staging
-	 * frames; hand them to the build workers so they drain in chunks.
+	 * frames; hand them to the build workers so they drain in chunks. So
+	 * does a send that finds a path already building: it must not pass
+	 * the blocks queued before it.
 	 */
-	if (nfrags > TBV_SEND_BUILD_CHUNK && ctx->retryable) {
+	if (ctx->retryable &&
+	    (nfrags > TBV_SEND_BUILD_CHUNK ||
+	     tbv_native_paths_building(paths, path_count))) {
 		tbv_native_send_queue_blocks(ctx, paths, path_count, nfrags,
 					     fragment_striping, block_striping);
 		return 0;
@@ -4943,6 +4984,20 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		if (!ret) {
 			queued += count;
 			continue;
+		}
+		/*
+		 * Out of staging frames, as when the NHI completes TX slower
+		 * than a deep send queue posts: let the build work wait for
+		 * frames rather than fail the post. tbv_native_send_queue_blocks
+		 * counts the frames again and takes the path references.
+		 */
+		if (ret == -EAGAIN && !queued && ctx->retryable) {
+			atomic_sub(nfrags, &ctx->tx_pending);
+			atomic64_inc(&tqp->owner->data_wr_block_deferred);
+			tbv_native_send_queue_blocks(ctx, paths, path_count,
+						     nfrags, fragment_striping,
+						     block_striping);
+			return 0;
 		}
 		if (ret == -EAGAIN) {
 			atomic64_inc(&tqp->owner->data_wr_no_path);
