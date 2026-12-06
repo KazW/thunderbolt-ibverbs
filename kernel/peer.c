@@ -22,19 +22,15 @@ MODULE_PARM_DESC(native_e2e,
 
 static bool tbv_native_e2e_auto_enabled(const struct tbv_peer *peer)
 {
-	const struct tb_xdomain *xd = peer ? peer->xd : NULL;
-	struct device *dev;
-	struct pci_dev *pdev;
-
-	if (!xd || !xd->tb)
-		return true;
-
-	dev = xd->tb->dev.parent;
-	if (!dev || !dev_is_pci(dev))
-		return true;
-
-	pdev = to_pci_dev(dev);
-	return pdev->vendor != PCI_VENDOR_ID_AMD;
+	/*
+	 * E2E must be on at both ends of a path or at neither. Each end used
+	 * to decide from its own NHI vendor alone, so an Intel host linked to
+	 * an AMD host ran E2E on one side only and lost data fragments. The
+	 * software data credit scheme already provides flow control (AMD uses
+	 * it alone), so auto mode keeps E2E off everywhere; native_e2e=1
+	 * turns it on explicitly when both ends are known to support it.
+	 */
+	return false;
 }
 
 static bool tbv_native_e2e_enabled(const struct tbv_peer *peer)
