@@ -196,6 +196,8 @@ struct tbv_path {
 	 */
 	spinlock_t build_lock;
 	struct list_head build_jobs;
+	/* Jobs taken off build_jobs and still building, under build_lock. */
+	u32 build_active;
 	struct delayed_work build_work;
 	atomic_t tx_inflight;
 	atomic64_t data_tx_enqueued;
