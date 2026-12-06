@@ -164,6 +164,19 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   rail->path.rx_data_credit_pending);
 			/* Why a path with queued frames is not sending. */
 			seq_printf(s,
+				   "    crc_sync data_rx_crc_error=%lld credit_sync=%u credit_sync_received=%lld credit_sync_adopted=%lld credit_requests_sent=%lld credit_requests_answered=%lld credit_requests_ignored=%lld credit_tail_lost=%lld credit_test_dropped=%lld rx_credit_total=%u tx_credit_seen=%u\n",
+				   atomic64_read(&rail->path.data_rx_crc_error),
+				   rail->path.credit_sync,
+				   atomic64_read(&rail->path.credit_sync_received),
+				   atomic64_read(&rail->path.credit_sync_adopted),
+				   atomic64_read(&rail->path.credit_requests_sent),
+				   atomic64_read(&rail->path.credit_requests_answered),
+				   atomic64_read(&rail->path.credit_requests_ignored),
+				   atomic64_read(&rail->path.credit_tail_lost),
+				   atomic64_read(&rail->path.credit_test_dropped),
+				   READ_ONCE(rail->path.rx_credit_total),
+				   READ_ONCE(rail->path.tx_credit_seen));
+			seq_printf(s,
 				   "    tx_pump data_queued=%u control_queued=%u reserved=%u inflight=%d frames=%u free=%u remote_credits=%u scheduling=%u raw_stream=%u raw_inflight=%u\n",
 				   rail->path.tx_data_queued,
 				   rail->path.tx_control_queued,
@@ -216,6 +229,11 @@ int tbv_debugfs_init(struct tbv_state *state)
 			    &tbv_debugfs_summary_fops);
 	debugfs_create_file("peers", 0444, state->debugfs_dir, state,
 			    &tbv_debugfs_peers_fops);
+#ifdef TBV_DEV_PARAMS
+	/* Development builds only: discard the next N incoming credit returns. */
+	debugfs_create_u32("credit_drop", 0600, state->debugfs_dir,
+			   &tbv_path_credit_drop);
+#endif
 	tbv_control_debugfs_init(state, state->debugfs_dir);
 	debugfs_create_file("configured_links", 0444, state->debugfs_dir,
 			    state, &tbv_debugfs_configured_links_fops);

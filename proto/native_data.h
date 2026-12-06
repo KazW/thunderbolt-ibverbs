@@ -51,6 +51,17 @@ enum tbv_native_data_flag {
 	 * where it carries the immediate data.
 	 */
 	TBV_NATIVE_DATA_F_BLOCK = 1u << 3,
+	/*
+	 * PATH_CREDIT only, with TBV_NATIVE_WIRE_CAP_CREDIT_SYNC. CREDIT_SYNC:
+	 * imm_data is the total of data credits the receiver has returned on
+	 * this path since negotiation (mod 2^32), set as the frame enters the
+	 * TX ring, so a lost credit frame is made up by the next one.
+	 * CREDIT_REQUEST: a stalled sender asks for a CREDIT_SYNC; psn is its
+	 * next path sequence number, set as the frame enters the TX ring, so
+	 * the receiver also returns the credits of frames lost at the tail.
+	 */
+	TBV_NATIVE_DATA_F_CREDIT_SYNC = 1u << 4,
+	TBV_NATIVE_DATA_F_CREDIT_REQUEST = 1u << 5,
 };
 
 enum tbv_native_read_ack_status {
@@ -97,6 +108,12 @@ struct tbv_native_data_header {
 #define TBV_NATIVE_DATA_PATH_SEQ_OFFSET 10
 #define TBV_NATIVE_DATA_PATH_SEQ_PRESENT 0x8000u
 #define TBV_NATIVE_DATA_PATH_SEQ_MASK 0x7fffu
+
+/* Header field offsets, as tbv_native_data_build_header() lays them out. */
+#define TBV_NATIVE_DATA_OPCODE_OFFSET 8
+#define TBV_NATIVE_DATA_FLAGS_OFFSET 9
+#define TBV_NATIVE_DATA_PSN_OFFSET 20
+#define TBV_NATIVE_DATA_IMM_DATA_OFFSET 28
 
 static inline tbv_wire_u32
 tbv_native_data_credit_return_threshold(tbv_wire_u32 credit_window)

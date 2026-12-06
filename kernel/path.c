@@ -430,6 +430,52 @@ static void tbv_path_atomic64_max_ms(atomic64_t *counter, u64 value)
 	}
 }
 
+/*
+ * Leaves TUNNEL_ENABLED under tx_lock, which tbv_path_arm_credit_probe_locked()
+ * holds, so a TX pump past its own state check cannot arm the credit probe
+ * after tbv_path_destroy() cancels it.
+ */
+static void tbv_path_set_state(struct tbv_path *path,
+			       enum tbv_path_state state)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	path->state = state;
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+}
+
+/* How long a stalled CREDIT_SYNC path waits for credits before it asks. */
+#define TBV_CREDIT_PROBE_MS 2
+
+#ifdef TBV_DEV_PARAMS
+/*
+ * Development builds only (debugfs credit_drop): the number of incoming
+ * credit returns (legacy deltas and CREDIT_SYNC frames, not requests) to
+ * discard, as if the link had lost them.
+ */
+u32 tbv_path_credit_drop;
+
+static bool tbv_path_take_credit_drop(void)
+{
+	u32 old = READ_ONCE(tbv_path_credit_drop);
+
+	while (old) {
+		u32 prev = cmpxchg(&tbv_path_credit_drop, old, old - 1);
+
+		if (prev == old)
+			return true;
+		old = prev;
+	}
+	return false;
+}
+#else
+static inline bool tbv_path_take_credit_drop(void)
+{
+	return false;
+}
+#endif
+
 static u32 tbv_path_data_credit_window(u32 rx_ring_size)
 {
 	u32 credits;
@@ -450,7 +496,8 @@ static u32 tbv_path_data_credit_window(u32 rx_ring_size)
 	return credits;
 }
 
-void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size)
+void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size,
+				     bool credit_sync)
 {
 	unsigned long flags;
 	u32 credits;
@@ -463,6 +510,10 @@ void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size)
 	path->tx_remote_data_credit_max = credits;
 	path->tx_remote_data_credits = credits;
 	path->rx_data_credit_pending = 0;
+	/* Both ends start counting from zero when they (re)negotiate. */
+	path->credit_sync = credit_sync;
+	path->rx_credit_total = 0;
+	path->tx_credit_seen = 0;
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
 	tbv_path_schedule_tx(path);
@@ -503,11 +554,73 @@ void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits)
 	tbv_path_schedule_tx(path);
 }
 
-static int tbv_path_send_rx_credit(struct tbv_path *path, u32 credits)
+/*
+ * A CREDIT_SYNC frame names the total of credits the remote receiver has
+ * returned. The difference to the last total heard is the credit this
+ * sender gets back, including that of credit frames lost on the way. Totals
+ * reach the wire in order (they are set as the frame enters the TX ring), so
+ * a difference larger than the window only follows a renegotiation at one
+ * end: adopt the total and return nothing.
+ */
+static void tbv_path_credit_sync_received(struct tbv_path *path, u32 total)
+{
+	unsigned long flags;
+	u32 diff;
+	bool adopted = false;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	diff = total - path->tx_credit_seen;
+	if (!path->tx_remote_data_credit_max || !diff) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		return;
+	}
+	path->tx_credit_seen = total;
+	if (diff > path->tx_remote_data_credit_max) {
+		adopted = true;
+		diff = 0;
+	}
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+
+	if (adopted) {
+		atomic64_inc(&path->credit_sync_adopted);
+		pr_warn_ratelimited("native path credit total %u out of window, adopted\n",
+				    total);
+		return;
+	}
+	atomic64_inc(&path->credit_sync_received);
+	tbv_path_add_remote_rx_credits(path, diff);
+}
+
+static int tbv_path_send_credit_frame(struct tbv_path *path, u8 flags,
+				      u32 credits)
 {
 	struct tbv_native_data_header hdr = {};
 	u8 frame[TBV_NATIVE_DATA_HDR_SIZE];
 	int len;
+
+	hdr.opcode = TBV_NATIVE_DATA_OP_PATH_CREDIT;
+	hdr.flags = flags;
+	hdr.imm_data = credits;
+
+	len = tbv_native_data_build_header(frame, sizeof(frame), &hdr);
+	if (len < 0)
+		return len;
+
+	return tbv_path_send(path, frame, len, TBV_PATH_SEND_CONTROL, NULL, NULL);
+}
+
+static int tbv_path_send_rx_credit(struct tbv_path *path, u32 credits,
+				   bool sync)
+{
+	struct tbv_native_data_header hdr = {};
+	u8 frame[TBV_NATIVE_DATA_HDR_SIZE];
+	int len;
+
+	/* The TX pump fills in the total as the frame enters the ring. */
+	if (sync)
+		return tbv_path_send_credit_frame(path,
+						  TBV_NATIVE_DATA_F_CREDIT_SYNC,
+						  0);
 
 	hdr.opcode = TBV_NATIVE_DATA_OP_PATH_CREDIT;
 	hdr.imm_data = credits;
@@ -526,6 +639,7 @@ static void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits)
 	u32 threshold;
 	u32 pending;
 	u32 send = 0;
+	bool sync;
 	int ret;
 
 	if (!path || !credits)
@@ -543,14 +657,24 @@ static void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits)
 	if (pending >= threshold) {
 		send = pending;
 		pending = 0;
+		if (path->credit_sync)
+			path->rx_credit_total += send;
 	}
 	path->rx_data_credit_pending = pending;
+	sync = path->credit_sync;
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
 	if (!send)
 		return;
 
-	ret = tbv_path_send_rx_credit(path, send);
+	ret = tbv_path_send_rx_credit(path, send, sync);
+	if (ret && sync) {
+		/* Already in the total: the next CREDIT_SYNC returns it. */
+		if (state)
+			atomic64_inc(&state->data_rx_credit_send_error);
+		atomic64_inc(&path->data_rx_credit_send_error);
+		return;
+	}
 	if (ret) {
 		spin_lock_irqsave(&path->tx_lock, flags);
 		pending = path->rx_data_credit_pending;
@@ -598,6 +722,172 @@ tbv_native_data_valid_path_credit(const struct tbv_native_data_header *hdr)
 	       !hdr->length &&
 	       !hdr->remote_addr &&
 	       !hdr->rkey;
+}
+
+static bool
+tbv_native_data_valid_credit_sync(const struct tbv_native_data_header *hdr)
+{
+	return hdr->opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT &&
+	       hdr->flags == TBV_NATIVE_DATA_F_CREDIT_SYNC &&
+	       !hdr->dest_qp && !hdr->src_qp && !hdr->psn && !hdr->length &&
+	       !hdr->remote_addr && !hdr->rkey;
+}
+
+static bool
+tbv_native_data_valid_credit_request(const struct tbv_native_data_header *hdr)
+{
+	return hdr->opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT &&
+	       hdr->flags == TBV_NATIVE_DATA_F_CREDIT_REQUEST &&
+	       !hdr->imm_data && !hdr->dest_qp && !hdr->src_qp &&
+	       hdr->psn <= TBV_NATIVE_DATA_PATH_SEQ_MASK && !hdr->length &&
+	       !hdr->remote_addr && !hdr->rkey;
+}
+
+/*
+ * A stalled sender asked for the credit total. @next_seq is the sequence
+ * number its next data frame will carry; every frame before it entered the
+ * TX ring ahead of the request, so whatever of them has not arrived by now
+ * was lost at the tail of a burst, where no later frame shows the gap.
+ * Return their credits and everything pending, and send the total.
+ * Runs in RX completion, like tbv_path_rx_note_seq().
+ */
+static void tbv_path_answer_credit_request(struct tbv_path *path, u32 next_seq)
+{
+	struct tbv_state *state = tbv_path_state(path);
+	unsigned long flags;
+	u32 lost = 0;
+	u32 send;
+
+	/*
+	 * Before this end applied the peer's HELLO its totals are not yet
+	 * counted from zero (or the peer has no CREDIT_SYNC here): answering
+	 * would add to a total the peer does not share.
+	 */
+	if (!READ_ONCE(path->credit_sync)) {
+		atomic64_inc(&path->credit_requests_ignored);
+		return;
+	}
+
+	if (path->rx_data_seq_valid) {
+		lost = (next_seq - path->rx_data_seq_next) &
+		       TBV_NATIVE_DATA_PATH_SEQ_MASK;
+		if (lost > tbv_path_data_credit_window(path->cfg.rx_ring_size))
+			lost = 0;
+		if (lost) {
+			path->rx_data_seq_next = next_seq &
+						 TBV_NATIVE_DATA_PATH_SEQ_MASK;
+			if (state)
+				atomic64_add(lost, &state->data_rx_lost);
+			atomic64_add(lost, &path->data_rx_lost);
+			atomic64_add(lost, &path->credit_tail_lost);
+			pr_warn_ratelimited("native RX lost %u frame(s) before path seq %u (credit request)\n",
+					    lost, next_seq);
+		}
+	}
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	if (!path->credit_sync) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		atomic64_inc(&path->credit_requests_ignored);
+		return;
+	}
+	send = path->rx_data_credit_pending + lost;
+	path->rx_data_credit_pending = 0;
+	path->rx_credit_total += send;
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+
+	atomic64_inc(&path->credit_requests_answered);
+	if (tbv_path_send_credit_frame(path, TBV_NATIVE_DATA_F_CREDIT_SYNC, 0)) {
+		if (state)
+			atomic64_inc(&state->data_rx_credit_send_error);
+		atomic64_inc(&path->data_rx_credit_send_error);
+		return;
+	}
+	if (send) {
+		if (state)
+			atomic64_add(send, &state->data_rx_credit_sent);
+		atomic64_add(send, &path->data_rx_credit_sent);
+	}
+}
+
+/*
+ * Runs while a CREDIT_SYNC path has data queued and too few credits. If no
+ * credit came back for a whole period, the returns were lost: ask the
+ * receiver for its total. Ordinary stalls see credits arrive and send
+ * nothing.
+ */
+static void tbv_path_credit_probe_work(struct work_struct *work)
+{
+	struct tbv_path *path = container_of(to_delayed_work(work),
+					     struct tbv_path,
+					     credit_probe_work);
+	s64 received = atomic64_read(&path->data_tx_credit_received);
+	unsigned long flags;
+	bool stalled;
+	bool ask = false;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	stalled = path->state == TBV_PATH_TUNNEL_ENABLED &&
+		  path->credit_sync &&
+		  path->tx_remote_data_credits <
+		  path->tx_remote_data_credit_max &&
+		  (path->tx_data_queued || path->tx_zcopy_queued);
+	if (!stalled)
+		path->credit_probe_armed = false;
+	else if (received == path->credit_probe_mark)
+		ask = true;
+	path->credit_probe_mark = received;
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+
+	if (!stalled)
+		return;
+	if (ask &&
+	    !tbv_path_send_credit_frame(path, TBV_NATIVE_DATA_F_CREDIT_REQUEST,
+					0))
+		atomic64_inc(&path->credit_requests_sent);
+	tbv_path_queue_delayed_work(path, &path->credit_probe_work,
+				    msecs_to_jiffies(TBV_CREDIT_PROBE_MS));
+}
+
+static void tbv_path_arm_credit_probe_locked(struct tbv_path *path)
+{
+	lockdep_assert_held(&path->tx_lock);
+
+	/*
+	 * tbv_path_destroy() moves the state off TUNNEL_ENABLED under tx_lock
+	 * before its last cancel, so nothing arms the probe after that.
+	 */
+	if (path->state != TBV_PATH_TUNNEL_ENABLED || !path->credit_sync ||
+	    path->credit_probe_armed)
+		return;
+	path->credit_probe_armed = true;
+	path->credit_probe_mark = atomic64_read(&path->data_tx_credit_received);
+	tbv_path_queue_delayed_work(path, &path->credit_probe_work,
+				    msecs_to_jiffies(TBV_CREDIT_PROBE_MS));
+}
+
+/*
+ * Called by the TX pump, which owns tx_data_seq, as a control frame enters
+ * the TX ring: a CREDIT_SYNC gets the current credit total, a
+ * CREDIT_REQUEST the sequence number of the next data frame, so both are
+ * in wire order with the data frames around them.
+ */
+static void tbv_path_stamp_credit_frame(struct tbv_path *path, u8 *buf,
+					u32 len)
+{
+	u8 flags;
+
+	if (len < TBV_NATIVE_DATA_HDR_SIZE ||
+	    buf[TBV_NATIVE_DATA_OPCODE_OFFSET] != TBV_NATIVE_DATA_OP_PATH_CREDIT)
+		return;
+	flags = buf[TBV_NATIVE_DATA_FLAGS_OFFSET];
+	if (flags == TBV_NATIVE_DATA_F_CREDIT_SYNC)
+		tbv_wire_put_le32(buf + TBV_NATIVE_DATA_IMM_DATA_OFFSET,
+				  READ_ONCE(path->rx_credit_total));
+	else if (flags == TBV_NATIVE_DATA_F_CREDIT_REQUEST)
+		tbv_wire_put_le32(buf + TBV_NATIVE_DATA_PSN_OFFSET,
+				  path->tx_data_seq &
+				  TBV_NATIVE_DATA_PATH_SEQ_MASK);
 }
 
 static void tbv_path_count_raw_stream_locked(struct tbv_path *path,
@@ -688,6 +978,8 @@ void tbv_path_init(struct tbv_path *path,
 	INIT_DELAYED_WORK(&path->rx_progress_work, tbv_path_rx_progress_work);
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
 			  tbv_path_rx_supp_poll_work);
+	INIT_DELAYED_WORK(&path->credit_probe_work,
+			  tbv_path_credit_probe_work);
 	atomic_set(&path->tx_inflight, 0);
 	path->local_transmit_path = -1;
 	path->local_tx_hop = -1;
@@ -1165,6 +1457,10 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 	u32 len = tbv_frame_len(frame);
 	u32 return_rx_credits = 0;
 	u32 add_remote_credits = 0;
+	u32 credit_total = 0;
+	u32 request_seq = 0;
+	bool have_credit_total = false;
+	bool have_credit_request = false;
 	bool was_raw_payload;
 
 	if (canceled) {
@@ -1201,6 +1497,9 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 			if (state)
 				atomic64_inc(&state->data_rx_raw_poisoned);
 		}
+		if (frame->flags & RING_DESC_CRC_ERROR)
+			atomic64_inc(&path->data_rx_crc_error);
+
 		pr_warn_ratelimited("native RX descriptor rejected frame_len=%u hw_flags=0x%x crc=%u overrun=%u sof=%u eof=%u path_id=%u raw_poisoned=%u\n",
 				    len, frame->flags,
 				    !!(frame->flags & RING_DESC_CRC_ERROR),
@@ -1226,8 +1525,18 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 		} else {
 				ret = tbv_native_data_parse_header(f->buf, len, &hdr);
 				if (!ret && hdr.opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT) {
-					if (tbv_native_data_valid_path_credit(&hdr)) {
+					if ((tbv_native_data_valid_path_credit(&hdr) ||
+					     tbv_native_data_valid_credit_sync(&hdr)) &&
+					    tbv_path_take_credit_drop()) {
+						atomic64_inc(&path->credit_test_dropped);
+					} else if (tbv_native_data_valid_path_credit(&hdr)) {
 						add_remote_credits = hdr.imm_data;
+					} else if (tbv_native_data_valid_credit_sync(&hdr)) {
+						credit_total = hdr.imm_data;
+						have_credit_total = true;
+					} else if (tbv_native_data_valid_credit_request(&hdr)) {
+						request_seq = hdr.psn;
+						have_credit_request = true;
 					} else {
 						atomic64_inc(&state->data_rx_bad_header);
 						atomic64_inc(&state->data_rx_bad_header_path_credit);
@@ -1292,6 +1601,12 @@ repost:
 			if (add_remote_credits)
 				tbv_path_add_remote_rx_credits(path,
 							       add_remote_credits);
+			if (have_credit_total)
+				tbv_path_credit_sync_received(path,
+							      credit_total);
+			if (have_credit_request)
+				tbv_path_answer_credit_request(path,
+							       request_seq);
 		}
 	}
 }
@@ -1684,7 +1999,7 @@ int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd)
 
 	tb_xdomain_release_in_hopid(xd, path->remote_transmit_path);
 	path->remote_transmit_path = -1;
-	path->state = TBV_PATH_RING_STARTED;
+	tbv_path_set_state(path, TBV_PATH_RING_STARTED);
 	return 0;
 }
 
@@ -2049,6 +2364,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 							if (state)
 								atomic64_inc(&state->data_tx_credit_stalls);
 							atomic64_inc(&path->data_tx_credit_stalls);
+							tbv_path_arm_credit_probe_locked(path);
 						}
 						break;
 					}
@@ -2315,6 +2631,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 				if (state)
 					atomic64_inc(&state->data_tx_credit_stalls);
 				atomic64_inc(&path->data_tx_credit_stalls);
+				tbv_path_arm_credit_probe_locked(path);
 				path->tx_scheduling = false;
 				spin_unlock_irqrestore(&path->tx_lock, flags);
 				goto out_arm;
@@ -2412,6 +2729,8 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 		}
 
 		memcpy(f->buf, packet->buf, packet->len);
+		if (packet->control)
+			tbv_path_stamp_credit_frame(path, f->buf, packet->len);
 		seq_assigned = charged_data_credit &&
 			       packet->len >= TBV_NATIVE_DATA_HDR_SIZE &&
 			       path->rail && path->rail->peer;
@@ -2997,6 +3316,7 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 	cancel_delayed_work_sync(&path->tx_poll_work);
 	cancel_delayed_work_sync(&path->rx_supp_poll_work);
 	tbv_path_rx_progress_disable(path);
+	cancel_delayed_work_sync(&path->credit_probe_work);
 
 	if (tunnel_enabled && xd) {
 		int ret = tbv_path_disable_tunnel(path, xd);
@@ -3020,8 +3340,14 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 			path->ring_ops->stop(path->rx_ring);
 		if (path->tx_ring && !stopped)
 			path->ring_ops->stop(path->tx_ring);
-		path->state = TBV_PATH_RING_ALLOCATED;
+		tbv_path_set_state(path, TBV_PATH_RING_ALLOCATED);
 	}
+	/*
+	 * The TX pump may have armed it again before the state left
+	 * TUNNEL_ENABLED; it checks the state under tx_lock, so it cannot
+	 * arm it after this.
+	 */
+	cancel_delayed_work_sync(&path->credit_probe_work);
 	if (xd && !tunnel_enabled && path->remote_transmit_path >= 0) {
 		tb_xdomain_release_in_hopid(xd, path->remote_transmit_path);
 		path->remote_transmit_path = -1;

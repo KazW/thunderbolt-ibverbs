@@ -34,6 +34,11 @@
 
 static void tbv_native_control_work(struct work_struct *work);
 
+static bool credit_sync = true;
+module_param(credit_sync, bool, 0444);
+MODULE_PARM_DESC(credit_sync,
+		 "Advertise and use cumulative path credit returns (CREDIT_SYNC) with peers that support them; 0 keeps delta credit frames (default: 1)");
+
 static u32 tbv_native_control_caps(const struct tbv_state *state,
 				   const struct tbv_peer *peer)
 {
@@ -44,6 +49,8 @@ static u32 tbv_native_control_caps(const struct tbv_state *state,
 		caps |= TBV_NATIVE_WIRE_CAP_MULTI_RAIL;
 	if (tbv_dmabuf_verbs_enabled())
 		caps |= TBV_NATIVE_WIRE_CAP_DMABUF_VERBS;
+	if (credit_sync)
+		caps |= TBV_NATIVE_WIRE_CAP_CREDIT_SYNC;
 	return caps;
 }
 
@@ -244,9 +251,11 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 					   const struct tb_xdomain *source_xd,
 					   const struct tbv_native_wire_info *info,
 					   const struct tbv_native_wire_hello *remote,
-					   bool require_matching_rail)
+					   bool require_matching_rail,
+					   bool from_ack)
 {
 	struct tbv_peer *peer;
+	bool reset_credits;
 	int ret = -ENOENT;
 
 	if (!!(remote->capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
@@ -279,6 +288,22 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 				pr_warn_ratelimited("native rail %u: E2E mismatch (local %u, remote %u); data path will lose frames\n",
 						    rail->rail_id, rail->path.cfg.e2e,
 						    !!(remote->path_flags & TBV_NATIVE_WIRE_PATH_E2E));
+			/*
+			 * A rail sends HELLO only until it is negotiated, so a
+			 * HELLO comes from a new remote rail whose credit counts
+			 * start at zero: ours start there too. A HELLO_ACK
+			 * answers our own HELLO, which we send only before the
+			 * tunnel is up; one that arrives on a live tunnel is a
+			 * late duplicate, and zeroing the credit totals while
+			 * frames counted under them are in flight would lose
+			 * those credits for good.
+			 */
+			reset_credits = !(from_ack && rail->native_negotiated &&
+					  rail->path.state ==
+					  TBV_PATH_TUNNEL_ENABLED);
+			if (!reset_credits)
+				pr_info_ratelimited("native rail 0x%x: late HELLO_ACK on a live path, credit state kept\n",
+						    rail->rail_id);
 			rail->native_negotiated = true;
 			rail->remote_rail_id = remote->rail_id;
 			rail->remote_transmit_path = remote->transmit_path;
@@ -300,8 +325,12 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 			memcpy(peer->remote_host_id, remote->host_id,
 			       sizeof(peer->remote_host_id));
 			peer->remote_host_known = true;
-			tbv_path_set_remote_rx_capacity(&rail->path,
-							remote->rx_ring_size);
+			if (reset_credits)
+				tbv_path_set_remote_rx_capacity(
+					&rail->path, remote->rx_ring_size,
+					credit_sync &&
+					(remote->capabilities &
+					 TBV_NATIVE_WIRE_CAP_CREDIT_SYNC));
 			ret = 0;
 			goto out;
 		}
@@ -318,7 +347,7 @@ static int tbv_native_control_apply_ack(struct tbv_state *state,
 					const struct tbv_native_wire_hello *remote)
 {
 	return tbv_native_control_apply_remote(state, source_xd, info, remote,
-					       true);
+					       true, true);
 }
 
 static int tbv_native_control_mark_remote_ready(struct tbv_state *state,
@@ -871,7 +900,7 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 	}
 
 	ret = tbv_native_control_apply_remote(state, source_xd, &info,
-					      &remote, true);
+					      &remote, true, false);
 	if (!ret)
 		pr_debug("native HELLO received route=0x%llx rail=0x%x remote_out=%u remote_tx=%u remote_rx=%u\n",
 			info.route, remote.rail_id, remote.transmit_path,
