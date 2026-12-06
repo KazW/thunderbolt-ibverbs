@@ -316,6 +316,7 @@ static void tbv_path_tx_packet_release(struct tbv_tx_packet *packet, int status)
 static void tbv_path_schedule_tx(struct tbv_path *path);
 static void tbv_path_tx_poll_work(struct work_struct *work);
 static void tbv_path_rx_supp_poll_work(struct work_struct *work);
+static void tbv_path_rx_watch_work(struct work_struct *work);
 
 static bool tbv_path_progress_poll_enabled(const struct tbv_path *path)
 {
@@ -878,44 +879,16 @@ static void tbv_path_answer_credit_request(struct tbv_path *path, u32 next_seq)
 }
 
 /*
- * For a quarantined path: an RX ring whose interrupt stopped (its status
- * bit stuck, see tbv_ring_clear_int()) fills and then takes nothing more,
- * so no new interrupt can come. Clear the status bit, and if no data frame
- * was received since the last kick, take what completed on the ring by
- * polling: with the ring drained and its frames posted again, the next
- * frame raises an interrupt and the path recovers. RX completion otherwise
- * stays with the interrupt; data still arriving means it works, and then
- * the ring is not polled.
+ * For a quarantined path: clear its RX ring's interrupt status, in case it
+ * stuck (see tbv_ring_clear_int()). tbv_path_rx_watch_work() drains a ring
+ * that filled without an interrupt.
  */
 static void tbv_path_rx_kick(struct tbv_path *path)
 {
 	struct tb_ring *ring = READ_ONCE(path->rx_ring);
-	s64 rx = atomic64_read(&path->data_rx_completed);
-	struct ring_frame *frame;
-	u32 n = 0;
 
-	if (!ring || path->ring_ops != &tbv_hw_ring_ops)
-		return;
-	tbv_ring_clear_int(ring);
-	/* native_rx_progress: its worker is the ring's only consumer. */
-	if (path->rx_progress_use) {
-		tbv_path_rx_progress_queue(path, 0, true);
-		return;
-	}
-	if (rx != path->rx_kick_mark) {
-		path->rx_kick_mark = rx;
-		return;
-	}
-	while (n < path->rx_frame_count &&
-	       (frame = path->ring_ops->poll(ring))) {
-		if (frame->callback)
-			frame->callback(ring, frame, false);
-		n++;
-	}
-	path->rx_kick_mark = atomic64_read(&path->data_rx_completed);
-	if (n)
-		pr_warn_ratelimited("rail %u: %u received frames were waiting on the RX ring with no interrupt; took them by polling and cleared the ring's interrupt status\n",
-				    path->rail ? path->rail->rail_id : 0, n);
+	if (ring && path->ring_ops == &tbv_hw_ring_ops)
+		tbv_ring_clear_int(ring);
 }
 
 /*
@@ -1105,6 +1078,7 @@ void tbv_path_init(struct tbv_path *path,
 	INIT_DELAYED_WORK(&path->tx_poll_work, tbv_path_tx_poll_work);
 	spin_lock_init(&path->rx_progress_lock);
 	INIT_DELAYED_WORK(&path->rx_progress_work, tbv_path_rx_progress_work);
+	INIT_DELAYED_WORK(&path->rx_watch_work, tbv_path_rx_watch_work);
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
 			  tbv_path_rx_supp_poll_work);
 	INIT_DELAYED_WORK(&path->credit_probe_work,
@@ -1470,6 +1444,76 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work)
 		tbv_path_queue_delayed_work(
 			path, &path->rx_supp_poll_work,
 			msecs_to_jiffies(TBV_RX_SUPP_POLL_DELAY_MS));
+}
+
+#define TBV_RX_WATCH_MS 1000
+
+/* struct ring_desc (drivers/thunderbolt/nhi_regs.h): flags are bits 20-31 of DW2. */
+static bool tbv_ring_desc_completed(const struct tb_ring *ring, int index)
+{
+	const __le32 *desc = (const __le32 *)((const u8 *)ring->descriptors +
+					      (size_t)index * 16);
+
+	return (le32_to_cpu(READ_ONCE(desc[2])) >> 20) & RING_DESC_COMPLETED;
+}
+
+/*
+ * Every second: if the RX ring holds a completed frame at the same tail as
+ * a second ago, the ring's interrupt did not run in between (its status bit
+ * stuck on an NHI without auto-clear, see tbv_ring_clear_int()). The ring
+ * then fills and stops taking frames, and no new interrupt can come. Clear
+ * the status, take the completed frames by polling, as the interrupt work
+ * would have, and let the next frame raise an interrupt again. With
+ * working interrupts the tail moves within microseconds, so this never
+ * polls beside the interrupt work. With native_rx_progress the worker
+ * takes the frames instead, so the ring keeps a single consumer.
+ */
+static void tbv_path_rx_watch_work(struct work_struct *work)
+{
+	struct tbv_path *path = container_of(to_delayed_work(work),
+					     struct tbv_path, rx_watch_work);
+	struct tb_ring *ring = READ_ONCE(path->rx_ring);
+	struct ring_frame *frame;
+	unsigned long flags;
+	bool done = false;
+	int tail = -1;
+	u32 n = 0;
+
+	if (!ring || (path->state != TBV_PATH_RING_STARTED &&
+		      path->state != TBV_PATH_TUNNEL_ENABLED))
+		return;
+	spin_lock_irqsave(&ring->lock, flags);
+	if (ring->running && ring->head != ring->tail) {
+		tail = ring->tail;
+		done = tbv_ring_desc_completed(ring, tail);
+	}
+	spin_unlock_irqrestore(&ring->lock, flags);
+
+	if (done && path->rx_watch_seen && tail == path->rx_watch_tail) {
+		tbv_ring_clear_int(ring);
+		/* native_rx_progress: its worker stays the ring's only consumer. */
+		if (path->rx_progress_use) {
+			tbv_path_rx_progress_queue(path, 0, true);
+			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; cleared its status and woke the RX progress worker\n",
+					    path->rail ? path->rail->rail_id : 0,
+					    TBV_RX_WATCH_MS);
+		} else {
+			while (n < path->rx_frame_count &&
+			       (frame = path->ring_ops->poll(ring))) {
+				if (frame->callback)
+					frame->callback(ring, frame, false);
+				n++;
+			}
+			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; cleared its status and took %u frames by polling\n",
+					    path->rail ? path->rail->rail_id : 0,
+					    TBV_RX_WATCH_MS, n);
+		}
+		done = false;
+	}
+	path->rx_watch_seen = done;
+	path->rx_watch_tail = tail;
+	tbv_path_queue_delayed_work(path, &path->rx_watch_work,
+				    msecs_to_jiffies(TBV_RX_WATCH_MS));
 }
 
 static int tbv_path_post_rx_frame(struct tbv_data_frame *f);
@@ -2097,8 +2141,12 @@ int tbv_path_start_rings(struct tbv_path *path)
 	 * an edge. A ring that still fills without an interrupt later is
 	 * drained by tbv_path_rx_kick() once the path is quarantined.
 	 */
-	if (path->ring_ops == &tbv_hw_ring_ops)
+	if (path->ring_ops == &tbv_hw_ring_ops) {
 		tbv_ring_clear_int(path->rx_ring);
+		path->rx_watch_seen = false;
+		tbv_path_queue_delayed_work(path, &path->rx_watch_work,
+					    msecs_to_jiffies(TBV_RX_WATCH_MS));
+	}
 	if (path->rx_progress_use && native_rx_recheck_ms)
 		tbv_path_rx_progress_queue(path,
 				msecs_to_jiffies(native_rx_recheck_ms), false);
@@ -3480,6 +3528,7 @@ static void tbv_path_cancel_works(struct tbv_path *path)
 	cancel_delayed_work_sync(&path->build_work);
 	cancel_delayed_work_sync(&path->tx_poll_work);
 	cancel_delayed_work_sync(&path->rx_supp_poll_work);
+	cancel_delayed_work_sync(&path->rx_watch_work);
 	cancel_delayed_work_sync(&path->credit_probe_work);
 }
 
@@ -3540,6 +3589,7 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 	cancel_delayed_work_sync(&path->tx_poll_work);
 	cancel_delayed_work_sync(&path->rx_supp_poll_work);
 	tbv_path_rx_progress_disable(path);
+	cancel_delayed_work_sync(&path->rx_watch_work);
 	cancel_delayed_work_sync(&path->credit_probe_work);
 
 	if (tunnel_enabled && xd) {

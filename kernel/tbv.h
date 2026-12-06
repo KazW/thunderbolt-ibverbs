@@ -186,8 +186,6 @@ struct tbv_path {
 	 */
 	bool rx_dead;
 	unsigned long credit_stall_since;
-	/* data_rx_completed at the last tbv_path_rx_kick(). */
-	s64 rx_kick_mark;
 	u32 rx_credit_total;
 	u32 tx_credit_seen;
 	s64 credit_probe_mark;
@@ -205,6 +203,13 @@ struct tbv_path {
 	bool rx_progress_use;
 	bool rx_progress_enabled;
 	struct delayed_work rx_supp_poll_work;
+	/*
+	 * RX interrupt watchdog (hardware rings): a completed frame at the
+	 * same ring tail a whole period apart means no interrupt runs.
+	 */
+	struct delayed_work rx_watch_work;
+	int rx_watch_tail;
+	bool rx_watch_seen;
 	/*
 	 * Blocks of native sends whose frames this path still has to build
 	 * (ibdev.c). A work item builds them in order, in parallel with the
