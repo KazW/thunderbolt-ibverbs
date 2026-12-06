@@ -401,6 +401,16 @@ struct tbv_qp {
 	bool rx_rnr_active;
 	bool closing;
 	bool timeout_work_armed;
+	/*
+	 * Destroy state, under lock. destroy_failed: tbv_destroy_qp() timed
+	 * out waiting for references, and the RDMA core, when a process
+	 * exits, keeps the QP's memory but never calls destroy again: the QP
+	 * would hold its rail binding for good. tbv_qp_reap() finishes such a
+	 * destroy once the references have drained; destroyed: finished.
+	 */
+	bool destroying;
+	bool destroy_failed;
+	bool destroyed;
 };
 
 struct tbv_ah {
@@ -542,6 +552,8 @@ static int tbv_rx_copy_to_wqe(struct tbv_state *state,
 			      const struct tbv_recv_wqe *wqe, u32 offset,
 			      const void *payload, u32 len, u32 *delivered);
 static void tbv_qp_flush_reorder(struct tbv_qp *tqp);
+static bool tbv_qp_reap(struct tbv_qp *tqp);
+static void tbv_qp_destroy_finish(struct tbv_qp *tqp);
 static void tbv_qp_flush_active_rx(struct tbv_qp *tqp);
 static void tbv_rx_fail_active_send(struct tbv_state *state, struct tbv_qp *tqp,
 				    struct tbv_path *rx_path,
@@ -2149,6 +2161,60 @@ static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 }
 
 /*
+ * Runs every rail's build work so jobs parked for staging frames drop their
+ * send, QP and rail references once they are no longer needed. With
+ * @abort_removing, also stops the rings of rails being removed whose frames
+ * have not drained (tbv_path_abort()), completing those frames as canceled.
+ * Takes rail references under state->lock and does the work without it.
+ */
+void tbv_ibdev_kick_rails(struct tbv_state *state, bool abort_removing)
+{
+	struct tbv_rail *rails[16];
+	struct tbv_peer *peer;
+	u32 count;
+	u32 i;
+	u32 skip = 0;
+
+	for (;;) {
+		u32 seen = 0;
+
+		count = 0;
+		mutex_lock(&state->lock);
+		list_for_each_entry(peer, &state->peers, node) {
+			struct tbv_rail *rail;
+
+			list_for_each_entry(rail, &peer->rails, node) {
+				if (seen++ < skip)
+					continue;
+				if (count == ARRAY_SIZE(rails))
+					break;
+				if (!refcount_inc_not_zero(&rail->refcnt))
+					continue;
+				rails[count++] = rail;
+			}
+		}
+		mutex_unlock(&state->lock);
+
+		for (i = 0; i < count; i++) {
+			struct tbv_rail *rail = rails[i];
+
+			if (abort_removing && READ_ONCE(rail->removing) &&
+			    !READ_ONCE(rail->rings_stopped)) {
+				pr_warn("peer %u rail %u: frames of a link being removed did not drain; stopping its rings\n",
+					rail->peer->peer_id, rail->rail_id);
+				tbv_path_abort(&rail->path);
+			} else {
+				tbv_path_kick_build(&rail->path);
+			}
+			tbv_rail_put(rail);
+		}
+		if (count < ARRAY_SIZE(rails))
+			return;
+		skip += count;
+	}
+}
+
+/*
  * Called when @rail's own ib_device is gone, before the rail waits for its
  * references: a QP of another device routed to this rail holds one that
  * the device teardown did not drop.
@@ -2164,7 +2230,10 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 
 		xa_lock_irqsave(&state->verbs_qps_xa, flags);
 		xa_for_each_start(&state->verbs_qps_xa, index, tqp, index) {
-			if (READ_ONCE(tqp->rail) == rail && !tqp->closing &&
+			if (READ_ONCE(tqp->rail) != rail)
+				continue;
+			/* Open QPs; and QPs whose destroy timed out. */
+			if ((!tqp->closing || READ_ONCE(tqp->destroy_failed)) &&
 			    refcount_inc_not_zero(&tqp->refs)) {
 				found = tqp;
 				break;
@@ -2175,6 +2244,12 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 			return;
 
 		index++;
+		if (READ_ONCE(found->closing)) {
+			/* Its reference is dropped by the reap if it runs. */
+			if (!tbv_qp_reap(found))
+				tbv_qp_put(found);
+			continue;
+		}
 		tbv_qp_release_foreign_rail(found, rail);
 		tbv_qp_put(found);
 	}
@@ -2752,6 +2827,19 @@ static void tbv_dealloc_ucontext(struct ib_ucontext *context)
 		atomic_dec(&ctx->owner->verbs_ucontexts);
 }
 
+/*
+ * Lets ib_unregister_device() go ahead while processes still have the device
+ * open: the RDMA core destroys their QPs, CQs, MRs and PDs itself, and they
+ * get IB_EVENT_DEVICE_FATAL and errors from every later verb. Without this
+ * hook ib_uverbs waits, with no time limit, until each of them closes the
+ * device, and so does the unbind or link removal that unregisters it.
+ * Nothing to zap: the driver maps nothing into user space; every verb
+ * (post_send, poll_cq included) is a uverbs command.
+ */
+static void tbv_disassociate_ucontext(struct ib_ucontext *context)
+{
+}
+
 static int tbv_alloc_pd(struct ib_pd *pd, struct ib_udata *udata)
 {
 	struct tbv_pd *tpd = container_of(pd, struct tbv_pd, base);
@@ -2935,12 +3023,48 @@ static void tbv_dmabuf_drain_qp(struct tbv_qp *tqp)
 	tbv_perf_span(&perf, "qp_drain", start, ret, READ_ONCE(tqp->sendq_count));
 }
 
+/* The tail of a destroy: the QP's own reference is the last one left. */
+static void tbv_qp_destroy_finish(struct tbv_qp *tqp)
+{
+	unsigned long flags;
+	u32 pending;
+
+	if (tqp->owner && tqp->qpn_allocated) {
+		xa_lock_irqsave(&tqp->owner->verbs_qps_xa, flags);
+		__xa_erase(&tqp->owner->verbs_qps_xa, tqp->base.qp_num);
+		xa_unlock_irqrestore(&tqp->owner->verbs_qps_xa, flags);
+	}
+
+	tbv_qp_put(tqp);
+	wait_for_completion(&tqp->refs_zero);
+	tbv_qp_flush_active_rx(tqp);
+	tbv_qp_flush_reorder(tqp);
+
+	pending = tqp->recv_count;
+	if (tqp->owner && pending)
+		atomic_sub(pending, &tqp->owner->verbs_recv_wqes);
+	kfree(tqp->recvq);
+	tqp->recvq = NULL;
+	if (tqp->owner)
+		atomic_dec(&tqp->owner->verbs_qps);
+	tbv_qp_unbind_rail(tqp);
+}
+
 static int tbv_destroy_qp(struct ib_qp *qp, struct ib_udata *udata)
 {
 	struct tbv_qp *tqp = container_of(qp, struct tbv_qp, base);
 	LIST_HEAD(flush);
 	unsigned long flags;
-	u32 pending;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (tqp->destroyed) {
+		/* tbv_qp_reap() finished an earlier destroy that timed out. */
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return 0;
+	}
+	tqp->destroying = true;
+	tqp->destroy_failed = false;
+	spin_unlock_irqrestore(&tqp->lock, flags);
 
 	tbv_dmabuf_drain_qp(tqp);
 	spin_lock_irqsave(&tqp->lock, flags);
@@ -2997,33 +3121,62 @@ static int tbv_destroy_qp(struct ib_qp *qp, struct ib_udata *udata)
 		tbv_read_resp_ctx_put(ctx);
 	}
 
+	/*
+	 * Build jobs parked for staging frames hold send references; wake
+	 * them so they see the QP closing. If a link being removed still
+	 * holds frames after a second, stop its rings: they will not drain.
+	 */
+	if (tqp->owner)
+		tbv_ibdev_kick_rails(tqp->owner, false);
 	if (!wait_event_timeout(tqp->refs_wait,
 				refcount_read(&tqp->refs) == 1,
-				msecs_to_jiffies(5000))) {
+				msecs_to_jiffies(1000)) && tqp->owner)
+		tbv_ibdev_kick_rails(tqp->owner, true);
+	if (!wait_event_timeout(tqp->refs_wait,
+				refcount_read(&tqp->refs) == 1,
+				msecs_to_jiffies(4000))) {
 		pr_warn("QP %u destroy timed out with %u refs; leaving it closing for retry\n",
 			qp->qp_num, refcount_read(&tqp->refs));
+		spin_lock_irqsave(&tqp->lock, flags);
+		tqp->destroying = false;
+		tqp->destroy_failed = true;
+		spin_unlock_irqrestore(&tqp->lock, flags);
 		return -ETIMEDOUT;
 	}
 
-	if (tqp->owner && tqp->qpn_allocated) {
-		xa_lock_irqsave(&tqp->owner->verbs_qps_xa, flags);
-		__xa_erase(&tqp->owner->verbs_qps_xa, qp->qp_num);
-		xa_unlock_irqrestore(&tqp->owner->verbs_qps_xa, flags);
-	}
-
-	tbv_qp_put(tqp);
-	wait_for_completion(&tqp->refs_zero);
-	tbv_qp_flush_active_rx(tqp);
-	tbv_qp_flush_reorder(tqp);
-
-	pending = tqp->recv_count;
-	if (tqp->owner && pending)
-		atomic_sub(pending, &tqp->owner->verbs_recv_wqes);
-	kfree(tqp->recvq);
-	if (tqp->owner)
-		atomic_dec(&tqp->owner->verbs_qps);
-	tbv_qp_unbind_rail(tqp);
+	tbv_qp_destroy_finish(tqp);
 	return 0;
+}
+
+/*
+ * Finishes the destroy of a QP whose tbv_destroy_qp() timed out, once only
+ * the caller's reference and the QP's own are left: frees what destroy would
+ * have and drops the rail binding, so the rail can go away. The QP's memory
+ * stays with the RDMA core. A later destroy of it (a retry from user space)
+ * then just returns 0. Called with a reference the caller does not drop.
+ */
+static bool tbv_qp_reap(struct tbv_qp *tqp)
+{
+	unsigned long flags;
+	bool reap = false;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (tqp->destroy_failed && !tqp->destroying && !tqp->destroyed &&
+	    refcount_read(&tqp->refs) == 2) {
+		tqp->destroy_failed = false;
+		tqp->destroyed = true;
+		reap = true;
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (!reap)
+		return false;
+
+	pr_info("qp %u: finishing a destroy that timed out; its references have drained\n",
+		tqp->base.qp_num);
+	/* Our reference: tbv_qp_destroy_finish() waits for the QP's own. */
+	refcount_dec(&tqp->refs);
+	tbv_qp_destroy_finish(tqp);
+	return true;
 }
 
 static int tbv_validate_modify_qp_locked(struct tbv_qp *tqp,
@@ -4525,7 +4678,8 @@ static bool tbv_native_send_run_build_job(struct tbv_send_build_job *job)
 	u32 done = 0;
 	int ret = -ECANCELED;
 
-	if (!tbv_send_build_needless(ctx))
+	if (!tbv_send_build_needless(ctx) &&
+	    !READ_ONCE(job->path->rail->removing))
 		ret = tbv_native_send_build_block(ctx, job->path,
 						  job->first_frag, stride,
 						  job->nfrags,
@@ -4617,7 +4771,8 @@ static bool tbv_read_resp_run_build_job(struct tbv_send_build_job *job)
 		int ret;
 
 		if (READ_ONCE(ctx->closing) || READ_ONCE(tqp->closing) ||
-		    READ_ONCE(tqp->state) == IB_QPS_ERR)
+		    READ_ONCE(tqp->state) == IB_QPS_ERR ||
+		    READ_ONCE(job->path->rail->removing))
 			return false;
 
 		ret = tbv_read_resp_build_chunk(ctx, job->path,
@@ -9129,6 +9284,7 @@ static const struct ib_device_ops tbv_ibdev_ops = {
 
 	.alloc_ucontext = tbv_alloc_ucontext,
 	.dealloc_ucontext = tbv_dealloc_ucontext,
+	.disassociate_ucontext = tbv_disassociate_ucontext,
 	.alloc_pd = tbv_alloc_pd,
 	.dealloc_pd = tbv_dealloc_pd,
 	.create_ah = tbv_create_ah,

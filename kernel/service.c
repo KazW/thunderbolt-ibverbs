@@ -209,9 +209,10 @@ static void tbv_service_remove(struct tb_service *svc)
 /*
  * Reboot/poweroff hook, as thunderbolt_net has. Without it the rings stay
  * allocated through device_shutdown() and the NHI's own shutdown warns about
- * every one of them. Stops new TX and the control ring, stops the data rings,
- * then runs the same path teardown as tbv_service_remove(): tunnel disabled,
- * frames unmapped, rings freed. tbv_path_destroy() is idempotent, so the later
+ * every one of them. Stops new TX and the control ring, stops the data rings
+ * (tbv_path_quiesce(): the native_rx_progress worker first), then runs the
+ * same path teardown as tbv_service_remove(): tunnel disabled, frames
+ * unmapped, rings freed. tbv_path_destroy() is idempotent, so the later
  * remove finds nothing left to do. Never waits for verbs users: userspace is
  * already gone, and a hung shutdown needs a power cycle. If the data rings
  * cannot be stopped within the bounded wait, they are left for remove.
@@ -230,7 +231,7 @@ static void tbv_service_shutdown(struct tb_service *svc)
 	mutex_unlock(&tbv_service_state->lock);
 	tbv_control_stop(binding->peer);
 	tbv_native_control_cancel_rail(rail);
-	ret = tbv_dmabuf_quiesce_rail(rail);
+	ret = tbv_path_quiesce(&rail->path);
 	if (!ret)
 		tbv_path_destroy(&rail->path, binding->peer->xd);
 	dev_info(&svc->dev, "shutdown: rings stopped%s, status %d\n",
@@ -415,6 +416,7 @@ void tbv_services_stop(struct tbv_state *state)
 		tb_unregister_service_driver(&tbv_service_driver);
 		state->services_registered = false;
 	}
+	tbv_peer_wait_rail_teardowns(state);
 
 	tbv_native_control_stop(state);
 	tbv_unregister_native_dirs(state);

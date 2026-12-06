@@ -7,6 +7,7 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/thunderbolt.h>
+#include <linux/wait_bit.h>
 
 #include "tbv.h"
 #include "verbs_control.h"
@@ -183,52 +184,11 @@ struct tbv_rail *tbv_peer_add_rail(struct tbv_peer *peer,
 	return rail;
 }
 
-void tbv_peer_remove_rail(struct tbv_rail *rail)
+/* Unlinks @rail from its peer and frees it with its path; refs are zero. */
+static void tbv_peer_free_rail(struct tbv_rail *rail)
 {
-	struct tbv_peer *peer;
+	struct tbv_peer *peer = rail->peer;
 
-	if (!rail)
-		return;
-
-	peer = rail->peer;
-
-	/*
-	 * Mark the rail as removing but leave it on peer->rails. Selectors
-	 * (tbv_select_native_data_path_for_qp_locked et al.) all honor
-	 * removing=true so no new TX targets pick this rail. Keeping the
-	 * rail visible while ib_unregister_device() drains in-flight verbs
-	 * callbacks means debugfs, native control, and any other observer
-	 * sees a consistent topology snapshot until teardown actually
-	 * completes -- there is never a window where a rail "exists but
-	 * isn't reachable through peer->rails".
-	 */
-	mutex_lock(&peer->state->lock);
-	rail->removing = true;
-	mutex_unlock(&peer->state->lock);
-	tbv_control_stop(peer);
-
-	/*
-	 * Tear down the per-rail ib_device (if any) before the path. Any QPs
-	 * pinned to this rail hold a rail refcount, so ib_unregister_device's
-	 * destroy_qp callbacks must complete before wait_for_completion
-	 * (refs_zero) can return. This serializes data-path cleanup with
-	 * verbs lifecycle and removes any chance of post_send racing
-	 * tbv_path_destroy.
-	 */
-	tbv_dmabuf_disconnect(rail);
-	tbv_ibdev_rail_event(peer->state, rail, false);
-	/* QPs of other devices routed to this rail hold refs too. */
-	tbv_ibdev_release_rail_qps(peer->state, rail);
-
-	tbv_native_control_cancel_rail(rail);
-	tbv_rail_put(rail);
-	wait_for_completion(&rail->refs_zero);
-
-	/*
-	 * All QPs that held a ref on this rail have now been destroyed
-	 * (their refs were dropped in tbv_destroy_qp); it is safe to
-	 * unlink the rail from peer->rails and free its path.
-	 */
 	mutex_lock(&peer->state->lock);
 	if (!list_empty(&rail->node)) {
 		list_del_init(&rail->node);
@@ -240,6 +200,148 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 	tbv_path_destroy(&rail->path, peer->xd);
 	ida_free(&peer->rail_ids, rail->rail_id);
 	kfree(rail);
+}
+
+/*
+ * A removal whose references outlived the bounded wait in
+ * tbv_peer_remove_rail(). The rail is off peer->rails already, so the link
+ * can bind again. Holds a peer reference, so the XDomain the path's tunnel
+ * belongs to stays valid. Keeps warning while it waits: a reference that
+ * never drops is a driver bug, and the rail cannot be freed under it.
+ */
+static void tbv_peer_rail_teardown_work(struct work_struct *work)
+{
+	struct tbv_rail *rail = container_of(work, struct tbv_rail,
+					     teardown_work);
+	struct tbv_peer *peer = rail->peer;
+	struct tbv_state *state = peer->state;
+	unsigned int waited = 0;
+
+	while (!wait_for_completion_timeout(&rail->refs_zero, 10 * HZ)) {
+		waited += 10;
+		pr_warn("peer %u rail %u: removal still waiting for %u references after %u s more\n",
+			peer->peer_id, rail->rail_id,
+			refcount_read(&rail->refcnt), waited);
+		tbv_ibdev_release_rail_qps(state, rail);
+		tbv_ibdev_kick_rails(state, true);
+	}
+	pr_info("peer %u rail %u: late references dropped; freeing the rail\n",
+		peer->peer_id, rail->rail_id);
+	tbv_peer_free_rail(rail);
+	tbv_peer_put(state, peer);
+	if (atomic_dec_and_test(&state->deferred_rail_teardowns))
+		wake_up_var(&state->deferred_rail_teardowns);
+}
+
+/* Module exit: deferred rail removals reference the module's code. */
+void tbv_peer_wait_rail_teardowns(struct tbv_state *state)
+{
+	while (!wait_var_event_timeout(&state->deferred_rail_teardowns,
+				       !atomic_read(&state->deferred_rail_teardowns),
+				       30 * HZ))
+		pr_warn("unload waiting for %d rail removals that still have references\n",
+			atomic_read(&state->deferred_rail_teardowns));
+}
+
+/* How long removal waits for a rail's references before handing it off. */
+#define TBV_RAIL_REMOVE_WAIT_MS		5000
+/* When it stops the rings of a link whose frames do not drain. */
+#define TBV_RAIL_REMOVE_ABORT_MS	1000
+
+void tbv_peer_remove_rail(struct tbv_rail *rail)
+{
+	struct tbv_peer *peer;
+	struct tbv_state *state;
+	unsigned long start;
+	bool aborted = false;
+
+	if (!rail)
+		return;
+
+	peer = rail->peer;
+	state = peer->state;
+
+	/*
+	 * Mark the rail as removing but leave it on peer->rails. Selectors
+	 * (tbv_select_native_data_path_for_qp_locked et al.) all honor
+	 * removing=true so no new TX targets pick this rail. Keeping the
+	 * rail visible while ib_unregister_device() drains in-flight verbs
+	 * callbacks means debugfs, native control, and any other observer
+	 * sees a consistent topology snapshot until teardown actually
+	 * completes -- there is never a window where a rail "exists but
+	 * isn't reachable through peer->rails".
+	 */
+	mutex_lock(&state->lock);
+	rail->removing = true;
+	mutex_unlock(&state->lock);
+	tbv_control_stop(peer);
+	/* Build jobs parked for staging frames: drop them, and their refs. */
+	tbv_path_kick_build(&rail->path);
+
+	/*
+	 * Tear down the per-rail ib_device (if any) before the path. Any QPs
+	 * pinned to this rail hold a rail refcount, so ib_unregister_device's
+	 * destroy_qp callbacks must complete before wait_for_completion
+	 * (refs_zero) can return. This serializes data-path cleanup with
+	 * verbs lifecycle and removes any chance of post_send racing
+	 * tbv_path_destroy. User processes with the device open do not hold
+	 * this up: the device disassociates them (tbv_disassociate_ucontext).
+	 */
+	tbv_dmabuf_disconnect(rail);
+	tbv_ibdev_rail_event(state, rail, false);
+	/* QPs of other devices routed to this rail hold refs too. */
+	tbv_ibdev_release_rail_qps(state, rail);
+
+	tbv_native_control_cancel_rail(rail);
+	tbv_rail_put(rail);
+
+	/*
+	 * Bounded: removal can run with the Thunderbolt domain lock held (a
+	 * cable pull) or under the service's device lock (unbind), and a
+	 * wait without end there wedges the whole domain. Wake the build
+	 * work; after a second stop the rings, whose frames may never
+	 * complete; after the limit hand the rest to teardown_work.
+	 */
+	start = jiffies;
+	while (!wait_for_completion_timeout(&rail->refs_zero,
+					    msecs_to_jiffies(100))) {
+		unsigned int ms = jiffies_to_msecs(jiffies - start);
+
+		if (ms >= TBV_RAIL_REMOVE_WAIT_MS) {
+			pr_err("peer %u rail %u: %u references held %u ms after removal; finishing it in the background\n",
+			       peer->peer_id, rail->rail_id,
+			       refcount_read(&rail->refcnt), ms);
+			mutex_lock(&state->lock);
+			if (!list_empty(&rail->node)) {
+				list_del_init(&rail->node);
+				if (peer->nr_rails)
+					peer->nr_rails--;
+			}
+			refcount_inc(&peer->refcnt);
+			mutex_unlock(&state->lock);
+			atomic_inc(&state->deferred_rail_teardowns);
+			INIT_WORK(&rail->teardown_work,
+				  tbv_peer_rail_teardown_work);
+			queue_work(system_unbound_wq, &rail->teardown_work);
+			return;
+		}
+		if (!aborted && ms >= TBV_RAIL_REMOVE_ABORT_MS) {
+			pr_warn("peer %u rail %u: %u references held %u ms after removal; stopping its rings\n",
+				peer->peer_id, rail->rail_id,
+				refcount_read(&rail->refcnt), ms);
+			tbv_path_abort(&rail->path);
+			aborted = true;
+		}
+		tbv_ibdev_release_rail_qps(state, rail);
+		tbv_ibdev_kick_rails(state, aborted);
+	}
+
+	/*
+	 * All QPs that held a ref on this rail have now been destroyed
+	 * (their refs were dropped in tbv_destroy_qp); it is safe to
+	 * unlink the rail from peer->rails and free its path.
+	 */
+	tbv_peer_free_rail(rail);
 }
 
 void tbv_rail_put(struct tbv_rail *rail)

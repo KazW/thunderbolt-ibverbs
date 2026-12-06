@@ -11,6 +11,7 @@
 
 #include "../proto/native_data.h"
 #include "tbv.h"
+#include "verbs_dmabuf.h"
 
 #define TBV_NATIVE_RING_SIZE 1024
 #define TBV_DATA_FRAME_SIZE SZ_4K
@@ -387,6 +388,12 @@ static void tbv_path_rx_progress_work(struct work_struct *work)
 		tbv_path_rx_progress_queue(path, 0, true);
 		return;
 	}
+	/*
+	 * A stopped ring keeps its interrupt off: tb_ring_poll_complete() does
+	 * not check whether the ring still runs.
+	 */
+	if (path->rail && READ_ONCE(path->rail->rings_stopped))
+		return;
 	tb_ring_poll_complete(path->rx_ring);
 	if (native_rx_recheck_ms)
 		tbv_path_rx_progress_queue(path,
@@ -401,6 +408,16 @@ static void tbv_path_rx_progress_disable(struct tbv_path *path)
 	WRITE_ONCE(path->rx_progress_enabled, false);
 	spin_unlock_irqrestore(&path->rx_progress_lock, flags);
 	cancel_delayed_work_sync(&path->rx_progress_work);
+}
+
+static void tbv_path_rx_progress_enable(struct tbv_path *path)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&path->rx_progress_lock, flags);
+	WRITE_ONCE(path->rx_progress_enabled, true);
+	mod_delayed_work(system_unbound_wq, &path->rx_progress_work, 0);
+	spin_unlock_irqrestore(&path->rx_progress_lock, flags);
 }
 
 static void tbv_path_queue_rx_supp_poll(struct tbv_path *path,
@@ -1080,6 +1097,14 @@ bool tbv_path_arm_build_wake(struct tbv_path *path, u32 needed)
 	u32 avail;
 	bool wait = false;
 
+	/*
+	 * A rail being removed may never complete another frame: do not park
+	 * a job waiting for it. The build work then finds the job needless
+	 * and drops it, with its rail reference.
+	 */
+	if (path->rail && READ_ONCE(path->rail->removing))
+		return false;
+
 	spin_lock_irqsave(&path->tx_lock, flags);
 	if (path->state == TBV_PATH_TUNNEL_ENABLED) {
 		reserve = tbv_path_tx_control_frame_reserve(path);
@@ -1092,6 +1117,23 @@ bool tbv_path_arm_build_wake(struct tbv_path *path, u32 needed)
 	}
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 	return wait;
+}
+
+/*
+ * Runs the build work if jobs are queued, so a job parked for staging frames
+ * looks again at whether it is still needed (its QP closed or in error, its
+ * rail going away) and drops its references if not.
+ */
+void tbv_path_kick_build(struct tbv_path *path)
+{
+	unsigned long flags;
+	bool queued;
+
+	spin_lock_irqsave(&path->build_lock, flags);
+	queued = !list_empty(&path->build_jobs);
+	spin_unlock_irqrestore(&path->build_lock, flags);
+	if (queued)
+		tbv_path_queue_delayed_work(path, &path->build_work, 0);
 }
 
 static void tbv_path_tx_complete_flush(struct tbv_path *path,
@@ -3248,7 +3290,13 @@ void tbv_path_cancel_data_owner_ctx(struct tbv_path *path, void *owner_ctx)
 	tbv_path_cancel_data_match(path, NULL, NULL, owner_ctx);
 }
 
-static void tbv_path_flush_tx_queue(struct tbv_path *path, int status)
+/*
+ * @live: the path is still in use (an abort of a rail being removed), so
+ * frames claimed by builders and the pump's own state stay as they are; only
+ * the queued frames and packets are taken off and completed with @status.
+ */
+static void tbv_path_flush_tx_queue(struct tbv_path *path, int status,
+				    bool live)
 {
 	struct tbv_data_frame *f;
 	LIST_HEAD(control);
@@ -3263,13 +3311,15 @@ static void tbv_path_flush_tx_queue(struct tbv_path *path, int status)
 	path->tx_control_queued = 0;
 	path->tx_data_queued = 0;
 	path->tx_zcopy_queued = 0;
-	path->tx_claimed = 0;
-	path->tx_scheduling = false;
-	path->tx_build_waiting = false;
-	path->tx_raw_stream_active = false;
-	path->tx_raw_stream_owner = NULL;
-	path->tx_raw_stream_end_seen = false;
-	path->tx_raw_stream_inflight = 0;
+	if (!live) {
+		path->tx_claimed = 0;
+		path->tx_scheduling = false;
+		path->tx_build_waiting = false;
+		path->tx_raw_stream_active = false;
+		path->tx_raw_stream_owner = NULL;
+		path->tx_raw_stream_end_seen = false;
+		path->tx_raw_stream_inflight = 0;
+	}
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
 	while (!list_empty(&control)) {
@@ -3303,6 +3353,60 @@ static void tbv_path_flush_tx_queue(struct tbv_path *path, int status)
 		list_del_init(&packet->node);
 		tbv_path_tx_packet_release(packet, status);
 	}
+}
+
+static void tbv_path_cancel_works(struct tbv_path *path)
+{
+	cancel_delayed_work_sync(&path->build_work);
+	cancel_delayed_work_sync(&path->tx_poll_work);
+	cancel_delayed_work_sync(&path->rx_supp_poll_work);
+	cancel_delayed_work_sync(&path->credit_probe_work);
+}
+
+/*
+ * Stops the rail's data rings (tbv_dmabuf_quiesce_rail()) with the
+ * native_rx_progress worker off first, so that no frame callback of the
+ * worker runs beside the cancellations of the ring stop, and the worker's
+ * next empty poll does not turn the stopped ring's interrupt back on. If the
+ * rings cannot be stopped they keep running, and the worker, if it ran, is
+ * turned back on: their interrupt may be masked, and then only the worker
+ * takes their RX frames.
+ */
+int tbv_path_quiesce(struct tbv_path *path)
+{
+	bool rx_progress = READ_ONCE(path->rx_progress_enabled);
+	int ret;
+
+	if (!path->rail)
+		return 0;
+	tbv_path_rx_progress_disable(path);
+	ret = tbv_dmabuf_quiesce_rail(path->rail);
+	if (ret && rx_progress)
+		tbv_path_rx_progress_enable(path);
+	return ret;
+}
+
+/*
+ * Last resort for a rail being removed whose references do not drain, as
+ * when its link is gone and frames on the rings never complete: stop both
+ * rings, which completes every frame on them as canceled, and cancel the
+ * frames still queued for TX. Their completions drop the send and QP
+ * references they hold. tbv_path_destroy() later sees rings_stopped and
+ * does not stop the rings again. Only for hardware rings.
+ */
+void tbv_path_abort(struct tbv_path *path)
+{
+	struct tbv_rail *rail = path->rail;
+	int ret;
+
+	if (!rail || path->ring_ops != &tbv_hw_ring_ops)
+		return;
+	ret = tbv_path_quiesce(path);
+	if (ret)
+		pr_warn("rail %u: could not stop the rings of a link being removed: %d\n",
+			rail->rail_id, ret);
+	tbv_path_flush_tx_queue(path, -ECANCELED, true);
+	tbv_path_kick_build(path);
 }
 
 void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
@@ -3353,7 +3457,16 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 		path->remote_transmit_path = -1;
 	}
 
-	tbv_path_flush_tx_queue(path, -ECANCELED);
+	tbv_path_flush_tx_queue(path, -ECANCELED, false);
+	/*
+	 * Stopping the rings completed their frames as canceled, and those
+	 * completions (and the flush) can queue the poll and build work
+	 * again, with a timer for the delayed polls. Cancel once more now
+	 * that nothing completes any longer, and again after the rings are
+	 * freed: a timer left pending in the freed rail fired with a NULL
+	 * function (timer.c WARN) after an unbind under traffic.
+	 */
+	tbv_path_cancel_works(path);
 
 	if (path->rx_ring) {
 		tbv_path_free_frames(path, false);
@@ -3374,6 +3487,7 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 		path->local_tx_hop = -1;
 	}
 	tbv_path_free_control_packets(path);
+	tbv_path_cancel_works(path);
 
 	path->state = TBV_PATH_STOPPED;
 }

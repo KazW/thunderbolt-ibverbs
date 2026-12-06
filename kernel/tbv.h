@@ -270,6 +270,8 @@ struct tbv_rail {
 	struct delayed_work native_work;
 	refcount_t refcnt;
 	struct completion refs_zero;
+	/* Finishes a removal whose references outlived the bounded wait. */
+	struct work_struct teardown_work;
 	/*
 	 * Per-rail IB device. Lifecycle managed by tbv_ibdev_rail_event()
 	 * (see ibdev.c) under state->rail_register_lock. NULL means this rail
@@ -456,6 +458,8 @@ struct tbv_state {
 	 */
 	bool register_enabled;
 	bool ibdev_netdev_nb_registered;
+	/* Rail removals handed to teardown_work, still waiting for refs. */
+	atomic_t deferred_rail_teardowns;
 };
 
 struct dentry;
@@ -498,6 +502,7 @@ const char *tbv_ibdev_roce_netdev_name(void);
  * negative errno if an up event failed to publish (the rail is then
  * permanently marked failed and will be skipped on retry).
  */
+void tbv_ibdev_kick_rails(struct tbv_state *state, bool abort_removing);
 void tbv_ibdev_release_rail_qps(struct tbv_state *state,
 				struct tbv_rail *rail);
 int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
@@ -541,6 +546,7 @@ struct tbv_rail *tbv_peer_add_rail(struct tbv_peer *peer,
 				   u32 native_lane);
 void tbv_peer_remove_rail(struct tbv_rail *rail);
 void tbv_rail_put(struct tbv_rail *rail);
+void tbv_peer_wait_rail_teardowns(struct tbv_state *state);
 void tbv_path_default_config(struct tbv_path_config *cfg);
 void tbv_path_init_optional_symbols(void);
 void tbv_path_exit_optional_symbols(void);
@@ -567,6 +573,9 @@ int tbv_path_enqueue_tx_frames(struct tbv_path *path,
 			       struct list_head *list, u32 count,
 			       unsigned int flags);
 bool tbv_path_arm_build_wake(struct tbv_path *path, u32 needed);
+void tbv_path_kick_build(struct tbv_path *path);
+int tbv_path_quiesce(struct tbv_path *path);
+void tbv_path_abort(struct tbv_path *path);
 void tbv_ibdev_path_build_work(struct work_struct *work);
 int tbv_path_send(struct tbv_path *path, const void *data, u32 len,
 		  unsigned int flags,
