@@ -82,7 +82,14 @@ enum tbv_native_wire_cap {
 	 */
 	TBV_NATIVE_WIRE_CAP_CREDIT_SYNC = 1u << 5,
 	/*
-	 * Bit 6 is TBV_NATIVE_WIRE_CAP_MULTIHOP (multi-hop branch).
+	 * The sender takes TBV_NATIVE_DATA_OP_ROUTE advertisements and routed
+	 * data frames (bytes 0-2 "TVR", see native_data.h) on this link: it
+	 * delivers those addressed to its node and relays the others. Routed
+	 * frames and ROUTE frames are only ever sent to a link whose remote
+	 * end set this bit; older builds ignore it.
+	 */
+	TBV_NATIVE_WIRE_CAP_MULTIHOP = 1u << 6,
+	/*
 	 * The sender takes TBV_NATIVE_WIRE_OP_RAIL_DOWN, and its HELLO and
 	 * HELLO_ACK carry its rail's incarnation tag (nonzero) in the header
 	 * flags: a HELLO with a new tag on a negotiated path comes from a

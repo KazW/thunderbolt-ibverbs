@@ -36,7 +36,13 @@ enum tbv_native_data_op {
 	TBV_NATIVE_DATA_OP_PATH_CREDIT = 9,
 	TBV_NATIVE_DATA_OP_RDMA_READ_ACK = 10,
 	TBV_NATIVE_DATA_OP_MAD = 11,
-	TBV_NATIVE_DATA_OP_MAX = TBV_NATIVE_DATA_OP_MAD,
+	/*
+	 * Multi-hop route advertisement, sent only to a peer that set
+	 * TBV_NATIVE_WIRE_CAP_MULTIHOP, as a control frame (no data credit).
+	 * The payload is one struct tbv_native_route_adv. Never routed.
+	 */
+	TBV_NATIVE_DATA_OP_ROUTE = 12,
+	TBV_NATIVE_DATA_OP_MAX = TBV_NATIVE_DATA_OP_ROUTE,
 };
 
 enum tbv_native_data_flag {
@@ -96,7 +102,36 @@ struct tbv_native_data_header {
 	tbv_wire_u64 remote_addr;
 	tbv_wire_u32 rkey;
 	tbv_wire_u32 frag_offset;
+	/*
+	 * Routed frames only (TBV_NATIVE_WIRE_CAP_MULTIHOP at every hop). A
+	 * routed frame keeps the 48-byte layout and payload size, but its
+	 * bytes 0-7 carry the route instead of magic, version and header
+	 * size: "TVR", the hops it may still take, and the le16 node ids of
+	 * the destination and source hosts. A relay forwards it whole when
+	 * route_dst is not its own node; everything after byte 7 is the
+	 * endpoints' business. Not routed: routed == 0 and the rest zero.
+	 */
+	tbv_wire_u8 routed;
+	tbv_wire_u8 hop_limit;
+	tbv_wire_u16 route_dst;
+	tbv_wire_u16 route_src;
 };
+
+/* Bytes 0-2 of a routed frame, little-endian, and its byte 3. */
+#define TBV_NATIVE_DATA_ROUTED_MAGIC	0x00525654u /* "TVR" */
+#define TBV_NATIVE_DATA_ROUTED_MAGIC_MASK 0x00ffffffu
+#define TBV_NATIVE_DATA_ROUTED_HOP_OFFSET 3
+/* Hops a routed frame may take before a relay drops it. */
+#define TBV_NATIVE_DATA_ROUTE_HOP_LIMIT	8u
+
+static inline int tbv_native_data_frame_is_routed(const void *buf,
+						  size_t size)
+{
+	return buf && size >= TBV_NATIVE_DATA_HDR_SIZE &&
+	       (tbv_wire_get_le32((const tbv_wire_u8 *)buf) &
+		TBV_NATIVE_DATA_ROUTED_MAGIC_MASK) ==
+	       TBV_NATIVE_DATA_ROUTED_MAGIC;
+}
 
 /*
  * Header bytes 10-11, zero before and ignored by the parser: the sender's
@@ -153,10 +188,22 @@ tbv_native_data_build_header(void *buf, size_t size,
 			   TBV_NATIVE_DATA_MAX_PAYLOAD))
 		return -EMSGSIZE;
 
+	if (hdr->routed && (!hdr->hop_limit || !hdr->route_dst ||
+			    hdr->opcode == TBV_NATIVE_DATA_OP_ROUTE ||
+			    (hdr->flags & TBV_NATIVE_DATA_F_RAW_STREAM)))
+		return -EINVAL;
+
 	memset(p, 0, TBV_NATIVE_DATA_HDR_SIZE);
-	tbv_wire_put_le32(p, TBV_NATIVE_DATA_MAGIC);
-	tbv_wire_put_le16(p + 4, TBV_NATIVE_DATA_VERSION);
-	tbv_wire_put_le16(p + 6, TBV_NATIVE_DATA_HDR_SIZE);
+	if (hdr->routed) {
+		tbv_wire_put_le32(p, TBV_NATIVE_DATA_ROUTED_MAGIC |
+				     ((tbv_wire_u32)hdr->hop_limit << 24));
+		tbv_wire_put_le16(p + 4, hdr->route_dst);
+		tbv_wire_put_le16(p + 6, hdr->route_src);
+	} else {
+		tbv_wire_put_le32(p, TBV_NATIVE_DATA_MAGIC);
+		tbv_wire_put_le16(p + 4, TBV_NATIVE_DATA_VERSION);
+		tbv_wire_put_le16(p + 6, TBV_NATIVE_DATA_HDR_SIZE);
+	}
 	p[8] = hdr->opcode;
 	p[9] = hdr->flags;
 	tbv_wire_put_le32(p + 12, hdr->dest_qp);
@@ -183,16 +230,26 @@ tbv_native_data_parse_header(const void *buf, size_t size,
 		return -EINVAL;
 	if (size < TBV_NATIVE_DATA_HDR_SIZE)
 		return -EINVAL;
-	if (tbv_wire_get_le32(p) != TBV_NATIVE_DATA_MAGIC)
-		return -EINVAL;
+	if (tbv_native_data_frame_is_routed(p, size)) {
+		memset(hdr, 0, sizeof(*hdr));
+		hdr->routed = 1;
+		hdr->hop_limit = p[TBV_NATIVE_DATA_ROUTED_HOP_OFFSET];
+		hdr->route_dst = tbv_wire_get_le16(p + 4);
+		hdr->route_src = tbv_wire_get_le16(p + 6);
+		if (!hdr->hop_limit || !hdr->route_dst)
+			return -EINVAL;
+	} else {
+		if (tbv_wire_get_le32(p) != TBV_NATIVE_DATA_MAGIC)
+			return -EINVAL;
 
-	version = tbv_wire_get_le16(p + 4);
-	header_size = tbv_wire_get_le16(p + 6);
-	if (version != TBV_NATIVE_DATA_VERSION ||
-	    header_size != TBV_NATIVE_DATA_HDR_SIZE)
-		return -EINVAL;
+		version = tbv_wire_get_le16(p + 4);
+		header_size = tbv_wire_get_le16(p + 6);
+		if (version != TBV_NATIVE_DATA_VERSION ||
+		    header_size != TBV_NATIVE_DATA_HDR_SIZE)
+			return -EINVAL;
+		memset(hdr, 0, sizeof(*hdr));
+	}
 
-	memset(hdr, 0, sizeof(*hdr));
 	hdr->opcode = p[8];
 	hdr->flags = p[9];
 	hdr->dest_qp = tbv_wire_get_le32(p + 12);
@@ -205,6 +262,9 @@ tbv_native_data_parse_header(const void *buf, size_t size,
 	hdr->frag_offset = tbv_wire_get_le32(p + 44);
 
 	if (!hdr->opcode || hdr->opcode > TBV_NATIVE_DATA_OP_MAX)
+		return -EINVAL;
+	if (hdr->routed && (hdr->opcode == TBV_NATIVE_DATA_OP_ROUTE ||
+			    (hdr->flags & TBV_NATIVE_DATA_F_RAW_STREAM)))
 		return -EINVAL;
 	if (hdr->length > ((hdr->flags & TBV_NATIVE_DATA_F_RAW_STREAM) ?
 			   TBV_NATIVE_DATA_MAX_MSG_SIZE :
@@ -282,6 +342,101 @@ tbv_native_data_fragment_shape(tbv_wire_u32 total_len,
 
 	*frag_idx = idx;
 	*frag_count = count;
+	return 0;
+}
+
+/*
+ * TBV_NATIVE_DATA_OP_ROUTE payload: what the sender knows about one host.
+ * hops is the sender's distance to it (0: the sender itself;
+ * TBV_NATIVE_ROUTE_HOPS_INFINITY: unreachable, or reachable only back
+ * through the receiver), bw_mbps the bottleneck link bandwidth on the
+ * sender's path to it (U32_MAX for the sender itself), gids the RoCE GIDs
+ * that host's verbs devices use (TBV_NATIVE_ROUTE_F_TRUNCATED: it has
+ * more). Layout: host_id[16], le16 node, u8 hops, u8 flags, le32 bw_mbps,
+ * le16 gid_count, le16 reserved (0), gids[gid_count][16].
+ */
+#define TBV_NATIVE_ROUTE_MAX_GIDS	10u
+#define TBV_NATIVE_ROUTE_ADV_FIXED	28u
+#define TBV_NATIVE_ROUTE_ADV_SIZE(gids) \
+	(TBV_NATIVE_ROUTE_ADV_FIXED + (gids) * 16u)
+#define TBV_NATIVE_ROUTE_HOPS_INFINITY	16u
+#define TBV_NATIVE_ROUTE_F_TRUNCATED	0x1u
+
+struct tbv_native_route_adv {
+	tbv_wire_u8 host_id[16];
+	tbv_wire_u16 node;
+	tbv_wire_u8 hops;
+	tbv_wire_u8 flags;
+	tbv_wire_u32 bw_mbps;
+	tbv_wire_u16 gid_count;
+	tbv_wire_u8 gids[TBV_NATIVE_ROUTE_MAX_GIDS][16];
+};
+
+/* Builds header and payload; returns the frame length. */
+static inline int
+tbv_native_route_build(void *buf, size_t size,
+		       const struct tbv_native_route_adv *adv)
+{
+	struct tbv_native_data_header hdr;
+	tbv_wire_u8 *p = (tbv_wire_u8 *)buf + TBV_NATIVE_DATA_HDR_SIZE;
+	tbv_wire_u32 plen;
+	int ret;
+
+	if (!buf || !adv || adv->gid_count > TBV_NATIVE_ROUTE_MAX_GIDS ||
+	    !adv->node || adv->hops > TBV_NATIVE_ROUTE_HOPS_INFINITY ||
+	    (adv->flags & ~TBV_NATIVE_ROUTE_F_TRUNCATED))
+		return -EINVAL;
+	plen = TBV_NATIVE_ROUTE_ADV_SIZE(adv->gid_count);
+	if (size < TBV_NATIVE_DATA_HDR_SIZE + plen)
+		return -ENOSPC;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = TBV_NATIVE_DATA_OP_ROUTE;
+	hdr.length = plen;
+	ret = tbv_native_data_build_header(buf, size, &hdr);
+	if (ret < 0)
+		return ret;
+	memset(p, 0, plen);
+	memcpy(p, adv->host_id, 16);
+	tbv_wire_put_le16(p + 16, adv->node);
+	p[18] = adv->hops;
+	p[19] = adv->flags;
+	tbv_wire_put_le32(p + 20, adv->bw_mbps);
+	tbv_wire_put_le16(p + 24, adv->gid_count);
+	memcpy(p + TBV_NATIVE_ROUTE_ADV_FIXED, adv->gids,
+	       adv->gid_count * 16u);
+	return (int)(TBV_NATIVE_DATA_HDR_SIZE + plen);
+}
+
+/* Parses the payload of a ROUTE frame whose header is @hdr. */
+static inline int
+tbv_native_route_parse(const struct tbv_native_data_header *hdr,
+		       const void *payload, size_t size,
+		       struct tbv_native_route_adv *adv)
+{
+	const tbv_wire_u8 *p = payload;
+	tbv_wire_u16 count;
+
+	if (!hdr || !p || !adv || hdr->opcode != TBV_NATIVE_DATA_OP_ROUTE ||
+	    hdr->routed || hdr->flags || hdr->dest_qp || hdr->src_qp ||
+	    hdr->length < TBV_NATIVE_ROUTE_ADV_FIXED || hdr->length > size)
+		return -EINVAL;
+	count = tbv_wire_get_le16(p + 24);
+	if (count > TBV_NATIVE_ROUTE_MAX_GIDS ||
+	    hdr->length != TBV_NATIVE_ROUTE_ADV_SIZE(count) ||
+	    tbv_wire_get_le16(p + 26))
+		return -EINVAL;
+	memset(adv, 0, sizeof(*adv));
+	memcpy(adv->host_id, p, 16);
+	adv->node = tbv_wire_get_le16(p + 16);
+	adv->hops = p[18];
+	adv->flags = p[19];
+	adv->bw_mbps = tbv_wire_get_le32(p + 20);
+	adv->gid_count = count;
+	memcpy(adv->gids, p + TBV_NATIVE_ROUTE_ADV_FIXED, count * 16u);
+	if (!adv->node || adv->hops > TBV_NATIVE_ROUTE_HOPS_INFINITY ||
+	    (adv->flags & ~TBV_NATIVE_ROUTE_F_TRUNCATED))
+		return -EINVAL;
 	return 0;
 }
 
