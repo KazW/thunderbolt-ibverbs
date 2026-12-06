@@ -727,7 +727,10 @@ void tbv_control_debugfs_show(struct seq_file *s, struct tbv_peer *peer)
 
 	seq_printf(s, "  push_done: requested=%u ready=%u\n",
 		tbv_control_push_enabled(), ctrl && tbv_control_ready(peer));
-	seq_printf(s, "  nhi_hop_count: %u\n", peer->xd->tb->nhi->hop_count);
+	/* Software loopback peers (TBV_LOOPBACK=1) have no XDomain. */
+	if (peer->xd && peer->xd->tb && peer->xd->tb->nhi)
+		seq_printf(s, "  nhi_hop_count: %u\n",
+			   peer->xd->tb->nhi->hop_count);
 	if (!ctrl)
 		return;
 	seq_printf(s, "  push_done_failure: %d\n", READ_ONCE(ctrl->failure));
