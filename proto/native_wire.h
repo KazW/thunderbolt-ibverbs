@@ -58,6 +58,14 @@ enum tbv_native_wire_op {
 	 */
 	TBV_NATIVE_WIRE_OP_HOST_INFO = 16,
 	TBV_NATIVE_WIRE_OP_HOST_INFO_ACK = 17,
+	/*
+	 * Optional, to a peer that advertises TBV_NATIVE_WIRE_CAP_RAIL_DOWN:
+	 * the sender's rail is going away (unbind, unload, shutdown), so the
+	 * receiver resets its end of the path and waits for a new HELLO. HELLO
+	 * layout; sent once without a reply, as XDomain matches replies by
+	 * route and UUID only. A build without the op drops it unparsed.
+	 */
+	TBV_NATIVE_WIRE_OP_RAIL_DOWN = 18,
 };
 
 enum tbv_native_wire_cap {
@@ -73,6 +81,14 @@ enum tbv_native_wire_cap {
 	 * ends advertise it; older builds ignore the bit and keep deltas.
 	 */
 	TBV_NATIVE_WIRE_CAP_CREDIT_SYNC = 1u << 5,
+	/*
+	 * Bit 6 is TBV_NATIVE_WIRE_CAP_MULTIHOP (multi-hop branch).
+	 * The sender takes TBV_NATIVE_WIRE_OP_RAIL_DOWN, and its HELLO and
+	 * HELLO_ACK carry its rail's incarnation tag (nonzero) in the header
+	 * flags: a HELLO with a new tag on a negotiated path comes from a
+	 * restarted remote rail, so the path is reset before it is used again.
+	 */
+	TBV_NATIVE_WIRE_CAP_RAIL_DOWN = 1u << 7,
 };
 
 enum tbv_native_wire_path_flag {
@@ -195,7 +211,8 @@ tbv_native_wire_build_hello(void *buf, size_t size,
 	if (op != TBV_NATIVE_WIRE_OP_HELLO &&
 	    op != TBV_NATIVE_WIRE_OP_HELLO_ACK &&
 	    op != TBV_NATIVE_WIRE_OP_READY &&
-	    op != TBV_NATIVE_WIRE_OP_READY_ACK)
+	    op != TBV_NATIVE_WIRE_OP_READY_ACK &&
+	    op != TBV_NATIVE_WIRE_OP_RAIL_DOWN)
 		return -EINVAL;
 
 	if (size < TBV_NATIVE_WIRE_HELLO_MSG_SIZE)
@@ -250,7 +267,8 @@ tbv_native_wire_parse_hello(const void *buf, size_t size,
 	if (tbv_wire_get_le32(p + 28) != TBV_NATIVE_WIRE_OP_HELLO &&
 	    tbv_wire_get_le32(p + 28) != TBV_NATIVE_WIRE_OP_HELLO_ACK &&
 	    tbv_wire_get_le32(p + 28) != TBV_NATIVE_WIRE_OP_READY &&
-	    tbv_wire_get_le32(p + 28) != TBV_NATIVE_WIRE_OP_READY_ACK)
+	    tbv_wire_get_le32(p + 28) != TBV_NATIVE_WIRE_OP_READY_ACK &&
+	    tbv_wire_get_le32(p + 28) != TBV_NATIVE_WIRE_OP_RAIL_DOWN)
 		return -EINVAL;
 
 	length_sn = tbv_wire_get_le32(p + 8);
@@ -280,7 +298,8 @@ tbv_native_wire_parse_hello(const void *buf, size_t size,
 	if (op != TBV_NATIVE_WIRE_OP_HELLO &&
 	    op != TBV_NATIVE_WIRE_OP_HELLO_ACK &&
 	    op != TBV_NATIVE_WIRE_OP_READY &&
-	    op != TBV_NATIVE_WIRE_OP_READY_ACK)
+	    op != TBV_NATIVE_WIRE_OP_READY_ACK &&
+	    op != TBV_NATIVE_WIRE_OP_RAIL_DOWN)
 		return -EINVAL;
 
 	if (op != tbv_wire_get_le32((const tbv_wire_u8 *)buf + 28))

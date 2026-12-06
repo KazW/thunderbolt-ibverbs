@@ -211,6 +211,29 @@ struct tbv_path {
 	int rx_watch_tail;
 	bool rx_watch_seen;
 	/*
+	 * Ring interrupt accounting (debugfs). tx_irq_reaped: TX frames taken
+	 * in runs the TX ring's interrupt started; the TX poll's are
+	 * tx_poll_completed. rx_poll_reaped: RX frames the poll works took;
+	 * the rest of data_rx_completed came from the RX interrupt. *_rearmed:
+	 * the watchdogs re-armed the ring's interrupt (tbv_path_tx_irq_watch(),
+	 * tbv_path_rx_watch_work()); *_rearm_why counts what was wrong: the
+	 * status bit set, the enable bit clear, the vector wrong. Vector and
+	 * IRQ number as allocated, to match /proc/interrupts.
+	 */
+	atomic64_t tx_irq_reaped;
+	atomic64_t tx_irq_rearmed;
+	atomic64_t tx_irq_rearm_why[3];
+	atomic64_t rx_poll_reaped;
+	atomic64_t rx_irq_rearmed;
+	atomic64_t rx_irq_rearm_why[3];
+	u64 tx_irq_watch_irq;
+	u64 tx_irq_watch_poll;
+	u32 tx_irq_watch_periods;
+	int tx_ring_vector;
+	int tx_ring_irq;
+	int rx_ring_vector;
+	int rx_ring_irq;
+	/*
 	 * Blocks of native sends whose frames this path still has to build
 	 * (ibdev.c). A work item builds them in order, in parallel with the
 	 * other paths, so post_send does not build large sends itself.
@@ -240,6 +263,7 @@ struct tbv_path {
 	atomic64_t data_tx_credit_received;
 	atomic64_t data_rx_completed;
 	atomic64_t data_rx_canceled;
+	atomic64_t data_rx_reset_dropped;
 	atomic64_t data_rx_credit_sent;
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;
@@ -274,6 +298,24 @@ struct tbv_path {
 	bool rx_raw_poisoned;
 	bool tx_poll_enabled;
 	bool rx_supp_poll_enabled;
+	/*
+	 * tbv_path_reset() left the tunnel in place (state RING_STARTED):
+	 * the next enable reuses it if the remote hop is the same.
+	 */
+	bool tunnel_kept;
+	/*
+	 * tbv_path_reset() is stopping the rings: TX frames it takes off
+	 * complete with -ENETRESET (lost, send again) rather than -ECANCELED.
+	 */
+	bool tx_reset_cancel;
+	/*
+	 * Set by tbv_path_reset(), cleared when the remote's ring capacity is
+	 * known again (tbv_path_set_remote_rx_capacity()): frames that arrive
+	 * meanwhile left the remote's previous incarnation, and their
+	 * sequence numbers and credits belong to the old path. They are
+	 * dropped unread (data_rx_reset_dropped).
+	 */
+	bool rx_reset_drop;
 	bool tx_scheduling;
 	bool tx_build_waiting;
 	bool tx_raw_stream_active;
@@ -297,6 +339,28 @@ struct tbv_rail {
 	struct completion refs_zero;
 	/* Finishes a removal whose references outlived the bounded wait. */
 	struct work_struct teardown_work;
+	/*
+	 * Path reset (tbv_native_control_reset_work()): the remote end went
+	 * away or restarted. resetting (under state->lock) keeps the rail out
+	 * of data selection and native control until reset_work has taken the
+	 * path back to RING_STARTED. A HELLO that arrives meanwhile is not
+	 * answered (reset_hello_seen): the remote asks again, and reset_work
+	 * starts native work, which says HELLO itself.
+	 */
+	struct work_struct reset_work;
+	bool resetting;
+	bool reset_hello_seen;
+	u8 reset_reason;
+	u32 reset_count;
+	/*
+	 * Incarnation tags (TBV_NATIVE_WIRE_CAP_RAIL_DOWN): ours, sent in
+	 * HELLO and HELLO_ACK, and the one the remote rail last sent. Zero
+	 * means none (a peer without the capability).
+	 */
+	u16 local_tag;
+	u16 remote_tag;
+	/* Capabilities of the remote rail's last HELLO or HELLO_ACK. */
+	u32 remote_caps;
 	/*
 	 * Per-rail IB device. Lifecycle managed by tbv_ibdev_rail_event()
 	 * (see ibdev.c) under state->rail_register_lock. NULL means this rail
@@ -558,6 +622,14 @@ void tbv_native_control_init_rail(struct tbv_rail *rail,
 void tbv_native_control_queue_rail(struct tbv_state *state,
 				   struct tbv_rail *rail);
 void tbv_native_control_cancel_rail(struct tbv_rail *rail);
+
+enum tbv_rail_reset_reason {
+	TBV_RAIL_RESET_REMOTE_DOWN = 1,
+	TBV_RAIL_RESET_REMOTE_RESTART,
+};
+
+const char *tbv_rail_reset_reason_name(u8 reason);
+void tbv_native_control_send_rail_down(struct tbv_rail *rail);
 void tbv_rail_key_init(struct tbv_rail_key *key, u64 route,
 		       u32 local_adapter, u32 remote_adapter, u32 path_id);
 int tbv_rail_key_cmp(const struct tbv_rail_key *a,
@@ -601,6 +673,7 @@ bool tbv_path_arm_build_wake(struct tbv_path *path, u32 needed);
 void tbv_path_kick_build(struct tbv_path *path);
 int tbv_path_quiesce(struct tbv_path *path);
 void tbv_path_abort(struct tbv_path *path);
+int tbv_path_reset(struct tbv_path *path);
 void tbv_ring_clear_int(struct tb_ring *ring);
 void tbv_ibdev_path_build_work(struct work_struct *work);
 int tbv_path_send(struct tbv_path *path, const void *data, u32 len,

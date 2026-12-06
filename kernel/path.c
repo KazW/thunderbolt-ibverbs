@@ -191,8 +191,16 @@ static void tbv_hw_ring_free(struct tb_ring *ring)
 }
 
 /* drivers/thunderbolt/nhi_regs.h and nhi.h */
+#define TBV_NHI_REG_RING_NOTIFY_BASE	0x37800
 #define TBV_NHI_REG_RING_INT_CLEAR	0x37808
+#define TBV_NHI_REG_RING_INTERRUPT_BASE	0x38200
+#define TBV_NHI_REG_INT_VEC_ALLOC_BASE	0x38c40
 #define TBV_NHI_QUIRK_AUTO_CLEAR_INT	BIT(0)
+
+/* What tbv_ring_rearm_int() found wrong. */
+#define TBV_RING_REARM_STATUS	BIT(0)
+#define TBV_RING_REARM_ENABLE	BIT(1)
+#define TBV_RING_REARM_VECTOR	BIT(2)
 
 /*
  * Clears @ring's interrupt status bit, as the NHI's MSI-X handler does
@@ -202,8 +210,15 @@ static void tbv_hw_ring_free(struct tb_ring *ring)
  * AMD NHI the next ring on that hop then never raises an interrupt (no new
  * edge), fills, and stays dead until the NHI resets; module reloads do not
  * clear it. Seen on the MS-S1 MAX after unbinding a link that still took
- * frames from its peer. So clear the bit after every stop and before every
- * start.
+ * frames from its peer. So clear the bit after every stop, before every
+ * start, and once more when the ring runs: tb_ring_start() enables the
+ * ring before its interrupt, and a bit set with the interrupt masked gives
+ * no edge when it is enabled. TX rings are no different: after rail
+ * resets under traffic the MS-S1 MAX's AMD NHI raised no TX interrupt at
+ * all (MSI-X vector +0 while the ring completed 3.8M frames), and the
+ * TX poll, which takes the completions every millisecond, hid it except
+ * for the rate (31 -> 12 Gb/s). tbv_ring_rearm_int() repairs a ring that
+ * still ends up that way.
  */
 void tbv_ring_clear_int(struct tb_ring *ring)
 {
@@ -222,10 +237,81 @@ void tbv_ring_clear_int(struct tb_ring *ring)
 	spin_unlock_irqrestore(&nhi->lock, flags);
 }
 
+/*
+ * Re-arms @ring's interrupt as tb_ring_start() arms it, for a running ring
+ * whose completions come only from polling: points the ring's vector
+ * allocation at ring->vector, sets its enable bit (unless @enable is
+ * false: a start_poll ring that masks itself while polled) and, on an NHI
+ * without auto-clear, clears its status bit. Returns what was wrong, a
+ * mask of TBV_RING_REARM_*: the status bit was set (only readable on an
+ * NHI without auto-clear, where reading does not clear it), the enable
+ * bit was clear, or the vector differed.
+ */
+static unsigned int tbv_ring_rearm_int(struct tb_ring *ring, bool enable)
+{
+	struct tb_nhi *nhi = ring ? ring->nhi : NULL;
+	unsigned int found = 0;
+	unsigned long flags;
+	u32 idx, bit, reg, val;
+
+	if (!nhi || !nhi->iobase)
+		return 0;
+	idx = ring->is_tx ? ring->hop : ring->hop + nhi->hop_count;
+	bit = BIT(idx & 31);
+	spin_lock_irqsave(&nhi->lock, flags);
+	spin_lock(&ring->lock);
+	if (!ring->running)
+		goto out;
+	if (!(nhi->quirks & TBV_NHI_QUIRK_AUTO_CLEAR_INT) &&
+	    (ioread32(nhi->iobase + TBV_NHI_REG_RING_NOTIFY_BASE +
+		      idx / 32 * 4) & bit))
+		found |= TBV_RING_REARM_STATUS;
+	if (ring->irq > 0) {
+		u32 shift = idx % 8 * 4;
+
+		reg = TBV_NHI_REG_INT_VEC_ALLOC_BASE + idx / 8 * 4;
+		val = ioread32(nhi->iobase + reg);
+		if (((val >> shift) & 0xf) != (u32)ring->vector) {
+			found |= TBV_RING_REARM_VECTOR;
+			val &= ~(0xfu << shift);
+			val |= (u32)ring->vector << shift;
+			iowrite32(val, nhi->iobase + reg);
+		}
+	}
+	reg = TBV_NHI_REG_RING_INTERRUPT_BASE + idx / 32 * 4;
+	val = ioread32(nhi->iobase + reg);
+	if (enable && !(val & bit)) {
+		found |= TBV_RING_REARM_ENABLE;
+		iowrite32(val | bit, nhi->iobase + reg);
+	}
+	/* Last, so a completion from here on sets the bit with an edge. */
+	if (!(nhi->quirks & TBV_NHI_QUIRK_AUTO_CLEAR_INT)) {
+		reg = TBV_NHI_REG_RING_INT_CLEAR +
+		      (ring->is_tx ? 0 : 4 * (nhi->hop_count / 32));
+		iowrite32(bit, nhi->iobase + reg);
+	}
+out:
+	spin_unlock(&ring->lock);
+	spin_unlock_irqrestore(&nhi->lock, flags);
+	return found;
+}
+
+static void tbv_ring_count_rearm(atomic64_t *why, unsigned int found)
+{
+	if (found & TBV_RING_REARM_STATUS)
+		atomic64_inc(&why[0]);
+	if (found & TBV_RING_REARM_ENABLE)
+		atomic64_inc(&why[1]);
+	if (found & TBV_RING_REARM_VECTOR)
+		atomic64_inc(&why[2]);
+}
+
 static void tbv_hw_ring_start(struct tb_ring *ring)
 {
 	tbv_ring_clear_int(ring);
 	tb_ring_start(ring);
+	/* Nothing is posted yet: a set bit here is stale. */
+	tbv_ring_clear_int(ring);
 }
 
 static void tbv_hw_ring_stop(struct tb_ring *ring)
@@ -315,6 +401,8 @@ static void tbv_path_tx_packet_release(struct tbv_tx_packet *packet, int status)
 }
 
 static void tbv_path_schedule_tx(struct tbv_path *path);
+static void tbv_path_tx_reap_other(struct tb_ring *ring,
+				   struct ring_frame *frame);
 static void tbv_path_tx_poll_work(struct work_struct *work);
 static void tbv_path_rx_supp_poll_work(struct work_struct *work);
 static void tbv_path_rx_watch_work(struct work_struct *work);
@@ -416,6 +504,7 @@ static void tbv_path_rx_progress_work(struct work_struct *work)
 		completed++;
 	}
 	atomic64_add(completed, &native_rx_progress_frames);
+	atomic64_add(completed, &path->rx_poll_reaped);
 	if (!completed)
 		atomic64_inc(&native_rx_progress_empty);
 	if (!READ_ONCE(path->rx_progress_enabled))
@@ -582,6 +671,8 @@ void tbv_path_set_remote_rx_capacity(struct tbv_path *path, u32 rx_ring_size,
 	path->rx_credit_total = 0;
 	path->tx_credit_seen = 0;
 	spin_unlock_irqrestore(&path->tx_lock, flags);
+	/* The remote's new incarnation: take its frames again. */
+	WRITE_ONCE(path->rx_reset_drop, false);
 
 	tbv_path_schedule_tx(path);
 }
@@ -1224,11 +1315,25 @@ void tbv_path_kick_build(struct tbv_path *path)
 		tbv_path_queue_delayed_work(path, &path->build_work, 0);
 }
 
+/*
+ * The status of a TX frame its ring stop or queue flush canceled: lost to a
+ * path reset or to its rail going away, which the sender retries over the
+ * rails that are ready (a QP striping over several links to one host loses
+ * one of them, not the QP), or canceled for good. The sender decides
+ * (tbv_send_tx_status()): a closing or failed QP's frames fail.
+ */
+static int tbv_path_tx_cancel_status(const struct tbv_path *path)
+{
+	return READ_ONCE(path->tx_reset_cancel) ||
+	       (path->rail && READ_ONCE(path->rail->removing)) ?
+	       -ENETRESET : -ECANCELED;
+}
+
 static void tbv_path_tx_complete_flush(struct tbv_path *path,
 				       struct tbv_tx_complete_batch *batch)
 {
 	struct tbv_state *state = tbv_path_state(path);
-	int status = batch->canceled ? -ECANCELED : 0;
+	int status = batch->canceled ? tbv_path_tx_cancel_status(path) : 0;
 	u32 total_completed = 0;
 	u32 total_data_ok = 0;
 	bool wake_build = false;
@@ -1381,9 +1486,10 @@ static void tbv_path_tx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				tbv_path_tx_complete_one(ring, next, &batch);
 			} else if (next->callback) {
 				tbv_path_tx_complete_flush(path, &batch);
-				next->callback(ring, next, false);
+				tbv_path_tx_reap_other(ring, next);
 			}
 		}
+		atomic64_add(drained, &path->tx_irq_reaped);
 	}
 	tbv_path_tx_complete_flush(path, &batch);
 }
@@ -1407,7 +1513,7 @@ static void tbv_path_tx_poll_work(struct work_struct *work)
 			tbv_path_tx_complete_one(ring, frame, &batch);
 		} else if (frame->callback) {
 			tbv_path_tx_complete_flush(path, &batch);
-			frame->callback(ring, frame, false);
+			tbv_path_tx_reap_other(ring, frame);
 		}
 		completed++;
 	}
@@ -1438,8 +1544,10 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work)
 			frame->callback(ring, frame, false);
 		completed++;
 	}
-	if (completed)
+	if (completed) {
 		atomic64_add(completed, &path->rx_supp_poll_completed);
+		atomic64_add(completed, &path->rx_poll_reaped);
+	}
 
 	if (completed || time_before(jiffies,
 				     READ_ONCE(path->rx_supp_poll_until)))
@@ -1460,15 +1568,63 @@ static bool tbv_ring_desc_completed(const struct tb_ring *ring, int index)
 }
 
 /*
+ * TX interrupt watchdog, run by the RX watch work. The TX poll takes the
+ * completions a dead TX interrupt leaves, so the ring never fills and
+ * nothing fails, but the path runs at the poll's pace. If for
+ * TBV_TX_IRQ_WATCH_PERIODS periods in a row the poll took at least
+ * TBV_TX_IRQ_WATCH_MIN_FRAMES frames and the interrupt took none, re-arm
+ * the interrupt (tbv_ring_rearm_int()), count what was wrong and warn.
+ * The warning is ratelimited, not once: a ring that loses its interrupt
+ * again warns again, and tx_irq_rearmed counts every re-arm. A
+ * working interrupt takes nearly every frame, as its work drains the ring
+ * before the next poll comes.
+ */
+#define TBV_TX_IRQ_WATCH_PERIODS 2
+#define TBV_TX_IRQ_WATCH_MIN_FRAMES 64
+
+static void tbv_path_tx_irq_watch(struct tbv_path *path)
+{
+	struct tb_ring *ring = READ_ONCE(path->tx_ring);
+	u64 irq = atomic64_read(&path->tx_irq_reaped);
+	u64 poll = atomic64_read(&path->tx_poll_completed);
+	unsigned int found;
+	bool stalled;
+
+	stalled = ring && path->ring_ops == &tbv_hw_ring_ops &&
+		  irq == path->tx_irq_watch_irq &&
+		  poll - path->tx_irq_watch_poll >= TBV_TX_IRQ_WATCH_MIN_FRAMES;
+	path->tx_irq_watch_irq = irq;
+	path->tx_irq_watch_poll = poll;
+	if (!stalled) {
+		path->tx_irq_watch_periods = 0;
+		return;
+	}
+	if (++path->tx_irq_watch_periods < TBV_TX_IRQ_WATCH_PERIODS)
+		return;
+	path->tx_irq_watch_periods = 0;
+	found = tbv_ring_rearm_int(ring, true);
+	tbv_ring_count_rearm(path->tx_irq_rearm_why, found);
+	atomic64_inc(&path->tx_irq_rearmed);
+	pr_warn_ratelimited("rail %u: TX completions came only from polling for %u ms; re-armed the TX ring interrupt (status bit %s, enable bit %s, vector %s)\n",
+			    path->rail ? path->rail->rail_id : 0,
+			    TBV_TX_IRQ_WATCH_PERIODS * TBV_RX_WATCH_MS,
+			    found & TBV_RING_REARM_STATUS ? "was set" : "clear",
+			    found & TBV_RING_REARM_ENABLE ? "was off" : "on",
+			    found & TBV_RING_REARM_VECTOR ? "was wrong" : "right");
+}
+
+/*
  * Every second: if the RX ring holds a completed frame at the same tail as
  * a second ago, the ring's interrupt did not run in between (its status bit
  * stuck on an NHI without auto-clear, see tbv_ring_clear_int()). The ring
- * then fills and stops taking frames, and no new interrupt can come. Clear
- * the status, take the completed frames by polling, as the interrupt work
- * would have, and let the next frame raise an interrupt again. With
- * working interrupts the tail moves within microseconds, so this never
- * polls beside the interrupt work. With native_rx_progress the worker
- * takes the frames instead, so the ring keeps a single consumer.
+ * then fills and stops taking frames, and no new interrupt can come.
+ * Re-arm the interrupt (tbv_ring_rearm_int(): clear the status, and set
+ * the enable bit and vector if they were lost), take the completed frames
+ * by polling, as the interrupt work would have, and let the next frame
+ * raise an interrupt again. With working interrupts the tail moves within
+ * microseconds, so this never polls beside the interrupt work. With
+ * native_rx_progress the worker takes the frames instead, so the ring
+ * keeps a single consumer.
  */
 static void tbv_path_rx_watch_work(struct work_struct *work)
 {
@@ -1492,11 +1648,15 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 	spin_unlock_irqrestore(&ring->lock, flags);
 
 	if (done && path->rx_watch_seen && tail == path->rx_watch_tail) {
-		tbv_ring_clear_int(ring);
+		/* A start_poll ring masks its own interrupt while polled. */
+		tbv_ring_count_rearm(path->rx_irq_rearm_why,
+				     tbv_ring_rearm_int(ring,
+							!path->rx_progress_use));
+		atomic64_inc(&path->rx_irq_rearmed);
 		/* native_rx_progress: its worker stays the ring's only consumer. */
 		if (path->rx_progress_use) {
 			tbv_path_rx_progress_queue(path, 0, true);
-			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; cleared its status and woke the RX progress worker\n",
+			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; re-armed it and woke the RX progress worker\n",
 					    path->rail ? path->rail->rail_id : 0,
 					    TBV_RX_WATCH_MS);
 		} else {
@@ -1506,7 +1666,8 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 					frame->callback(ring, frame, false);
 				n++;
 			}
-			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; cleared its status and took %u frames by polling\n",
+			atomic64_add(n, &path->rx_poll_reaped);
+			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; re-armed it and took %u frames by polling\n",
 					    path->rail ? path->rail->rail_id : 0,
 					    TBV_RX_WATCH_MS, n);
 		}
@@ -1514,6 +1675,7 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 	}
 	path->rx_watch_seen = done;
 	path->rx_watch_tail = tail;
+	tbv_path_tx_irq_watch(path);
 	tbv_path_queue_delayed_work(path, &path->rx_watch_work,
 				    msecs_to_jiffies(TBV_RX_WATCH_MS));
 }
@@ -1581,9 +1743,8 @@ static void tbv_path_rx_raw_payload(struct tbv_path *path,
 		tbv_ibdev_rx_native_frame(state, path, &hdr, payload);
 }
 
-static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
-				       struct ring_frame *frame,
-				       bool canceled)
+static void tbv_path_zcopy_tx_done(struct tb_ring *ring,
+				   struct ring_frame *frame, bool canceled)
 {
 	struct tbv_tx_packet *packet = container_of(frame,
 						   struct tbv_tx_packet,
@@ -1609,9 +1770,37 @@ static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
 		atomic64_inc(&path->data_tx_completed);
 
 	tbv_path_finish_raw_stream_if_needed(path, packet);
-	tbv_path_tx_packet_release(packet, canceled ? -ECANCELED : 0);
+	tbv_path_tx_packet_release(packet,
+				   canceled ? tbv_path_tx_cancel_status(path) : 0);
 	atomic_dec(&path->tx_inflight);
 	tbv_path_schedule_tx(path);
+}
+
+/* A zero-copy frame the ring's interrupt work completed. */
+static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
+				       struct ring_frame *frame,
+				       bool canceled)
+{
+	struct tbv_tx_packet *packet = container_of(frame,
+						   struct tbv_tx_packet,
+						   frame);
+
+	if (!canceled)
+		atomic64_inc(&packet->path->tx_irq_reaped);
+	tbv_path_zcopy_tx_done(ring, frame, canceled);
+}
+
+/*
+ * A completed TX frame other than a staging frame, taken by polling: the
+ * caller counts it.
+ */
+static void tbv_path_tx_reap_other(struct tb_ring *ring,
+				   struct ring_frame *frame)
+{
+	if (frame->callback == tbv_path_zcopy_tx_complete)
+		tbv_path_zcopy_tx_done(ring, frame, false);
+	else
+		frame->callback(ring, frame, false);
 }
 
 /*
@@ -1676,6 +1865,20 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 
 	dma_sync_single_for_cpu(path->ring_ops->dma_device(ring), f->dma,
 				TBV_DATA_FRAME_SIZE, DMA_FROM_DEVICE);
+	/*
+	 * After a path reset, until the remote's ring capacity is known
+	 * again: a frame of the remote's previous incarnation, which sent it
+	 * before it stopped its ring. Its sequence number and credits belong
+	 * to the old path; tracked, they would mark frames lost and return
+	 * credits the remote never spent. The sequence starts again with the
+	 * first frame after the window.
+	 */
+	if (unlikely(READ_ONCE(path->rx_reset_drop))) {
+		path->rx_data_seq_valid = false;
+		path->rx_raw_pending = false;
+		atomic64_inc(&path->data_rx_reset_dropped);
+		goto repost;
+	}
 	/* Never parse, place or ACK bytes from a descriptor the NHI marked
 	 * corrupt. Do not derive credits from an untrusted header: the next
 	 * valid path sequence returns the skipped framed-data credits.
@@ -2029,6 +2232,8 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 		ret = -ENOMEM;
 		goto err_in_hop;
 	}
+	path->tx_ring_vector = path->tx_ring->vector;
+	path->tx_ring_irq = path->tx_ring->irq;
 
 	if (xd) {
 		transmit_path = tb_xdomain_alloc_out_hopid(xd,
@@ -2065,6 +2270,8 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 		goto err_out_hop;
 	}
 	path->local_rx_hop = path->rx_ring->hop;
+	path->rx_ring_vector = path->rx_ring->vector;
+	path->rx_ring_irq = path->rx_ring->irq;
 
 	ret = tbv_path_configure_ring_throttling(path);
 	if (ret)
@@ -2164,6 +2371,19 @@ int tbv_path_enable_tunnel(struct tbv_path *path, struct tb_xdomain *xd,
 	if (path->state != TBV_PATH_RING_STARTED)
 		return -EINVAL;
 
+	if (path->tunnel_kept) {
+		/* A reset left the tunnel: reuse it, or move it. */
+		if (path->remote_transmit_path == remote_transmit_path) {
+			path->tunnel_kept = false;
+			tbv_path_set_state(path, TBV_PATH_TUNNEL_ENABLED);
+			tbv_path_schedule_tx(path);
+			return 0;
+		}
+		ret = tbv_path_disable_tunnel(path, xd);
+		if (ret)
+			return ret;
+	}
+
 	if (path->remote_transmit_path >= 0) {
 		if (path->remote_transmit_path != remote_transmit_path)
 			return -EBUSY;
@@ -2199,7 +2419,7 @@ int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd)
 {
 	int ret;
 
-	if (path->state != TBV_PATH_TUNNEL_ENABLED)
+	if (path->state != TBV_PATH_TUNNEL_ENABLED && !path->tunnel_kept)
 		return 0;
 
 	ret = tb_xdomain_disable_paths(xd, path->local_transmit_path,
@@ -2211,6 +2431,7 @@ int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd)
 
 	tb_xdomain_release_in_hopid(xd, path->remote_transmit_path);
 	path->remote_transmit_path = -1;
+	path->tunnel_kept = false;
 	tbv_path_set_state(path, TBV_PATH_RING_STARTED);
 	return 0;
 }
@@ -3610,10 +3831,11 @@ int tbv_path_quiesce(struct tbv_path *path)
 /*
  * Last resort for a rail being removed whose references do not drain, as
  * when its link is gone and frames on the rings never complete: stop both
- * rings, which completes every frame on them as canceled, and cancel the
- * frames still queued for TX. Their completions drop the send and QP
- * references they hold. tbv_path_destroy() later sees rings_stopped and
- * does not stop the rings again. Only for hardware rings.
+ * rings, which completes every frame on them as lost (see
+ * tbv_path_tx_cancel_status), and the frames still queued for TX too.
+ * Their completions drop the send and QP references they hold.
+ * tbv_path_destroy() later sees rings_stopped and does not stop the rings
+ * again. Only for hardware rings.
  */
 void tbv_path_abort(struct tbv_path *path)
 {
@@ -3626,14 +3848,136 @@ void tbv_path_abort(struct tbv_path *path)
 	if (ret)
 		pr_warn("rail %u: could not stop the rings of a link being removed: %d\n",
 			rail->rail_id, ret);
-	tbv_path_flush_tx_queue(path, -ECANCELED, true);
+	tbv_path_flush_tx_queue(path, tbv_path_tx_cancel_status(path), true);
 	tbv_path_kick_build(path);
+}
+
+/*
+ * Takes a live path back to RING_STARTED for a new negotiation: the remote
+ * end went away or restarted. Frames that sit in the TX ring behind a
+ * remote hop that is gone never complete, and the credit state belongs to
+ * the old remote, so both rings are stopped (completing every frame on them
+ * with -ENETRESET, which drops the send and QP references they hold and
+ * leaves the sends to be retransmitted) and started again empty, the RX
+ * ring refilled, and the credit and sequence state zeroed. Until the
+ * remote's ring capacity is known again, RX drops what arrives
+ * (rx_reset_drop). The tunnel stays in place (tunnel_kept), as deactivating a
+ * hop that still holds packets sent before the remote went away fails and
+ * can leave it unusable; the next tbv_path_enable_tunnel() reuses it, or
+ * moves it if the remote's hop changed. The caller holds the peer's
+ * control_lock, which serializes tunnel changes. Hardware rings only.
+ */
+int tbv_path_reset(struct tbv_path *path)
+{
+	unsigned long flags;
+	bool rx_progress;
+	bool tunnel;
+	u32 posted = 0;
+	u32 i;
+	int ret;
+
+	if (path->ring_ops != &tbv_hw_ring_ops || !path->tx_ring ||
+	    !path->rx_ring)
+		return -EOPNOTSUPP;
+	if (path->rail && READ_ONCE(path->rail->rings_stopped))
+		return -ESHUTDOWN;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	if (path->state != TBV_PATH_TUNNEL_ENABLED &&
+	    path->state != TBV_PATH_RING_STARTED) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		return -EINVAL;
+	}
+	tunnel = path->state == TBV_PATH_TUNNEL_ENABLED;
+	/* No new TX, frame claims, enqueues or credit probes from here on. */
+	path->state = TBV_PATH_RING_STARTED;
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+
+	/* A TX pump past its state check finishes the batch it took. */
+	for (i = 0; i < 1000 && READ_ONCE(path->tx_scheduling); i++)
+		usleep_range(50, 100);
+	cancel_delayed_work_sync(&path->tx_poll_work);
+	cancel_delayed_work_sync(&path->rx_supp_poll_work);
+	cancel_delayed_work_sync(&path->rx_watch_work);
+	cancel_delayed_work_sync(&path->credit_probe_work);
+	/*
+	 * native_rx_progress: its worker must stay the RX ring's only
+	 * consumer, so it stops before the rings, as in tbv_path_quiesce(),
+	 * and starts again with them. (tbv_path_quiesce() itself marks the
+	 * rings stopped for good, which a reset must not.)
+	 */
+	rx_progress = READ_ONCE(path->rx_progress_enabled);
+	tbv_path_rx_progress_disable(path);
+
+	if (tunnel)
+		path->tunnel_kept = true;
+
+	/*
+	 * The frames on the rings and in the queues are lost, not canceled:
+	 * their sends go again over the host's other ready links, by the ACK
+	 * timer and retransmit, within the QP's retry count.
+	 */
+	WRITE_ONCE(path->tx_reset_cancel, true);
+	WRITE_ONCE(path->rx_reset_drop, true);
+	path->ring_ops->stop(path->rx_ring);
+	path->ring_ops->stop(path->tx_ring);
+	tbv_path_flush_tx_queue(path, -ENETRESET, true);
+	WRITE_ONCE(path->tx_reset_cancel, false);
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	path->tx_raw_stream_active = false;
+	path->tx_raw_stream_owner = NULL;
+	path->tx_raw_stream_end_seen = false;
+	path->tx_raw_stream_inflight = 0;
+	path->tx_remote_data_credits = 0;
+	path->tx_remote_data_credit_max = 0;
+	path->rx_data_credit_pending = 0;
+	path->rx_credit_total = 0;
+	path->tx_credit_seen = 0;
+	path->credit_sync = false;
+	path->credit_probe_armed = false;
+	path->tx_data_seq = 0;
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	/* The rings are stopped: nothing runs RX completion now. */
+	path->rx_data_seq_next = 0;
+	path->rx_data_seq_valid = false;
+	path->rx_raw_pending = false;
+	path->rx_raw_poisoned = false;
+	WRITE_ONCE(path->rx_dead, false);
+	if (atomic_read(&path->tx_inflight))
+		pr_warn("rail %u: %d TX frames still counted in flight after the rings stopped\n",
+			path->rail ? path->rail->rail_id : 0,
+			atomic_read(&path->tx_inflight));
+
+	if (rx_progress)
+		WRITE_ONCE(path->rx_progress_enabled, true);
+	path->ring_ops->start(path->tx_ring);
+	path->ring_ops->start(path->rx_ring);
+	for (i = 0; i < path->rx_frame_count; i++) {
+		ret = tbv_path_post_rx_frame(&path->rx_frames[i]);
+		if (ret)
+			pr_warn_ratelimited("rail %u: post RX frame %u/%u after reset failed: %d\n",
+					    path->rail ? path->rail->rail_id : 0,
+					    i, path->rx_frame_count, ret);
+		else
+			posted++;
+	}
+	tbv_ring_clear_int(path->rx_ring);
+	path->rx_watch_seen = false;
+	tbv_path_queue_delayed_work(path, &path->rx_watch_work,
+				    msecs_to_jiffies(TBV_RX_WATCH_MS));
+	if (rx_progress && native_rx_recheck_ms)
+		tbv_path_rx_progress_queue(path,
+				msecs_to_jiffies(native_rx_recheck_ms), false);
+	tbv_path_kick_build(path);
+	return posted == path->rx_frame_count ? 0 : -EIO;
 }
 
 void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 {
-	bool tunnel_enabled = path->state == TBV_PATH_TUNNEL_ENABLED;
-	bool rings_started = tunnel_enabled ||
+	bool tunnel_enabled = path->state == TBV_PATH_TUNNEL_ENABLED ||
+			      path->tunnel_kept;
+	bool rings_started = path->state == TBV_PATH_TUNNEL_ENABLED ||
 			     path->state == TBV_PATH_RING_STARTED;
 	unsigned long flags;
 
@@ -3692,7 +4036,7 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 		path->remote_transmit_path = -1;
 	}
 
-	tbv_path_flush_tx_queue(path, -ECANCELED, false);
+	tbv_path_flush_tx_queue(path, tbv_path_tx_cancel_status(path), false);
 	/*
 	 * Stopping the rings completed their frames as canceled, and those
 	 * completions (and the flush) can queue the poll and build work

@@ -44,6 +44,7 @@
 	C(data_wr_rnr_retransmit) \
 	C(data_wr_retry_enqueue_error) \
 	C(data_wr_retry_exhausted) \
+	C(data_wr_reset_resend) \
 	C(data_wr_rnr_retry_exhausted) \
 	C(data_wr_timeout) \
 	C(data_tx_accepted) \

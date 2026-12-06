@@ -229,6 +229,7 @@ static void tbv_service_shutdown(struct tb_service *svc)
 	mutex_lock(&tbv_service_state->lock);
 	rail->removing = true;
 	mutex_unlock(&tbv_service_state->lock);
+	tbv_native_control_send_rail_down(rail);
 	tbv_control_stop(binding->peer);
 	tbv_native_control_cancel_rail(rail);
 	ret = tbv_path_quiesce(&rail->path);

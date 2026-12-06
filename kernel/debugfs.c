@@ -125,10 +125,17 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   rail->remote_tx_hop,
 				   rail->remote_rx_hop,
 				   READ_ONCE(rail->rings_stopped));
-			seq_printf(s, "    descriptor_ready=%u quarantine_reason=%d rx_dead=%u\n",
+			seq_printf(s, "    descriptor_ready=%u quarantine_reason=%d rx_dead=%u resetting=%u tunnel_kept=%u resets=%u last_reset=%s local_tag=0x%04x remote_tag=0x%04x remote_caps=0x%x tx_inflight=%d rx_reset_dropped=%lld\n",
 				   tbv_dmabuf_rail_ready(rail),
 				   READ_ONCE(rail->dmabuf_quarantine_reason),
-				   READ_ONCE(rail->path.rx_dead));
+				   READ_ONCE(rail->path.rx_dead),
+				   rail->resetting, rail->path.tunnel_kept,
+				   rail->reset_count,
+				   tbv_rail_reset_reason_name(rail->reset_reason),
+				   rail->local_tag, rail->remote_tag,
+				   rail->remote_caps,
+				   atomic_read(&rail->path.tx_inflight),
+				   atomic64_read(&rail->path.data_rx_reset_dropped));
 			seq_printf(s,
 				   "    data_tx_enqueued=%lld data_tx_posted=%lld data_tx_completed=%lld data_tx_credit_stalls=%lld data_tx_credit_received=%lld tx_credits=%u/%u\n",
 				   atomic64_read(&rail->path.data_tx_enqueued),
@@ -199,6 +206,27 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   rail->path.rx_supp_poll_enabled,
 				   atomic64_read(&rail->path.rx_supp_poll_calls),
 				   atomic64_read(&rail->path.rx_supp_poll_completed));
+			seq_printf(s,
+				   "    tx_ring_irq vector=%d irq=%d irq_reaped=%lld poll_reaped=%lld rearmed=%lld rearm_status=%lld rearm_enable=%lld rearm_vector=%lld\n",
+				   rail->path.tx_ring_vector,
+				   rail->path.tx_ring_irq,
+				   atomic64_read(&rail->path.tx_irq_reaped),
+				   atomic64_read(&rail->path.tx_poll_completed),
+				   atomic64_read(&rail->path.tx_irq_rearmed),
+				   atomic64_read(&rail->path.tx_irq_rearm_why[0]),
+				   atomic64_read(&rail->path.tx_irq_rearm_why[1]),
+				   atomic64_read(&rail->path.tx_irq_rearm_why[2]));
+			seq_printf(s,
+				   "    rx_ring_irq vector=%d irq=%d irq_reaped=%lld poll_reaped=%lld rearmed=%lld rearm_status=%lld rearm_enable=%lld rearm_vector=%lld\n",
+				   rail->path.rx_ring_vector,
+				   rail->path.rx_ring_irq,
+				   atomic64_read(&rail->path.data_rx_completed) -
+				   atomic64_read(&rail->path.rx_poll_reaped),
+				   atomic64_read(&rail->path.rx_poll_reaped),
+				   atomic64_read(&rail->path.rx_irq_rearmed),
+				   atomic64_read(&rail->path.rx_irq_rearm_why[0]),
+				   atomic64_read(&rail->path.rx_irq_rearm_why[1]),
+				   atomic64_read(&rail->path.rx_irq_rearm_why[2]));
 		}
 	}
 	mutex_unlock(&state->lock);

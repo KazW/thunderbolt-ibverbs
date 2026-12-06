@@ -385,7 +385,10 @@ struct tbv_qp {
 	 */
 	u32 reset_gen;
 	u32 error_gen;
-	/* READ requests that went back undispatched: timeout_work sends them. */
+	/*
+	 * READ requests to dispatch again from timeout_work: a path reset
+	 * lost them, or their path had no free TX frame.
+	 */
 	bool reads_redispatch;
 	/*
 	 * SENDs and WRITEs posted behind a READ request that waits for a TX
@@ -564,6 +567,8 @@ struct tbv_read_ctx {
 	bool dispatched;
 	bool sq_counted;
 	bool retry_sent;
+	/* Dispatches again after a path reset lost the request. */
+	u8 reset_retries;
 	struct list_head resp_frags;
 	struct tbv_read_segment segs[TBV_IBDEV_MAX_SGE];
 };
@@ -4321,11 +4326,65 @@ static bool tbv_read_complete(struct tbv_read_ctx *read, int status)
 	return true;
 }
 
+/*
+ * Whether the QP sends again what a path reset lost (-ENETRESET), over the
+ * rails that are ready and within its retry count: the ACK timer
+ * retransmits a send, and a READ request is dispatched again. Without an
+ * ACK timeout nothing would, and the frame fails as canceled.
+ */
+static bool tbv_qp_resends_after_reset_locked(struct tbv_qp *tqp)
+{
+	lockdep_assert_held(&tqp->lock);
+
+	return !tqp->closing && tqp->state != IB_QPS_ERR &&
+	       tbv_qp_tx_timeout_jiffies_locked(tqp);
+}
+
+/*
+ * A path reset lost @read's request: dispatch it again from timeout_work,
+ * on a ready rail. Its requester timeout runs from now, so a request that
+ * finds no rail times out. Returns 0, or the status @read fails with: the
+ * retry count spent, or nothing to resend it.
+ */
+static int tbv_qp_redispatch_read(struct tbv_qp *tqp,
+				  struct tbv_read_ctx *read)
+{
+	unsigned long flags;
+	int ret = -ECANCELED;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (!tbv_qp_resends_after_reset_locked(tqp) || !read->dispatched ||
+	    read->ready || list_empty(&read->node))
+		goto out;
+	ret = -ETIMEDOUT;
+	if (read->reset_retries >= tbv_qp_send_max_retries(tqp))
+		goto out;
+	read->reset_retries++;
+	read->dispatched = false;
+	if (tqp->reads_inflight)
+		tqp->reads_inflight--;
+	read->queued_jiffies = jiffies;
+	tqp->reads_redispatch = true;
+	tbv_qp_schedule_timeout_now_locked(tqp);
+	atomic64_inc(&tqp->owner->data_wr_reset_resend);
+	ret = 0;
+out:
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	return ret;
+}
+
 static void tbv_read_tx_done(void *ctx, int status)
 {
 	struct tbv_read_ctx *read = ctx;
 	struct tbv_qp *tqp = read->tqp;
 
+	if (status == -ENETRESET) {
+		status = tbv_qp_redispatch_read(tqp, read);
+		if (!status) {
+			tbv_read_ctx_put(read);
+			return;
+		}
+	}
 	if (!status) {
 		tbv_qp_arm_read_timeout(tqp, read);
 		tbv_read_ctx_put(read);
@@ -4363,11 +4422,37 @@ static void tbv_send_retire_frames(struct tbv_send_ctx *send, u32 frames,
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
+/*
+ * A frame a path reset or a rail removal lost (-ENETRESET) retires as
+ * sent: the send's ACK timer then retransmits it over the rails that are
+ * ready, and the RC retry count bounds that. A send nothing would retransmit fails as
+ * canceled.
+ */
+static int tbv_send_tx_status(struct tbv_send_ctx *send, int status)
+{
+	struct tbv_qp *tqp = send->tqp;
+	unsigned long flags;
+	bool resend;
+
+	if (status != -ENETRESET)
+		return status;
+	if (!send->retryable)
+		return -ECANCELED;
+	spin_lock_irqsave(&tqp->lock, flags);
+	resend = tbv_qp_resends_after_reset_locked(tqp);
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (!resend)
+		return -ECANCELED;
+	atomic64_inc(&tqp->owner->data_wr_reset_resend);
+	return 0;
+}
+
 static void tbv_send_tx_done(void *ctx, int status)
 {
 	struct tbv_send_ctx *send = ctx;
 	struct tbv_qp *tqp = send->tqp;
 
+	status = tbv_send_tx_status(send, status);
 	tbv_send_retire_frames(send, 1, status);
 
 	/* Completion retires ownership before canceling surplus retry frames.
@@ -4404,6 +4489,7 @@ static void tbv_send_tx_done_batch(void *ctx, u32 frames, int status)
 
 	if (!frames)
 		return;
+	status = tbv_send_tx_status(send, status);
 	if (!status || tbv_send_is_completed(send)) {
 		tbv_send_retire_frames(send, frames, status);
 		while (frames--)

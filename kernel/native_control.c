@@ -8,6 +8,7 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/thunderbolt.h>
 #include <linux/workqueue.h>
@@ -33,6 +34,7 @@
 #define TBV_NATIVE_HOST_INFO_BACKOFF_MAX_MS 600000u
 
 static void tbv_native_control_work(struct work_struct *work);
+static void tbv_native_control_reset_work(struct work_struct *work);
 
 static bool credit_sync = true;
 module_param(credit_sync, bool, 0444);
@@ -51,7 +53,28 @@ static u32 tbv_native_control_caps(const struct tbv_state *state,
 		caps |= TBV_NATIVE_WIRE_CAP_DMABUF_VERBS;
 	if (credit_sync)
 		caps |= TBV_NATIVE_WIRE_CAP_CREDIT_SYNC;
+	caps |= TBV_NATIVE_WIRE_CAP_RAIL_DOWN;
 	return caps;
+}
+
+/*
+ * A rail incarnation's tag, nonzero. The remote tells a restarted rail by
+ * a tag other than the one it negotiated with, so the rails of one module
+ * load take theirs from a sequence and never repeat one (until 65535 more
+ * rails have come and gone); a random start makes a reloaded module
+ * unlikely to repeat its predecessor's.
+ */
+static u16 tbv_native_control_new_tag(void)
+{
+	static atomic_t seq = ATOMIC_INIT(0);
+	static u16 base;
+	u16 tag;
+
+	get_random_once(&base, sizeof(base));
+	do {
+		tag = base + (u16)atomic_inc_return(&seq);
+	} while (!tag);
+	return tag;
 }
 
 static u32 tbv_native_control_path_flags(const struct tbv_path *path)
@@ -174,6 +197,8 @@ void tbv_native_control_init_rail(struct tbv_rail *rail,
 {
 	rail->peer = peer;
 	INIT_DELAYED_WORK(&rail->native_work, tbv_native_control_work);
+	INIT_WORK(&rail->reset_work, tbv_native_control_reset_work);
+	rail->local_tag = tbv_native_control_new_tag();
 }
 
 void tbv_native_control_queue_rail(struct tbv_state *state,
@@ -202,10 +227,20 @@ void tbv_native_control_cancel_rail(struct tbv_rail *rail)
 	} else {
 		WRITE_ONCE(rail->native_work_stop, true);
 	}
+	/*
+	 * A reset that has not run yet holds a rail reference. One that runs
+	 * sees native_work_stop and does not start native work again.
+	 */
+	if (cancel_work_sync(&rail->reset_work))
+		tbv_rail_put(rail);
 	cancel_delayed_work_sync(&rail->native_work);
 	rail->native_work_state = NULL;
 }
 
+/*
+ * A rail being removed answers nothing: a HELLO or READY it took would
+ * leave the remote negotiated with a rail that is about to go away.
+ */
 static int tbv_native_control_snapshot(struct tbv_state *state,
 				       const struct tb_xdomain *source_xd,
 				       const struct tbv_native_wire_info *info,
@@ -213,7 +248,8 @@ static int tbv_native_control_snapshot(struct tbv_state *state,
 				       bool require_matching_rail,
 				       bool require_tunnel_enabled,
 				       struct tbv_native_wire_hello *hello,
-				       struct tb_xdomain **xd)
+				       struct tb_xdomain **xd,
+				       u16 *tag)
 {
 	struct tbv_peer *peer;
 	int ret = -ENOENT;
@@ -230,12 +266,17 @@ static int tbv_native_control_snapshot(struct tbv_state *state,
 				continue;
 			if (require_matching_rail && rail->rail_id != rail_id)
 				continue;
+			if (rail->removing)
+				continue;
 			if (require_tunnel_enabled &&
-			    rail->path.state != TBV_PATH_TUNNEL_ENABLED)
+			    (rail->path.state != TBV_PATH_TUNNEL_ENABLED ||
+			     rail->resetting))
 				continue;
 
 			tbv_native_control_fill_hello(state, peer, rail,
 						      hello);
+			if (tag)
+				*tag = rail->local_tag;
 			*xd = tb_xdomain_get(peer->xd);
 			ret = 0;
 			goto out;
@@ -254,6 +295,8 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 					   bool require_matching_rail,
 					   bool from_ack)
 {
+	u16 remote_tag = remote->capabilities & TBV_NATIVE_WIRE_CAP_RAIL_DOWN ?
+			 info->flags : 0;
 	struct tbv_peer *peer;
 	bool reset_credits;
 	int ret = -ENOENT;
@@ -282,6 +325,11 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 			if (require_matching_rail &&
 			    rail->rail_id != remote->rail_id)
 				continue;
+			/* reset_work applies what arrives meanwhile. */
+			if (rail->resetting) {
+				ret = -EAGAIN;
+				goto out;
+			}
 
 			if (!!(remote->path_flags & TBV_NATIVE_WIRE_PATH_E2E) !=
 			    rail->path.cfg.e2e)
@@ -305,6 +353,8 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 				pr_info_ratelimited("native rail 0x%x: late HELLO_ACK on a live path, credit state kept\n",
 						    rail->rail_id);
 			rail->native_negotiated = true;
+			rail->remote_tag = remote_tag;
+			rail->remote_caps = remote->capabilities;
 			rail->remote_rail_id = remote->rail_id;
 			rail->remote_transmit_path = remote->transmit_path;
 			rail->remote_tx_hop = remote->tx_hop;
@@ -768,6 +818,273 @@ int tbv_native_control_query_host_info(struct tbv_state *state,
 	return ret;
 }
 
+/* The rail a native control message names. Caller holds state->lock. */
+static struct tbv_rail *
+tbv_native_control_find_rail_locked(struct tbv_state *state,
+				    const struct tb_xdomain *source_xd,
+				    u64 route, u32 rail_id)
+{
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+
+	lockdep_assert_held(&state->lock);
+
+	list_for_each_entry(peer, &state->peers, node) {
+		if (!tbv_native_control_peer_matches_source(peer, source_xd))
+			continue;
+		list_for_each_entry(rail, &peer->rails, node)
+			if (rail->key.route == route && rail->rail_id == rail_id)
+				return rail;
+	}
+	return NULL;
+}
+
+const char *tbv_rail_reset_reason_name(u8 reason)
+{
+	switch (reason) {
+	case TBV_RAIL_RESET_REMOTE_DOWN:
+		return "remote_down";
+	case TBV_RAIL_RESET_REMOTE_RESTART:
+		return "remote_restart";
+	default:
+		return "none";
+	}
+}
+
+/*
+ * Marks @rail resetting and takes the reference reset_work drops. Data
+ * selection and native control leave the rail at once (it is no longer
+ * negotiated nor ready); reset_work resets the path.
+ */
+static bool tbv_native_control_start_reset_locked(
+	struct tbv_rail *rail, enum tbv_rail_reset_reason reason)
+{
+	struct tbv_path *path = &rail->path;
+
+	lockdep_assert_held(&rail->peer->state->lock);
+
+	if (rail->removing || rail->resetting ||
+	    READ_ONCE(rail->native_work_stop) || !rail->native_work_state ||
+	    READ_ONCE(rail->rings_stopped) || tbv_dmabuf_verbs_enabled() ||
+	    path->ring_ops != &tbv_hw_ring_ops ||
+	    (path->state != TBV_PATH_RING_STARTED &&
+	     path->state != TBV_PATH_TUNNEL_ENABLED))
+		return false;
+
+	rail->resetting = true;
+	rail->reset_reason = reason;
+	rail->native_negotiated = false;
+	rail->native_ready_sent = false;
+	rail->native_remote_ready = false;
+	refcount_inc(&rail->refcnt);
+	return true;
+}
+
+static void tbv_native_control_queue_reset(struct tbv_rail *rail)
+{
+	/* It stops rings and waits for their callbacks: not system_wq. */
+	if (!queue_work(system_long_wq, &rail->reset_work))
+		tbv_rail_put(rail);
+}
+
+/*
+ * Whether a HELLO comes from a restarted remote rail: one with a new tag
+ * while this end is negotiated with an earlier incarnation, or any HELLO
+ * that arrives while this end resets. Its frames, credits and sequence
+ * numbers belong to a path that is gone: this end's TX ring may hold
+ * frames that never complete and its credits are stranded. Starts the
+ * reset, and the HELLO is not answered: a HELLO_ACK now would let the
+ * remote enable its end while this end's TX ring still sends the old
+ * path's frames. The remote asks again, and reset_work starts native work
+ * once the path is back to RING_STARTED, which says HELLO itself. Peers
+ * without TBV_NATIVE_WIRE_CAP_RAIL_DOWN send no tag and keep the old
+ * behavior.
+ */
+static bool
+tbv_native_control_hello_restarts(struct tbv_state *state,
+				  const struct tb_xdomain *source_xd,
+				  const struct tbv_native_wire_info *info,
+				  const struct tbv_native_wire_hello *remote)
+{
+	u16 tag = remote->capabilities & TBV_NATIVE_WIRE_CAP_RAIL_DOWN ?
+		  info->flags : 0;
+	struct tbv_rail *rail;
+	bool restart = false;
+	bool queue = false;
+
+	mutex_lock(&state->lock);
+	rail = tbv_native_control_find_rail_locked(state, source_xd,
+						   info->route,
+						   remote->rail_id);
+	if (!rail || rail->removing)
+		goto out;
+	if (!rail->resetting &&
+	    (!tag || !rail->native_negotiated || tag == rail->remote_tag))
+		goto out;
+	if (!rail->resetting) {
+		queue = tbv_native_control_start_reset_locked(
+			rail, TBV_RAIL_RESET_REMOTE_RESTART);
+		if (!queue)
+			goto out;
+		pr_warn("peer %u rail %u: the remote rail restarted (tag 0x%04x, was 0x%04x); resetting the path\n",
+			rail->peer->peer_id, rail->rail_id, tag,
+			rail->remote_tag);
+	}
+	rail->reset_hello_seen = true;
+	restart = true;
+out:
+	mutex_unlock(&state->lock);
+	if (queue)
+		tbv_native_control_queue_reset(rail);
+	return restart;
+}
+
+/*
+ * RAIL_DOWN: the remote rail is going away. Ignored unless it names the
+ * host and the incarnation this end negotiated with; a late one from an
+ * earlier incarnation must not reset the path of its successor.
+ */
+static void
+tbv_native_control_handle_rail_down(struct tbv_state *state,
+				    const struct tb_xdomain *source_xd,
+				    const struct tbv_native_wire_info *info,
+				    const struct tbv_native_wire_hello *remote)
+{
+	struct tbv_rail *rail;
+	bool queue = false;
+	u32 peer_id = 0;
+
+	mutex_lock(&state->lock);
+	rail = tbv_native_control_find_rail_locked(state, source_xd,
+						   info->route,
+						   remote->rail_id);
+	if (rail && rail->peer->remote_host_known &&
+	    !memcmp(rail->peer->remote_host_id, remote->host_id,
+		    sizeof(remote->host_id)) &&
+	    info->flags == rail->remote_tag &&
+	    (rail->native_negotiated ||
+	     rail->path.state == TBV_PATH_TUNNEL_ENABLED)) {
+		queue = tbv_native_control_start_reset_locked(
+			rail, TBV_RAIL_RESET_REMOTE_DOWN);
+		peer_id = rail->peer->peer_id;
+	}
+	mutex_unlock(&state->lock);
+
+	if (!queue) {
+		pr_info_ratelimited("native RAIL_DOWN route=0x%llx rail=0x%x tag 0x%04x: no live rail of that incarnation; ignored\n",
+				    info->route, remote->rail_id, info->flags);
+		return;
+	}
+	pr_info("peer %u rail %u: the remote rail is going away; resetting the path until it says HELLO again\n",
+		peer_id, rail->rail_id);
+	tbv_native_control_queue_reset(rail);
+}
+
+/*
+ * Tells the remote end that @rail is going away, before its tunnel and
+ * rings are torn down, so the remote resets its end at once rather than
+ * leave frames behind our disabled hop. Sent once, without a reply. A
+ * lost one leaves the remote's rail quarantined (rx_dead) until our next
+ * HELLO, whose new tag resets it. Only to a remote that advertised the
+ * capability.
+ */
+void tbv_native_control_send_rail_down(struct tbv_rail *rail)
+{
+	struct tbv_peer *peer = rail->peer;
+	struct tbv_state *state = peer->state;
+	struct tbv_native_wire_hello local;
+	u8 msg[TBV_NATIVE_WIRE_HELLO_MSG_SIZE];
+	bool send;
+	u16 tag = 0;
+	int ret;
+
+	if (!peer->xd)
+		return;
+	mutex_lock(&state->lock);
+	send = rail->native_negotiated &&
+	       (rail->remote_caps & TBV_NATIVE_WIRE_CAP_RAIL_DOWN);
+	if (send) {
+		tbv_native_control_fill_hello(state, peer, rail, &local);
+		tag = rail->local_tag;
+	}
+	mutex_unlock(&state->lock);
+	if (!send || READ_ONCE(peer->xd->is_unplugged))
+		return;
+
+	ret = tbv_native_wire_build_hello(msg, sizeof(msg), &local,
+					  TBV_NATIVE_WIRE_OP_RAIL_DOWN, tag,
+					  rail->rail_id, local.route,
+					  tbv_native_control_sequence(rail));
+	if (ret >= 0)
+		ret = tb_xdomain_response(peer->xd, msg, sizeof(msg),
+					  TB_CFG_PKG_XDOMAIN_REQ);
+	if (ret < 0)
+		pr_warn("peer %u rail %u: RAIL_DOWN not sent: %d\n",
+			peer->peer_id, rail->rail_id, ret);
+	else
+		pr_info("peer %u rail %u: told the remote the rail is going away\n",
+			peer->peer_id, rail->rail_id);
+}
+
+static void tbv_native_control_reset_work(struct work_struct *work)
+{
+	struct tbv_rail *rail = container_of(work, struct tbv_rail,
+					     reset_work);
+	struct tbv_peer *peer = rail->peer;
+	struct tbv_state *state = peer->state;
+	u8 reason = READ_ONCE(rail->reset_reason);
+	bool restart;
+	bool stop;
+	int ret;
+
+	/*
+	 * Native work that began before the reset must not enable the tunnel
+	 * or send READY on what it negotiated with the old remote after it:
+	 * let it finish first. While resetting is set it does not start again,
+	 * and its tunnel and READY steps check that under control_lock.
+	 */
+	cancel_delayed_work_sync(&rail->native_work);
+
+	/* control_lock: native work enables the tunnel under it. */
+	mutex_lock(&peer->control_lock);
+	ret = tbv_path_reset(&rail->path);
+	mutex_unlock(&peer->control_lock);
+
+	/*
+	 * The remote is back if it said HELLO, before or during the reset:
+	 * native work negotiates with its new incarnation (HELLO, the tunnel,
+	 * READY). After a RAIL_DOWN, the remote's next HELLO does.
+	 */
+	mutex_lock(&state->lock);
+	rail->resetting = false;
+	rail->reset_count++;
+	rail->native_negotiated = false;
+	rail->native_ready_sent = false;
+	rail->native_remote_ready = false;
+	stop = rail->removing || READ_ONCE(rail->native_work_stop);
+	restart = rail->reset_hello_seen ||
+		  reason == TBV_RAIL_RESET_REMOTE_RESTART;
+	rail->reset_hello_seen = false;
+	if (!stop && restart) {
+		rail->native_attempts = 0;
+		rail->native_tunnel_attempts = 0;
+		rail->native_ready_attempts = 0;
+		rail->native_last_error = 0;
+		schedule_delayed_work(&rail->native_work, 0);
+	}
+	mutex_unlock(&state->lock);
+
+	pr_info("peer %u rail %u: path reset after %s: %d%s\n",
+		peer->peer_id, rail->rail_id,
+		tbv_rail_reset_reason_name(reason), ret,
+		stop ? " (rail going away)" :
+		restart ? ", negotiating with the remote again" :
+		", waiting for the remote's HELLO");
+
+	tbv_path_kick_build(&rail->path);
+	tbv_rail_put(rail);
+}
+
 int tbv_native_control_handle_packet(struct tbv_state *state,
 				     struct tb_xdomain *source_xd,
 				     const void *buf, size_t size)
@@ -777,6 +1094,7 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 	struct tbv_native_wire_info info;
 	u8 reply[TBV_NATIVE_WIRE_HELLO_MSG_SIZE];
 	struct tb_xdomain *xd = NULL;
+	u16 tag = 0;
 	int ret;
 
 	if (!state)
@@ -836,7 +1154,7 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 		ret = tbv_native_control_snapshot(state, source_xd, &info,
 						  remote.rail_id, true,
 						  false,
-						  &local, &xd);
+						  &local, &xd, NULL);
 		if (ret) {
 			pr_warn_ratelimited("native READY route=0x%llx rail=0x%x has no matching peer rail\n",
 					    info.route, remote.rail_id);
@@ -847,7 +1165,7 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 		ret = tbv_native_control_snapshot(state, source_xd, &info,
 						  remote.rail_id, true,
 						  true,
-						  &local, &xd);
+						  &local, &xd, NULL);
 		if (ret) {
 			tbv_native_control_mark_remote_ready(state, source_xd,
 							    &info, &remote);
@@ -886,13 +1204,28 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 		return 1;
 	}
 
+	if (info.op == TBV_NATIVE_WIRE_OP_RAIL_DOWN) {
+		tbv_native_control_handle_rail_down(state, source_xd, &info,
+						     &remote);
+		return 1;
+	}
+
 	if (info.op != TBV_NATIVE_WIRE_OP_HELLO)
 		return 0;
+
+	/*
+	 * A restarted remote rail, or one that says HELLO while this end
+	 * resets: no answer until the reset is done (see
+	 * tbv_native_control_hello_restarts()).
+	 */
+	if (tbv_native_control_hello_restarts(state, source_xd, &info,
+					      &remote))
+		return 1;
 
 	memset(&local, 0, sizeof(local));
 	ret = tbv_native_control_snapshot(state, source_xd, &info,
 					  remote.rail_id, true, false, &local,
-					  &xd);
+					  &xd, &tag);
 	if (ret) {
 		pr_warn("native HELLO route=0x%llx rail=0x%x has no matching peer rail\n",
 			info.route, remote.rail_id);
@@ -908,7 +1241,7 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 
 	ret = tbv_native_wire_build_hello(reply, sizeof(reply), &local,
 					  TBV_NATIVE_WIRE_OP_HELLO_ACK,
-					  0, info.seq, local.route,
+					  tag, info.seq, local.route,
 					  info.xdomain_sequence);
 	if (ret >= 0)
 		ret = tb_xdomain_response(xd, reply, sizeof(reply),
@@ -954,7 +1287,8 @@ static int tbv_native_control_exchange_once(struct tbv_state *state,
 
 	tbv_native_control_fill_hello(state, peer, rail, &local);
 	ret = tbv_native_wire_build_hello(request, sizeof(request), &local,
-					  TBV_NATIVE_WIRE_OP_HELLO, 0,
+					  TBV_NATIVE_WIRE_OP_HELLO,
+					  READ_ONCE(rail->local_tag),
 					  rail->rail_id, local.route,
 					  tbv_native_control_sequence(rail));
 	if (ret < 0)
@@ -994,6 +1328,26 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * Native work that began before a path reset holds what it negotiated
+ * with the old remote. Under control_lock, which the reset takes too, a
+ * rail that resets or is no longer negotiated gets neither its tunnel nor
+ * READY from it.
+ */
+static int tbv_native_control_check_negotiated(struct tbv_rail *rail)
+{
+	struct tbv_state *state = rail->peer->state;
+	int ret = 0;
+
+	lockdep_assert_held(&rail->peer->control_lock);
+
+	mutex_lock(&state->lock);
+	if (rail->resetting || !rail->native_negotiated)
+		ret = -EAGAIN;
+	mutex_unlock(&state->lock);
+	return ret;
+}
+
 static int tbv_native_control_ready_once(struct tbv_state *state,
 					 struct tbv_peer *peer,
 					 struct tbv_rail *rail)
@@ -1010,6 +1364,9 @@ static int tbv_native_control_ready_once(struct tbv_state *state,
 
 	/* See tbv_native_control_exchange_once() for why this is serialized. */
 	mutex_lock(&peer->control_lock);
+	ret = tbv_native_control_check_negotiated(rail);
+	if (ret)
+		goto out_unlock;
 
 	tbv_native_control_fill_hello(state, peer, rail, &local);
 	ret = tbv_native_wire_build_hello(request, sizeof(request), &local,
@@ -1066,8 +1423,10 @@ static int tbv_native_control_enable_tunnel_once(struct tbv_peer *peer,
 	 * rails on one link do not race Thunderbolt config-space operations.
 	 */
 	mutex_lock(&peer->control_lock);
-	ret = tbv_path_enable_tunnel(&rail->path, peer->xd,
-				     rail->remote_transmit_path);
+	ret = tbv_native_control_check_negotiated(rail);
+	if (!ret)
+		ret = tbv_path_enable_tunnel(&rail->path, peer->xd,
+					     rail->remote_transmit_path);
 	mutex_unlock(&peer->control_lock);
 	return ret;
 }
@@ -1083,7 +1442,8 @@ static void tbv_native_control_work(struct work_struct *work)
 	u32 attempt;
 	int ret = 0;
 
-	if (!state || !peer || READ_ONCE(rail->native_work_stop))
+	if (!state || !peer || READ_ONCE(rail->native_work_stop) ||
+	    READ_ONCE(rail->resetting))
 		return;
 
 	if (rail->path.state != TBV_PATH_RING_STARTED &&

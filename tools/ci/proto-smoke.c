@@ -272,6 +272,34 @@ static int test_max_message_size(void)
 	return 0;
 }
 
+/*
+ * RAIL_DOWN uses the HELLO layout; the header flags carry the sender
+ * rail's tag, and the HOST_INFO parser leaves it to the others.
+ */
+static int check_rail_down(const struct tbv_native_wire_hello *hello)
+{
+	unsigned char buf[TBV_NATIVE_WIRE_HELLO_MSG_SIZE];
+	struct tbv_native_wire_host_info hi;
+	struct tbv_native_wire_hello parsed;
+	struct tbv_native_wire_info info;
+
+	if (tbv_native_wire_build_hello(buf, sizeof(buf), hello,
+					TBV_NATIVE_WIRE_OP_RAIL_DOWN, 0xbeef,
+					7, hello->route, 1) != (int)sizeof(buf))
+		return 1;
+	memset(&parsed, 0, sizeof(parsed));
+	memset(&info, 0, sizeof(info));
+	if (tbv_native_wire_parse_hello(buf, sizeof(buf), &parsed, &info))
+		return 1;
+	if (!hello_equal(hello, &parsed) ||
+	    info.op != TBV_NATIVE_WIRE_OP_RAIL_DOWN || info.flags != 0xbeef)
+		return 1;
+	if (tbv_native_wire_parse_host_info(buf, sizeof(buf), &hi, &info) !=
+	    -ENOENT)
+		return 1;
+	return 0;
+}
+
 int main(void)
 {
 	unsigned char hello_buf[TBV_NATIVE_WIRE_HELLO_MSG_SIZE];
@@ -332,6 +360,8 @@ int main(void)
 		return 30;
 	if (check_host_info())
 		return 31;
+	if (check_rail_down(&hello))
+		return 32;
 
 	ret = tbv_native_data_build_header(data_buf, sizeof(data_buf), &hdr);
 	if (ret != (int)sizeof(data_buf))

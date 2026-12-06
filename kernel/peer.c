@@ -274,6 +274,8 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 	mutex_lock(&state->lock);
 	rail->removing = true;
 	mutex_unlock(&state->lock);
+	/* Before the tunnel goes: the remote resets its end at once. */
+	tbv_native_control_send_rail_down(rail);
 	tbv_control_stop(peer);
 	/* Build jobs parked for staging frames: drop them, and their refs. */
 	tbv_path_kick_build(&rail->path);
