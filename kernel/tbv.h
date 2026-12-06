@@ -176,6 +176,18 @@ struct tbv_path {
 	 */
 	bool credit_sync;
 	bool credit_probe_armed;
+	/*
+	 * Quarantine: data stayed stalled for want of credits, with no credit
+	 * coming back, for TBV_PATH_RX_DEAD_MS. The frames leave but nothing
+	 * returns, as when the remote end's RX ring stopped taking frames.
+	 * Data selection skips the rail while set; any credit or credit total
+	 * heard from the remote clears it. credit_stall_since: when the
+	 * current stall without credit began.
+	 */
+	bool rx_dead;
+	unsigned long credit_stall_since;
+	/* data_rx_completed at the last tbv_path_rx_kick(). */
+	s64 rx_kick_mark;
 	u32 rx_credit_total;
 	u32 tx_credit_seen;
 	s64 credit_probe_mark;
@@ -576,6 +588,7 @@ bool tbv_path_arm_build_wake(struct tbv_path *path, u32 needed);
 void tbv_path_kick_build(struct tbv_path *path);
 int tbv_path_quiesce(struct tbv_path *path);
 void tbv_path_abort(struct tbv_path *path);
+void tbv_ring_clear_int(struct tb_ring *ring);
 void tbv_ibdev_path_build_work(struct work_struct *work);
 int tbv_path_send(struct tbv_path *path, const void *data, u32 len,
 		  unsigned int flags,

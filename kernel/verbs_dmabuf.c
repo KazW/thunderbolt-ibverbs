@@ -663,6 +663,8 @@ static void tbv_dmabuf_stop_rail(struct tbv_rail *rail)
 			WRITE_ONCE(rail->dmabuf_quarantine_reason, 1);
 		tb_ring_stop(rail->path.tx_ring);
 		tb_ring_stop(rail->path.rx_ring);
+		tbv_ring_clear_int(rail->path.tx_ring);
+		tbv_ring_clear_int(rail->path.rx_ring);
 		pr_warn_ratelimited("rail %#x stopped after a data error or abort (reason %d); recreate the connection to use it again\n",
 				    rail->rail_id, rail->dmabuf_quarantine_reason);
 	}
@@ -691,6 +693,8 @@ int tbv_dmabuf_quiesce_rail(struct tbv_rail *rail)
 		WRITE_ONCE(rail->rings_stopped, true);
 		tb_ring_stop(rail->path.tx_ring);
 		tb_ring_stop(rail->path.rx_ring);
+		tbv_ring_clear_int(rail->path.tx_ring);
+		tbv_ring_clear_int(rail->path.rx_ring);
 	}
 	mutex_unlock(&dmabuf_engine.ring_lock);
 	return 0;

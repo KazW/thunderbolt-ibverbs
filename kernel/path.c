@@ -2,6 +2,7 @@
 
 #include <linux/errno.h>
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
@@ -188,14 +189,48 @@ static void tbv_hw_ring_free(struct tb_ring *ring)
 	tb_ring_free(ring);
 }
 
+/* drivers/thunderbolt/nhi_regs.h and nhi.h */
+#define TBV_NHI_REG_RING_INT_CLEAR	0x37808
+#define TBV_NHI_QUIRK_AUTO_CLEAR_INT	BIT(0)
+
+/*
+ * Clears @ring's interrupt status bit, as the NHI's MSI-X handler does
+ * (ring_clear_msix()) on NHIs without auto-clear, AMD's among them. The
+ * core masks a ring's interrupt when it stops the ring but leaves the
+ * status bit: a frame that lands as an RX ring stops leaves it set. On an
+ * AMD NHI the next ring on that hop then never raises an interrupt (no new
+ * edge), fills, and stays dead until the NHI resets; module reloads do not
+ * clear it. Seen on the MS-S1 MAX after unbinding a link that still took
+ * frames from its peer. So clear the bit after every stop and before every
+ * start.
+ */
+void tbv_ring_clear_int(struct tb_ring *ring)
+{
+	struct tb_nhi *nhi = ring ? ring->nhi : NULL;
+	unsigned long flags;
+	u32 index;
+	u32 reg;
+
+	if (!nhi || !nhi->iobase || (nhi->quirks & TBV_NHI_QUIRK_AUTO_CLEAR_INT))
+		return;
+	index = ring->is_tx ? ring->hop : ring->hop + nhi->hop_count;
+	reg = TBV_NHI_REG_RING_INT_CLEAR +
+	      (ring->is_tx ? 0 : 4 * (nhi->hop_count / 32));
+	spin_lock_irqsave(&nhi->lock, flags);
+	iowrite32(BIT(index & 31), nhi->iobase + reg);
+	spin_unlock_irqrestore(&nhi->lock, flags);
+}
+
 static void tbv_hw_ring_start(struct tb_ring *ring)
 {
+	tbv_ring_clear_int(ring);
 	tb_ring_start(ring);
 }
 
 static void tbv_hw_ring_stop(struct tb_ring *ring)
 {
 	tb_ring_stop(ring);
+	tbv_ring_clear_int(ring);
 }
 
 static int tbv_hw_ring_tx(struct tb_ring *ring, struct ring_frame *frame)
@@ -464,6 +499,9 @@ static void tbv_path_set_state(struct tbv_path *path,
 
 /* How long a stalled CREDIT_SYNC path waits for credits before it asks. */
 #define TBV_CREDIT_PROBE_MS 2
+#define TBV_PATH_RX_DEAD_MS 3000
+/* While quarantined: how often to ask the remote for its credit total. */
+#define TBV_PATH_RX_DEAD_PROBE_MS 1000
 
 #ifdef TBV_DEV_PARAMS
 /*
@@ -492,6 +530,16 @@ static inline bool tbv_path_take_credit_drop(void)
 	return false;
 }
 #endif
+
+/* The remote answered on this path: it is alive again. */
+static void tbv_path_rx_alive(struct tbv_path *path)
+{
+	if (likely(!READ_ONCE(path->rx_dead)))
+		return;
+	WRITE_ONCE(path->rx_dead, false);
+	pr_info_ratelimited("rail %u: credits come back again; data uses the link again\n",
+		path->rail ? path->rail->rail_id : 0);
+}
 
 static u32 tbv_path_data_credit_window(u32 rx_ring_size)
 {
@@ -565,6 +613,7 @@ void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits)
 	if (!accepted)
 		return;
 
+	tbv_path_rx_alive(path);
 	if (state)
 		atomic64_add(accepted, &state->data_tx_credit_received);
 	atomic64_add(accepted, &path->data_tx_credit_received);
@@ -585,6 +634,7 @@ static void tbv_path_credit_sync_received(struct tbv_path *path, u32 total)
 	u32 diff;
 	bool adopted = false;
 
+	tbv_path_rx_alive(path);
 	spin_lock_irqsave(&path->tx_lock, flags);
 	diff = total - path->tx_credit_seen;
 	if (!path->tx_remote_data_credit_max || !diff) {
@@ -828,6 +878,47 @@ static void tbv_path_answer_credit_request(struct tbv_path *path, u32 next_seq)
 }
 
 /*
+ * For a quarantined path: an RX ring whose interrupt stopped (its status
+ * bit stuck, see tbv_ring_clear_int()) fills and then takes nothing more,
+ * so no new interrupt can come. Clear the status bit, and if no data frame
+ * was received since the last kick, take what completed on the ring by
+ * polling: with the ring drained and its frames posted again, the next
+ * frame raises an interrupt and the path recovers. RX completion otherwise
+ * stays with the interrupt; data still arriving means it works, and then
+ * the ring is not polled.
+ */
+static void tbv_path_rx_kick(struct tbv_path *path)
+{
+	struct tb_ring *ring = READ_ONCE(path->rx_ring);
+	s64 rx = atomic64_read(&path->data_rx_completed);
+	struct ring_frame *frame;
+	u32 n = 0;
+
+	if (!ring || path->ring_ops != &tbv_hw_ring_ops)
+		return;
+	tbv_ring_clear_int(ring);
+	/* native_rx_progress: its worker is the ring's only consumer. */
+	if (path->rx_progress_use) {
+		tbv_path_rx_progress_queue(path, 0, true);
+		return;
+	}
+	if (rx != path->rx_kick_mark) {
+		path->rx_kick_mark = rx;
+		return;
+	}
+	while (n < path->rx_frame_count &&
+	       (frame = path->ring_ops->poll(ring))) {
+		if (frame->callback)
+			frame->callback(ring, frame, false);
+		n++;
+	}
+	path->rx_kick_mark = atomic64_read(&path->data_rx_completed);
+	if (n)
+		pr_warn_ratelimited("rail %u: %u received frames were waiting on the RX ring with no interrupt; took them by polling and cleared the ring's interrupt status\n",
+				    path->rail ? path->rail->rail_id : 0, n);
+}
+
+/*
  * Runs while a CREDIT_SYNC path has data queued and too few credits. If no
  * credit came back for a whole period, the returns were lost: ask the
  * receiver for its total. Ordinary stalls see credits arrive and send
@@ -843,27 +934,47 @@ static void tbv_path_credit_probe_work(struct work_struct *work)
 	bool stalled;
 	bool ask = false;
 
+	bool dead = READ_ONCE(path->rx_dead);
+	bool died = false;
+
 	spin_lock_irqsave(&path->tx_lock, flags);
 	stalled = path->state == TBV_PATH_TUNNEL_ENABLED &&
 		  path->credit_sync &&
 		  path->tx_remote_data_credits <
 		  path->tx_remote_data_credit_max &&
 		  (path->tx_data_queued || path->tx_zcopy_queued);
-	if (!stalled)
+	if (received != path->credit_probe_mark)
+		path->credit_stall_since = jiffies;
+	if (!stalled && !(dead && path->state == TBV_PATH_TUNNEL_ENABLED))
 		path->credit_probe_armed = false;
 	else if (received == path->credit_probe_mark)
 		ask = true;
+	if (stalled && !dead &&
+	    time_after(jiffies, path->credit_stall_since +
+				msecs_to_jiffies(TBV_PATH_RX_DEAD_MS)))
+		died = true;
 	path->credit_probe_mark = received;
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
-	if (!stalled)
+	if (died) {
+		WRITE_ONCE(path->rx_dead, true);
+		dead = true;
+		pr_warn_ratelimited("rail %u: no credit back for %u ms while data waits; the link takes frames but returns nothing, so data leaves it for the host's other links until credits come back\n",
+			path->rail ? path->rail->rail_id : 0,
+			TBV_PATH_RX_DEAD_MS);
+	}
+	if (!stalled && !(dead && READ_ONCE(path->credit_probe_armed)))
 		return;
+	if (dead && ask)
+		tbv_path_rx_kick(path);
 	if (ask &&
 	    !tbv_path_send_credit_frame(path, TBV_NATIVE_DATA_F_CREDIT_REQUEST,
 					0))
 		atomic64_inc(&path->credit_requests_sent);
 	tbv_path_queue_delayed_work(path, &path->credit_probe_work,
-				    msecs_to_jiffies(TBV_CREDIT_PROBE_MS));
+				    msecs_to_jiffies(dead ?
+						     TBV_PATH_RX_DEAD_PROBE_MS :
+						     TBV_CREDIT_PROBE_MS));
 }
 
 static void tbv_path_arm_credit_probe_locked(struct tbv_path *path)
@@ -878,6 +989,7 @@ static void tbv_path_arm_credit_probe_locked(struct tbv_path *path)
 	    path->credit_probe_armed)
 		return;
 	path->credit_probe_armed = true;
+	path->credit_stall_since = jiffies;
 	path->credit_probe_mark = atomic64_read(&path->data_tx_credit_received);
 	tbv_path_queue_delayed_work(path, &path->credit_probe_work,
 				    msecs_to_jiffies(TBV_CREDIT_PROBE_MS));
@@ -1979,6 +2091,14 @@ int tbv_path_start_rings(struct tbv_path *path)
 			return ret;
 		}
 	}
+	/*
+	 * Nothing arrives before the tunnel is enabled, after this, so the
+	 * ring is empty: clear its status once more so the first frame gets
+	 * an edge. A ring that still fills without an interrupt later is
+	 * drained by tbv_path_rx_kick() once the path is quarantined.
+	 */
+	if (path->ring_ops == &tbv_hw_ring_ops)
+		tbv_ring_clear_int(path->rx_ring);
 	if (path->rx_progress_use && native_rx_recheck_ms)
 		tbv_path_rx_progress_queue(path,
 				msecs_to_jiffies(native_rx_recheck_ms), false);

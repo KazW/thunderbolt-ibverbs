@@ -1660,7 +1660,8 @@ static void tbv_cancel_read_ctx_packets(struct tbv_read_ctx *read)
 
 static bool tbv_rail_get_data_ready_locked(struct tbv_rail *rail)
 {
-	if (!tbv_rail_data_ready(rail) || rail->removing)
+	if (!tbv_rail_data_ready(rail) || rail->removing ||
+	    READ_ONCE(rail->path.rx_dead))
 		return false;
 
 	refcount_inc(&rail->refcnt);
