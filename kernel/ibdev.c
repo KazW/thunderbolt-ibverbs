@@ -385,6 +385,15 @@ struct tbv_qp {
 	 */
 	u32 reset_gen;
 	u32 error_gen;
+	/* READ requests that went back undispatched: timeout_work sends them. */
+	bool reads_redispatch;
+	/*
+	 * SENDs and WRITEs posted behind a READ request that waits for a TX
+	 * frame, in PSN order: posted once no such READ is ahead of them, so
+	 * they cannot pass it (tbv_qp_release_held_sends()). Under lock.
+	 */
+	struct list_head held_sends;
+	bool held_releasing;
 	struct list_head pending_read_resps;
 	struct work_struct error_work;
 	struct delayed_work timeout_work;
@@ -482,11 +491,19 @@ struct tbv_send_ctx {
 	struct list_head node;
 	struct tbv_sq_entry sqe;
 	struct list_head retry_node;
+	/* On tqp->held_sends while held behind a waiting READ request. */
+	struct list_head hold_node;
 	struct tbv_qp *tqp;
 	refcount_t refs;
 	spinlock_t lock;
 	unsigned long queued_jiffies;
 	unsigned long first_queued_jiffies;
+	/*
+	 * When a held send's post first found no TX frame, 0 once it left.
+	 * Under tqp->lock. One that finds none for the QP's whole retry
+	 * budget fails as retries exhausted.
+	 */
+	unsigned long busy_jiffies;
 	u64 wr_id;
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE];
 	int nsegs;
@@ -526,6 +543,12 @@ struct tbv_read_ctx {
 	spinlock_t lock;
 	struct mutex data_lock;
 	unsigned long queued_jiffies;
+	/*
+	 * When the request first found its path without a free TX staging
+	 * frame, 0 once it left. Under tqp->lock. The requester timeout of a
+	 * request that waits for one runs from here.
+	 */
+	unsigned long busy_jiffies;
 	u64 wr_id;
 	u64 remote_addr;
 	u32 rkey;
@@ -649,6 +672,11 @@ static void tbv_rx_queue_rdma_read_req_work(
 	struct tbv_state *state, struct tbv_qp *tqp,
 	const struct tbv_native_data_header *hdr, struct tbv_path *rx_path);
 static void tbv_qp_timeout_work(struct work_struct *work);
+static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
+					 struct tbv_read_ctx *initial);
+static bool tbv_qp_hold_send_locked(struct tbv_qp *tqp,
+				    struct tbv_send_ctx *send);
+static void tbv_qp_release_held_sends(struct tbv_qp *tqp);
 static void tbv_release_send_segments(struct tbv_send_segment *segs,
 				      int nsegs);
 static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
@@ -1576,20 +1604,19 @@ static void tbv_qp_reset_locked(struct tbv_qp *tqp)
 }
 
 /*
- * Numbers @send and queues it, last in posting order, or fails as
- * tbv_qp_sq_add_locked does and leaves it alone.
+ * Numbers @send and queues it, last in posting order, and takes the
+ * reference of its posting order entry; or fails as tbv_qp_sq_add_locked
+ * does and leaves it alone.
  */
-static int tbv_qp_queue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
+static int tbv_qp_queue_send_locked(struct tbv_qp *tqp,
+				    struct tbv_send_ctx *send)
 {
-	unsigned long flags;
 	int ret;
 
-	spin_lock_irqsave(&tqp->lock, flags);
+	lockdep_assert_held(&tqp->lock);
 	ret = tbv_qp_sq_add_locked(tqp, &send->sqe, false, &send->psn);
-	if (ret) {
-		spin_unlock_irqrestore(&tqp->lock, flags);
+	if (ret)
 		return ret;
-	}
 	send->gen = tqp->reset_gen;
 	tbv_send_ctx_get(send);
 	send->queued_jiffies = 0;
@@ -1599,7 +1626,6 @@ static int tbv_qp_queue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 	send->rnr_waiting = false;
 	send->retry_reason = TBV_SEND_POST_INITIAL;
 	list_add_tail(&send->node, &tqp->pending_sends);
-	spin_unlock_irqrestore(&tqp->lock, flags);
 	return 0;
 }
 
@@ -1743,6 +1769,7 @@ static enum tbv_unpost tbv_qp_unpost_send(struct tbv_qp *tqp,
 	} else if (tbv_qp_can_unpost_locked(tqp, &tqp->pending_sends,
 					    &send->node, send->psn)) {
 		list_del_init(&send->node);
+		list_del_init(&send->hold_node);
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
@@ -1777,6 +1804,7 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 		if (!send->ready)
 			break;
 		list_move_tail(&send->node, complete);
+		list_del_init(&send->hold_node);
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
@@ -2083,6 +2111,7 @@ static void tbv_qp_flush_sends(struct tbv_qp *tqp, struct list_head *flush)
 			send->ready = true;
 			send->completion_status = -ECANCELED;
 		}
+		list_del_init(&send->hold_node);
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
@@ -3641,6 +3670,7 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	refcount_set(&tqp->refs, 1);
 	init_completion(&tqp->refs_zero);
 	INIT_LIST_HEAD(&tqp->pending_sends);
+	INIT_LIST_HEAD(&tqp->held_sends);
 	INIT_LIST_HEAD(&tqp->pending_reads);
 	INIT_LIST_HEAD(&tqp->sq_order);
 	INIT_LIST_HEAD(&tqp->pending_read_resps);
@@ -4661,6 +4691,22 @@ static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 	return need_resched;
 }
 
+/* Dispatches the READ requests that went back undispatched. */
+static bool tbv_qp_timeout_redispatch_reads(struct tbv_qp *tqp)
+{
+	unsigned long flags;
+	bool redispatch;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	redispatch = tqp->reads_redispatch;
+	tqp->reads_redispatch = false;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (redispatch)
+		tbv_qp_dispatch_pending_reads(tqp, NULL);
+	tbv_qp_release_held_sends(tqp);
+	return redispatch;
+}
+
 static void tbv_qp_timeout_work(struct work_struct *work)
 {
 	struct tbv_qp *tqp =
@@ -4693,8 +4739,11 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	read_resp_timeout = tbv_read_resp_retry_jiffies(timeout);
 
-	if (!timeout)
+	if (!timeout) {
+		/* No timers to run, but READ requests may wait for a frame. */
+		tbv_qp_timeout_redispatch_reads(tqp);
 		return;
+	}
 
 	need_resched |= tbv_qp_timeout_reap_tx(tqp, &retry_sends,
 					       &completed_sends,
@@ -4877,6 +4926,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		tbv_qp_mark_error_gen(tqp, gen);
 
 	need_resched |= tbv_qp_timeout_reap_rx(tqp, now, rx_timeout);
+	need_resched |= tbv_qp_timeout_redispatch_reads(tqp);
 	if (need_resched)
 		tbv_qp_schedule_timeout(tqp);
 }
@@ -5903,6 +5953,263 @@ static u32 tbv_qp_read_limit(const struct tbv_qp *tqp)
 		       TBV_IBDEV_MAX_QP_RD_ATOM;
 }
 
+#ifdef TBV_DEV_PARAMS
+/*
+ * Test only: every Nth READ request send and every Nth post of a held send
+ * fails as if its path had no free TX frame (-ENOMEM), so that hardware
+ * runs exercise held sends without filling a path. 0: off. Use N >= 2: the
+ * count is global, so with 1 every attempt is busy, nothing leaves, and
+ * every READ and held send fails once its retry budget has passed.
+ */
+static unsigned int tx_busy_one_in;
+module_param(tx_busy_one_in, uint, 0644);
+MODULE_PARM_DESC(tx_busy_one_in,
+	"Test: every Nth READ request send and held-send post sees -ENOMEM (no TX frame); 0 off, use N >= 2 (1 starves them all)");
+static atomic_t tx_busy_count = ATOMIC_INIT(0);
+
+static bool tbv_dev_force_tx_busy(void)
+{
+	unsigned int n = READ_ONCE(tx_busy_one_in);
+
+	return n && !((u32)atomic_inc_return(&tx_busy_count) % n);
+}
+#else
+static bool tbv_dev_force_tx_busy(void)
+{
+	return false;
+}
+#endif
+
+/*
+ * Whether a READ request with a PSN before @psn has not left yet: it waits
+ * for a TX frame, is being sent again, or was never dispatched (it waits
+ * behind held sends, or for a free max_rd_atomic slot). A held send must
+ * not pass such a READ.
+ */
+static bool tbv_qp_read_waits_before_locked(struct tbv_qp *tqp, u32 psn)
+{
+	struct tbv_read_ctx *read;
+
+	lockdep_assert_held(&tqp->lock);
+	list_for_each_entry(read, &tqp->pending_reads, node) {
+		if (tbv_psn_delta(read->psn, psn) >= 0)
+			break;
+		if (read->ready)
+			continue;
+		if (!read->dispatched || read->busy_jiffies)
+			return true;
+	}
+	return false;
+}
+
+/* Whether a held send has a PSN before @psn. */
+static bool tbv_qp_held_send_before_locked(struct tbv_qp *tqp, u32 psn)
+{
+	struct tbv_send_ctx *send;
+
+	lockdep_assert_held(&tqp->lock);
+	send = list_first_entry_or_null(&tqp->held_sends, struct tbv_send_ctx,
+					hold_node);
+	return send && tbv_psn_delta(send->psn, psn) < 0;
+}
+
+/*
+ * A SEND or WRITE (@send, queued in the same hold of tqp->lock) posted while
+ * a READ request before it has not left (it waits for a TX frame or for a
+ * max_rd_atomic slot: the test the release makes), or behind sends already
+ * held, is held: posted now it would pass the READ, and a READ that waits
+ * long under bidirectional load would let the later messages fill the
+ * responder's reorder buffer. Only a pending send of a QP that is neither
+ * closing nor in error is held; a flush takes the others. The caller holds
+ * its own reference to @send. Returns whether @send was held.
+ */
+static bool tbv_qp_hold_send_locked(struct tbv_qp *tqp,
+				    struct tbv_send_ctx *send)
+{
+	lockdep_assert_held(&tqp->lock);
+	if (!send->pending || tqp->closing || tqp->state == IB_QPS_ERR)
+		return false;
+	if (!tqp->held_releasing && list_empty(&tqp->held_sends) &&
+	    !tbv_qp_read_waits_before_locked(tqp, send->psn))
+		return false;
+	list_add_tail(&send->hold_node, &tqp->held_sends);
+	return true;
+}
+
+/* Whether the first held send can leave now. */
+static bool tbv_qp_held_send_ready_locked(struct tbv_qp *tqp)
+{
+	struct tbv_send_ctx *send;
+
+	lockdep_assert_held(&tqp->lock);
+	send = list_first_entry_or_null(&tqp->held_sends, struct tbv_send_ctx,
+					hold_node);
+	return send && !tqp->closing && tqp->state != IB_QPS_ERR &&
+	       !tbv_qp_read_waits_before_locked(tqp, send->psn);
+}
+
+/* Lets timeout_work post the held sends no waiting READ is ahead of. */
+static void tbv_qp_kick_held_sends_locked(struct tbv_qp *tqp)
+{
+	lockdep_assert_held(&tqp->lock);
+	if (tbv_qp_held_send_ready_locked(tqp))
+		tbv_qp_schedule_timeout_delay_locked(tqp, 1, true);
+}
+
+/*
+ * Posts the held sends, in order, up to the first one that a READ request
+ * that has not left yet is ahead of; sends posted meanwhile join the held
+ * ones behind them. Then dispatches the READs that waited behind the posted
+ * sends, and goes on with the held sends those READs were ahead of.
+ *
+ * A send that finds no TX frame (-ENOMEM) lost nothing: it goes back at the
+ * head of the held sends, in order, and timeout_work posts it again a tick
+ * later, without arming its ACK timer or spending a retry. One that finds
+ * none for the QP's whole retry budget (ACK timeout x (retry_cnt + 1)) from
+ * its first try fails as retries exhausted. A send whose
+ * post fails otherwise is armed for its ACK timeout, which sends it again
+ * within the retry count, as for a send lost on the way. From timeout_work.
+ */
+static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
+{
+	LIST_HEAD(failed);
+	struct tbv_send_ctx *send;
+	unsigned long flags;
+	unsigned long limit;
+	bool expired;
+	bool busy;
+	int ret;
+
+	for (;;) {
+		busy = false;
+		expired = false;
+		spin_lock_irqsave(&tqp->lock, flags);
+		if (tqp->held_releasing || list_empty(&tqp->held_sends)) {
+			spin_unlock_irqrestore(&tqp->lock, flags);
+			return;
+		}
+		tqp->held_releasing = true;
+		while (tbv_qp_held_send_ready_locked(tqp)) {
+			send = list_first_entry(&tqp->held_sends,
+						struct tbv_send_ctx, hold_node);
+			list_del_init(&send->hold_node);
+			if (!send->pending || send->ready)
+				continue;
+			tbv_send_ctx_get(send);
+			spin_unlock_irqrestore(&tqp->lock, flags);
+			if (tbv_dev_force_tx_busy())
+				ret = -ENOMEM;
+			else
+				ret = tbv_native_send_ctx_post_frames(
+					send, TBV_SEND_POST_INITIAL);
+			spin_lock_irqsave(&tqp->lock, flags);
+			if (!ret)
+				send->busy_jiffies = 0;
+			if (ret == -ENOMEM && send->pending && !send->ready &&
+			    !atomic_read(&send->tx_pending) &&
+			    !tqp->closing && tqp->state != IB_QPS_ERR) {
+				if (!send->busy_jiffies)
+					send->busy_jiffies = jiffies ?: 1;
+				limit = tbv_qp_rx_timeout_jiffies_locked(tqp,
+					tbv_qp_tx_timeout_jiffies_locked(tqp));
+				if (tbv_qp_entry_expired(send->busy_jiffies,
+							 jiffies, limit)) {
+					send->ready = true;
+					send->completion_status = -ETIMEDOUT;
+					send->retrying = false;
+					send->rnr_waiting = false;
+					tbv_qp_drain_ready_sends_locked(tqp,
+									&failed);
+					expired = true;
+				} else {
+					list_add(&send->hold_node,
+						 &tqp->held_sends);
+					tbv_qp_schedule_timeout_delay_locked(
+						tqp, 1, true);
+					busy = true;
+				}
+			} else if (ret && send->pending && !send->ready &&
+				   !atomic_read(&send->tx_pending) &&
+				   !send->queued_jiffies) {
+				send->queued_jiffies = jiffies;
+				tbv_qp_schedule_timeout_locked(tqp);
+			}
+			spin_unlock_irqrestore(&tqp->lock, flags);
+			if (busy)
+				atomic64_inc(&tqp->owner->data_wr_held_send_busy);
+			if (expired)
+				atomic64_inc(&tqp->owner->data_wr_retry_exhausted);
+			tbv_send_ctx_put(send);
+			spin_lock_irqsave(&tqp->lock, flags);
+			if (busy || expired)
+				break;
+		}
+		tqp->held_releasing = false;
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		while (!list_empty(&failed)) {
+			send = list_first_entry(&failed, struct tbv_send_ctx,
+						node);
+			list_del_init(&send->node);
+			if (send->completion_status == -ETIMEDOUT)
+				atomic64_inc(&tqp->owner->data_wr_timeout);
+			tbv_send_complete(send, send->completion_status);
+			tbv_send_ctx_put(send);
+		}
+		/* The failed send moves the QP to ERR (tbv_qp_sq_release()). */
+		if (busy || expired)
+			return;
+		/*
+		 * The first held send, if any, waits for a READ that has not
+		 * left: dispatch the READs, which stop at that send, and go
+		 * on if they all left.
+		 */
+		tbv_qp_dispatch_pending_reads(tqp, NULL);
+		spin_lock_irqsave(&tqp->lock, flags);
+		if (!tbv_qp_held_send_ready_locked(tqp)) {
+			spin_unlock_irqrestore(&tqp->lock, flags);
+			return;
+		}
+		spin_unlock_irqrestore(&tqp->lock, flags);
+	}
+}
+
+/*
+ * The request of @read found no free TX staging frame on its path (-ENOMEM:
+ * the ring and queue are full, as when READ responses or WRITEs fill the
+ * same link the other way). That is a wait for a frame, not an error of the
+ * READ: it goes back undispatched, ahead of the later ones, and the QP's
+ * timeout work dispatches it again one tick later. Its requester timeout
+ * runs from the first busy attempt, so a path that never frees a frame
+ * still ends it. Returns whether @read went back.
+ */
+static bool tbv_qp_requeue_busy_read(struct tbv_qp *tqp,
+				     struct tbv_read_ctx *read, int ret)
+{
+	unsigned long flags;
+	bool requeued = false;
+
+	if (ret != -ENOMEM)
+		return false;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (read->dispatched && !read->ready && !list_empty(&read->node) &&
+	    !tqp->closing && tqp->state != IB_QPS_ERR) {
+		read->dispatched = false;
+		if (tqp->reads_inflight)
+			tqp->reads_inflight--;
+		if (!read->busy_jiffies)
+			read->busy_jiffies = jiffies ?: 1;
+		read->queued_jiffies = read->busy_jiffies;
+		tqp->reads_redispatch = true;
+		tbv_qp_schedule_timeout_delay_locked(tqp, 1, true);
+		requeued = true;
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (requeued)
+		atomic64_inc(&tqp->owner->data_read_req_send_busy);
+	return requeued;
+}
+
 static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 					 struct tbv_read_ctx *initial)
 {
@@ -5923,10 +6230,27 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 		if (!tqp->closing && tqp->state != IB_QPS_ERR &&
 		    tqp->reads_inflight < limit) {
 			list_for_each_entry(pos, &tqp->pending_reads, node) {
-				if (pos->dispatched || pos->ready)
+				if (pos->ready)
 					continue;
+				/*
+				 * A request that waits for a TX frame, being
+				 * sent now by another caller: the later ones
+				 * wait for it, as for the sends held ahead
+				 * of them.
+				 */
+				if (pos->dispatched) {
+					if (pos->busy_jiffies)
+						break;
+					continue;
+				}
+				if (tbv_qp_held_send_before_locked(tqp,
+								   pos->psn))
+					break;
 				pos->dispatched = true;
 				tqp->reads_inflight++;
+				/* Armed again as the request leaves. */
+				if (pos->busy_jiffies)
+					pos->queued_jiffies = 0;
 				tbv_read_ctx_get(pos);
 				read = pos;
 				break;
@@ -5962,14 +6286,25 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 
 		tbv_read_ctx_get(read);
 		atomic64_inc(&tqp->owner->data_wr_path_send);
-		ret = tbv_path_send(path, frame, len, 0, tbv_read_tx_done,
-				    read);
+		if (tbv_dev_force_tx_busy())
+			ret = -ENOMEM;
+		else
+			ret = tbv_path_send(path, frame, len, 0,
+					    tbv_read_tx_done, read);
 		tbv_release_path_refs(&path, 1);
 		if (ret) {
 			tbv_read_ctx_put(read);
+			if (tbv_qp_requeue_busy_read(tqp, read, ret)) {
+				tbv_read_ctx_put(read);
+				break;
+			}
 			atomic64_inc(&tqp->owner->data_wr_path_send_error);
 			goto err_read;
 		}
+		spin_lock_irqsave(&tqp->lock, flags);
+		read->busy_jiffies = 0;
+		tbv_qp_kick_held_sends_locked(tqp);
+		spin_unlock_irqrestore(&tqp->lock, flags);
 		tbv_read_ctx_put(read);
 		continue;
 
@@ -5985,6 +6320,14 @@ err_read:
 		}
 		tbv_read_ctx_put(read);
 		break;
+	}
+	/* A READ that waited for a frame may have left the queue failing. */
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&tqp->lock, flags);
+		tbv_qp_kick_held_sends_locked(tqp);
+		spin_unlock_irqrestore(&tqp->lock, flags);
 	}
 	return initial_ret;
 }
@@ -6280,11 +6623,13 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE] = {};
 	struct tbv_send_ctx *ctx;
+	unsigned long flags;
 	u32 total_len = 0;
 	int nsegs = 0;
 	bool credit_consumed = false;
 	u32 credit_gen = 0;
 	bool recv_credit_required;
+	bool held;
 	bool is_send = wr->opcode == IB_WR_SEND ||
 		       wr->opcode == IB_WR_SEND_WITH_IMM;
 	bool send_with_imm = wr->opcode == IB_WR_SEND_WITH_IMM;
@@ -6391,6 +6736,7 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	ctx->wc_opcode = is_write ? IB_WC_RDMA_WRITE : IB_WC_SEND;
 	INIT_LIST_HEAD(&ctx->node);
 	INIT_LIST_HEAD(&ctx->retry_node);
+	INIT_LIST_HEAD(&ctx->hold_node);
 	atomic_set(&ctx->tx_pending, 0);
 	ctx->total_len = total_len;
 	ctx->nsegs = nsegs;
@@ -6420,11 +6766,29 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		goto err_put_ctx;
 	ctx->sq_counted = true;
 
+	/*
+	 * The post's own reference, taken before the send is queued: a flush
+	 * may take the queue's reference as soon as tqp->lock drops. One hold
+	 * of the lock numbers, queues and holds the send, so the queue stays
+	 * in PSN order and a send is held only while it is queued.
+	 */
 	INIT_LIST_HEAD(&ctx->sqe.node);
-	ret = tbv_qp_queue_send(tqp, ctx);
-	if (ret)
-		goto err_put_ctx;
 	tbv_send_ctx_get(ctx);
+	spin_lock_irqsave(&tqp->lock, flags);
+	ret = tbv_qp_queue_send_locked(tqp, ctx);
+	held = !ret && tbv_qp_hold_send_locked(tqp, ctx);
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (ret) {
+		/* Not queued: the post's own reference goes, then the rest. */
+		tbv_send_ctx_put(ctx);
+		goto err_put_ctx;
+	}
+	if (held) {
+		atomic64_inc(&tqp->owner->data_wr_held_for_read);
+		atomic64_inc(&tqp->owner->data_tx_accepted);
+		tbv_send_ctx_put(ctx);
+		return 0;
+	}
 	ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
 	if (ret) {
 		switch (tbv_qp_unpost_send(tqp, ctx)) {

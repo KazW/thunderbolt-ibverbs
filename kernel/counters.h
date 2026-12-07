@@ -37,6 +37,9 @@
 	C(data_wr_copy_error) \
 	C(data_wr_path_send) \
 	C(data_wr_path_send_error) \
+	C(data_read_req_send_busy) \
+	C(data_wr_held_for_read) \
+	C(data_wr_held_send_busy) \
 	C(data_wr_retransmit) \
 	C(data_wr_rnr_retransmit) \
 	C(data_wr_retry_enqueue_error) \
