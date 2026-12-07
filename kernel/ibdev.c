@@ -338,8 +338,8 @@ struct tbv_qp {
 	 * rail for the same peer so multi-QP workloads can use all cables
 	 * while preserving per-QP FIFO ordering. The binding changes only
 	 * on INIT->RTR, to a link to the destination host (tbv_modify_qp()),
-	 * and when a link of another device goes away, after the QP is in
-	 * ERR (tbv_ibdev_release_rail_qps()).
+	 * and when a link of another device goes away: to another link to the
+	 * same host, or after the QP is in ERR (tbv_ibdev_release_rail_qps()).
 	 */
 	struct tbv_rail *rail;
 	spinlock_t lock;
@@ -576,7 +576,8 @@ static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 						       struct tbv_path **paths,
 						       u32 max_paths);
 static u32 tbv_get_qp_cancel_paths(struct tbv_qp *tqp,
-				   struct tbv_path ***pathsp);
+				   struct tbv_path ***pathsp,
+				   struct tbv_path **own);
 static void tbv_put_qp_cancel_paths(struct tbv_path **paths, u32 count);
 static void tbv_release_path_refs(struct tbv_path **paths, u32 path_count);
 static int tbv_send_ack(struct tbv_qp *tqp, u32 dest_qp, u32 src_qp,
@@ -1616,10 +1617,11 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 {
 	struct tbv_qp *tqp;
 	struct tbv_path **paths;
+	struct tbv_path *own;
 	u32 path_count = 0;
 	u32 i;
 
-	if (!send || !send->tqp || !send->tqp->rail)
+	if (!send || !send->tqp || !READ_ONCE(send->tqp->rail))
 		return;
 	if (tbv_dmabuf_verbs_enabled()) {
 		tbv_dmabuf_cancel(send);
@@ -1632,10 +1634,13 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 	 * host, when its QP's own link was down (see
 	 * tbv_select_native_data_path_for_qp_locked()).
 	 */
-	path_count = tbv_get_qp_cancel_paths(tqp, &paths);
+	path_count = tbv_get_qp_cancel_paths(tqp, &paths, &own);
 	if (!paths) {
 		/* None holds frames, or no memory: the QP's own rail. */
-		tbv_path_cancel_data_owner_ctx(&tqp->rail->path, send);
+		if (own) {
+			tbv_path_cancel_data_owner_ctx(own, send);
+			tbv_release_path_refs(&own, 1);
+		}
 		return;
 	}
 
@@ -1648,17 +1653,21 @@ static void tbv_cancel_read_ctx_packets(struct tbv_read_ctx *read)
 {
 	struct tbv_path **paths;
 	struct tbv_qp *tqp;
+	struct tbv_path *own;
 	u32 path_count;
 	u32 i;
 
-	if (!read || !read->tqp || !read->tqp->rail)
+	if (!read || !read->tqp || !READ_ONCE(read->tqp->rail))
 		return;
 	tqp = read->tqp;
 	/* The request may have left on another link to the host. */
-	path_count = tbv_get_qp_cancel_paths(tqp, &paths);
+	path_count = tbv_get_qp_cancel_paths(tqp, &paths, &own);
 	if (!paths) {
-		tbv_path_cancel_data_done_ctx(&tqp->rail->path,
-					      tbv_read_tx_done, read);
+		if (own) {
+			tbv_path_cancel_data_done_ctx(own, tbv_read_tx_done,
+						      read);
+			tbv_release_path_refs(&own, 1);
+		}
 		return;
 	}
 	for (i = 0; i < path_count; i++)
@@ -2040,11 +2049,12 @@ static void tbv_refresh_host_info(struct tbv_state *state)
  * binding they were created with).
  */
 static bool tbv_qp_routes_by_dest(const struct tbv_qp *tqp,
+				  const struct tbv_ibdev *dev,
 				  const struct rdma_ah_attr *ah)
 {
 	return tqp->type != IB_QPT_GSI &&
 	       (rdma_ah_get_ah_flags(ah) & IB_AH_GRH) &&
-	       tqp->rail && tqp->rail->peer && tqp->rail->peer->xd;
+	       dev->rail && dev->rail->peer && dev->rail->peer->xd;
 }
 
 /*
@@ -2131,9 +2141,46 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 }
 
 /*
+ * Another link to the host @rail leads to, for a QP bound to @rail, which
+ * is going away: a referenced, counted rail of the link picked as for a
+ * new binding, or NULL. Not with DMA-BUF verbs (a transfer runs on the
+ * bound rail itself).
+ */
+static struct tbv_rail *
+tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
+			   struct tbv_rail *rail, bool *counted)
+{
+	struct tbv_peer *home = dev->rail ? dev->rail->peer : rail->peer;
+	struct tbv_peer *peer;
+
+	lockdep_assert_held(&tqp->owner->lock);
+
+	*counted = false;
+	if (tbv_dmabuf_verbs_enabled() ||
+	    tqp->type == IB_QPT_GSI || !rail->peer ||
+	    !rail->peer->remote_host_known ||
+	    READ_ONCE(tqp->state) == IB_QPS_ERR)
+		return NULL;
+	peer = tbv_pick_peer_for_host_locked(tqp->owner,
+					     rail->peer->remote_host_id, home,
+					     rail, tqp->rail_binding_counted);
+	if (!peer)
+		return NULL;
+	return tbv_select_peer_rail_locked(peer, counted);
+}
+
+/*
  * Moves a QP routed to another device's link off @rail, which is going
- * away: to ERR, and bound back to its own device's rail. A QP whose own
- * device is going away too keeps the binding; its destroy drops it.
+ * away. While another link to the same host is up, the QP binds to it and
+ * keeps running: it stripes over all of that host's links
+ * (tbv_collect_qp_paths_locked()) and sends again what @rail lost. Such a
+ * QP's data and cancel paths follow tqp->rail only under state->lock, which
+ * the swap holds, so the old binding is dropped at once (the lockless
+ * readers are DMA-BUF QPs, which are not moved this way). Without another
+ * link (or for a DMA-BUF QP, tbv_qp_sibling_rail_locked()) the QP goes to
+ * ERR and binds back to its
+ * own device's rail. A QP whose own device is going away too keeps the
+ * binding; its destroy drops it.
  */
 static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 					struct tbv_rail *rail)
@@ -2142,8 +2189,36 @@ static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 					     struct tbv_ibdev, base);
 	struct tbv_state *state = tqp->owner;
 	struct tbv_rail *home;
+	struct tbv_rail *next = NULL;
+	u32 next_peer_id = 0, next_rail_id = 0;
+	bool next_counted = false;
 	bool counted = false;
 	bool moved = false;
+
+	mutex_lock(&tqp->post_lock);
+	mutex_lock(&state->lock);
+	home = dev->rail;
+	if (tqp->rail == rail && home && home != rail && !home->removing)
+		next = tbv_qp_sibling_rail_locked(tqp, dev, rail,
+						  &next_counted);
+	if (next) {
+		next_peer_id = next->peer->peer_id;
+		next_rail_id = next->rail_id;
+		counted = tqp->rail_binding_counted;
+		WRITE_ONCE(tqp->rail, next);
+		tqp->rail_binding_counted = next_counted;
+	}
+	mutex_unlock(&state->lock);
+	mutex_unlock(&tqp->post_lock);
+	if (next) {
+		pr_info("qp %u: its link (peer %u rail %u) is going away; QP moved to peer %u rail %u\n",
+			tqp->base.qp_num, rail->peer->peer_id, rail->rail_id,
+			next_peer_id, next_rail_id);
+		tbv_rail_release_binding(rail, counted);
+		/* What it had queued on @rail goes again on the new links. */
+		tbv_qp_schedule_timeout_now(tqp);
+		return;
+	}
 
 	tbv_qp_mark_error(tqp);
 
@@ -2321,29 +2396,32 @@ static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 }
 
 /*
- * Every path the QP's frames may sit on, ready or not, that holds TX
- * frames. Cancellation must reach a rail that has left data selection
- * (quarantined, or its remote end gone): the frames queued or in flight
- * there hold the QP's references until they are canceled, and a destroy
- * would time out. Returns referenced paths in *@pathsp, an array to free
- * with tbv_put_qp_cancel_paths(); sized by the busy rails, not by the cap
- * on data paths.
+ * The paths that may hold @tqp's frames, referenced. With none, or no
+ * memory, *@pathsp is NULL and *@own the QP's own rail's path, referenced
+ * under the lock that rebinding takes (tbv_qp_release_foreign_rail()).
  */
 static u32 tbv_get_qp_cancel_paths(struct tbv_qp *tqp,
-				   struct tbv_path ***pathsp)
+				   struct tbv_path ***pathsp,
+				   struct tbv_path **own)
 {
 	struct tbv_path **paths = NULL;
 	u32 count;
 
 	*pathsp = NULL;
+	*own = NULL;
 	mutex_lock(&tqp->owner->lock);
 	count = tbv_collect_qp_paths_locked(tqp, NULL, U32_MAX, true);
 	if (count)
 		paths = kcalloc(count, sizeof(*paths), GFP_KERNEL);
-	if (paths)
+	if (paths) {
 		count = tbv_collect_qp_paths_locked(tqp, paths, count, true);
-	else
+	} else {
 		count = 0;
+		if (tqp->rail) {
+			refcount_inc(&tqp->rail->refcnt);
+			*own = &tqp->rail->path;
+		}
+	}
 	mutex_unlock(&tqp->owner->lock);
 	*pathsp = paths;
 	return count;
@@ -3368,7 +3446,7 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	route = (attr_mask & IB_QP_AV) && (attr_mask & IB_QP_STATE) &&
 		attr->qp_state == IB_QPS_RTR &&
 		READ_ONCE(tqp->state) == IB_QPS_INIT &&
-		tbv_qp_routes_by_dest(tqp, &attr->ah_attr);
+		tbv_qp_routes_by_dest(tqp, dev, &attr->ah_attr);
 	if (route) {
 		bool local = tbv_qp_prepare_dest(dev, &attr->ah_attr);
 

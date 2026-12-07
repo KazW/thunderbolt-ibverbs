@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="tbv-smoke-") as directory:
             *(str(ROOT / source) for source in sources), "-o", binary,
         ], check=True)
         subprocess.run([binary], check=True)
-for name in ("source-layout", "provider-patches", "verbs-control-state", "verbs-control-lifetime",
+for name in ("rail-sibling", "source-layout", "provider-patches", "verbs-control-state", "verbs-control-lifetime",
              "verbs-dma-wait", "verbs-post", "verbs-rx-state", "host-credit-peek", "bench-helpers", "profiling", "framework-desktop", "rx-error-recovery",
              "native-build-backpressure", "verbs-dmabuf-cancel"):
     subprocess.run([sys.executable, str(ROOT / f"tools/ci/{name}-smoke.py")], check=True)
