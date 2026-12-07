@@ -148,6 +148,11 @@ void tbv_route_links_changed(struct tbv_state *state);
  * relay credit returns before the caller waits for its references.
  */
 void tbv_route_rail_down(struct tbv_state *state, struct tbv_rail *rail);
+/*
+ * Whether @rail may carry routed frames now: data-ready, MULTIHOP, and the
+ * neighbour's ROUTE frames arrive on it. Caller holds state->lock.
+ */
+bool tbv_route_rail_heard_locked(const struct tbv_rail *rail);
 /* A ROUTE frame arrived on @path (RX completion context). */
 void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 		      const struct tbv_native_data_header *hdr,

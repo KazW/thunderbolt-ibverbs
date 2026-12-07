@@ -2667,8 +2667,7 @@ static bool tbv_peer_multihop_locked(const struct tbv_peer *peer)
 	const struct tbv_rail *rail;
 
 	list_for_each_entry(rail, &peer->rails, node)
-		if (tbv_rail_data_ready(rail) && !rail->removing &&
-		    READ_ONCE(rail->path.multihop))
+		if (tbv_route_rail_heard_locked(rail))
 			return true;
 	return false;
 }
@@ -3046,13 +3045,16 @@ void tbv_ibdev_check_routed_qps(struct tbv_state *state)
 
 /*
  * @any: every rail that holds TX frames, ready or not, as for
- * cancellation; otherwise only the rails data may use now. With @paths
- * NULL (@any only) counts them and takes no reference.
+ * cancellation; otherwise only the rails data may use now, and for a
+ * @routed QP only those that carry routes now
+ * (tbv_route_rail_heard_locked(): MULTIHOP, and the neighbour's ROUTE
+ * frames arrive on it). With @paths NULL (@any only) counts them and
+ * takes no reference.
  */
 static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
 					      struct tbv_path **paths,
 					      u32 count, u32 max_paths,
-					      bool any)
+					      bool any, bool routed)
 {
 	struct tbv_rail *rail;
 
@@ -3075,7 +3077,8 @@ static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
 			}
 			if (!refcount_inc_not_zero(&rail->refcnt))
 				continue;
-		} else if (!tbv_rail_get_data_ready_locked(rail)) {
+		} else if ((routed && !tbv_route_rail_heard_locked(rail)) ||
+			   !tbv_rail_get_data_ready_locked(rail)) {
 			continue;
 		}
 		paths[count++] = &rail->path;
@@ -3141,6 +3144,7 @@ static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
 				       struct tbv_path **paths, u32 max_paths,
 				       bool any)
 {
+	bool routed = READ_ONCE(tqp->route_dst);
 	struct tbv_peer *peer;
 	struct tbv_peer *pos;
 	u32 count;
@@ -3154,7 +3158,7 @@ static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
 		return 0;
 
 	count = tbv_collect_peer_data_paths_locked(peer, paths, 0, max_paths,
-						   any);
+						   any, routed);
 	if (!peer->remote_host_known)
 		return count;
 
@@ -3172,7 +3176,8 @@ static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
 		    !tbv_peer_same_nhi(pos, peer))
 			continue;
 		count = tbv_collect_peer_data_paths_locked(pos, paths, count,
-							   max_paths, any);
+							   max_paths, any,
+							   routed);
 	}
 	return count;
 }
@@ -3204,8 +3209,9 @@ static struct tbv_path *tbv_pick_least_loaded_path(struct tbv_path **paths,
 
 /*
  * The QP's own rail; when that is not ready (its remote end went away, it
- * is quarantined or being reset), the least loaded ready rail of the
- * host's links, as striped data uses them. Returns a referenced path.
+ * is quarantined or being reset), or for a routed QP does not carry routes
+ * now, the least loaded ready rail of the host's links, as striped data
+ * uses them. Returns a referenced path.
  */
 static struct tbv_path *
 tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
@@ -3216,7 +3222,9 @@ tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
 
 	lockdep_assert_held(&tqp->owner->lock);
 
-	if (tbv_rail_get_data_ready_locked(rail))
+	if ((!READ_ONCE(tqp->route_dst) ||
+	     (rail && tbv_route_rail_heard_locked(rail))) &&
+	    tbv_rail_get_data_ready_locked(rail))
 		return &rail->path;
 	if (!rail)
 		return NULL;

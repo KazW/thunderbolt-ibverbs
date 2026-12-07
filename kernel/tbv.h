@@ -195,8 +195,12 @@ struct tbv_path {
 	 * TBV_NATIVE_WIRE_CAP_MULTIHOP, so routed and ROUTE frames may go
 	 * out here. relay_queued: frames relayed out here that have not left
 	 * yet. The other relay_* fields are the stall watchdog's.
+	 * route_heard: jiffies of the last ROUTE frame received here (0:
+	 * none); routes use the rail only while it is recent, so a link that
+	 * carries traffic one way only is left out.
 	 */
 	bool multihop;
+	unsigned long route_heard;
 	atomic_t relay_queued;
 	s64 relay_progress_mark;
 	u32 relay_stall_ticks;

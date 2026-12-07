@@ -64,10 +64,23 @@ static u32 tbv_route_link_lanes(u32 width)
 	return 1;
 }
 
-static bool tbv_route_rail_usable_locked(struct tbv_rail *rail)
+static bool tbv_route_rail_usable_locked(const struct tbv_rail *rail)
 {
 	return tbv_rail_data_ready(rail) && !rail->removing &&
 	       READ_ONCE(rail->path.multihop);
+}
+
+/*
+ * Usable, and the neighbour's ROUTE frames arrive on it: traffic flows both
+ * ways. The neighbour sends them on every usable rail, so each rail of a
+ * link is heard on its own.
+ */
+bool tbv_route_rail_heard_locked(const struct tbv_rail *rail)
+{
+	unsigned long heard = READ_ONCE(rail->path.route_heard);
+
+	return tbv_route_rail_usable_locked(rail) && heard &&
+	       time_before(jiffies, heard + msecs_to_jiffies(TBV_ROUTE_HOLD_MS));
 }
 
 static bool tbv_route_peer_is_self_locked(const struct tbv_peer *peer)
@@ -100,7 +113,7 @@ static u32 tbv_route_link_bw_locked(struct tbv_state *state, const u8 host[16])
 		if (!tbv_route_peer_to_locked(peer, host))
 			continue;
 		list_for_each_entry(rail, &peer->rails, node) {
-			if (!tbv_route_rail_usable_locked(rail))
+			if (!tbv_route_rail_heard_locked(rail))
 				continue;
 			bw += (u64)max_t(u32, rail->link_speed, 1) * 1000 *
 			      tbv_route_link_lanes(rail->link_width);
@@ -220,7 +233,7 @@ static struct tbv_fib *tbv_route_fib_build_locked(struct tbv_route_state *rs)
 			list_for_each_entry(rail, &peer->rails, node) {
 				if (fe->npaths == TBV_FIB_MAX_PATHS)
 					break;
-				if (!tbv_route_rail_usable_locked(rail))
+				if (!tbv_route_rail_heard_locked(rail))
 					continue;
 				refcount_inc(&rail->refcnt);
 				fe->paths[fe->npaths++] = &rail->path;
@@ -332,9 +345,28 @@ static bool tbv_route_fib_update_locked(struct tbv_route_state *rs)
 	return true;
 }
 
+/* Whether any link to neighbour @host is still there (not being removed). */
+static bool tbv_route_has_link_locked(struct tbv_state *state,
+				      const u8 host[16])
+{
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+
+	list_for_each_entry(peer, &state->peers, node) {
+		if (!tbv_route_peer_to_locked(peer, host))
+			continue;
+		list_for_each_entry(rail, &peer->rails, node)
+			if (!rail->removing)
+				return true;
+	}
+	return false;
+}
+
 /*
- * Drops RIB entries that expired or whose neighbour has no usable link
- * left. Returns whether any went.
+ * Drops RIB entries that expired, or whose neighbour has no link left at
+ * all. A link that is only silent for now (not heard, not ready, being
+ * reset) keeps them until their hold time ends: the FIB leaves its rails
+ * out meanwhile. Returns whether any went.
  */
 static bool tbv_route_expire_locked(struct tbv_route_state *rs)
 {
@@ -344,7 +376,7 @@ static bool tbv_route_expire_locked(struct tbv_route_state *rs)
 
 	list_for_each_entry_safe(e, tmp, &rs->rib, node) {
 		if (time_after(jiffies, e->expires) ||
-		    !tbv_route_link_bw_locked(rs->state, e->via)) {
+		    !tbv_route_has_link_locked(rs->state, e->via)) {
 			tbv_route_entry_del(e);
 			changed = true;
 		}
@@ -499,6 +531,7 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 		kfree(it);
 		return;
 	}
+	WRITE_ONCE(path->route_heard, jiffies ?: 1);
 	/* Set under state->lock when the link negotiated; checked again. */
 	memcpy(it->from, peer->remote_host_id, 16);
 
@@ -608,13 +641,19 @@ static void tbv_route_adv_work(struct work_struct *work)
 	fib_changed = tbv_route_fib_update_locked(rs) || fib_changed;
 
 	/*
-	 * One usable rail per cable to every neighbour host. state->lock is
-	 * held across the sends: tbv_path_send() only queues a control frame,
-	 * and the rail cannot go away under it.
+	 * Every usable rail to every neighbour host carries ROUTE frames, so
+	 * the neighbour hears each rail on its own (route_heard) and one rail
+	 * that resets or goes one-way leaves the others in use. The full set
+	 * goes on one rail per peer, preferring one heard here; the other
+	 * rails carry only this host's own advertisement, which is enough to
+	 * be heard: per round at most TBV_ROUTE_ADV_MAX_FRAMES plus one frame
+	 * per further rail. state->lock is held across the sends:
+	 * tbv_path_send() only queues a control frame, and the rail cannot go
+	 * away under it.
 	 */
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
-		struct tbv_path *path = NULL;
+		struct tbv_path *full = NULL;
 		u32 n;
 		u32 i;
 
@@ -622,22 +661,31 @@ static void tbv_route_adv_work(struct work_struct *work)
 		    tbv_route_peer_is_self_locked(peer))
 			continue;
 		list_for_each_entry(rail, &peer->rails, node) {
-			if (tbv_route_rail_usable_locked(rail)) {
-				path = &rail->path;
-				break;
-			}
+			if (!tbv_route_rail_usable_locked(rail))
+				continue;
+			if (!full || (tbv_route_rail_heard_locked(rail) &&
+				      !tbv_route_rail_heard_locked(full->rail)))
+				full = &rail->path;
 		}
-		if (!path)
+		if (!full)
 			continue;
 		n = tbv_route_build_advs_locked(rs, peer->remote_host_id, self,
 						frames, lens,
 						TBV_ROUTE_ADV_MAX_FRAMES);
-		for (i = 0; i < n; i++) {
-			if (tbv_path_send(path, frames[i], lens[i],
-					  TBV_PATH_SEND_CONTROL, NULL, NULL))
-				atomic64_inc(&rs->adv_tx_error);
-			else
-				atomic64_inc(&rs->adv_tx);
+		list_for_each_entry(rail, &peer->rails, node) {
+			struct tbv_path *path = &rail->path;
+
+			if (!tbv_route_rail_usable_locked(rail))
+				continue;
+			/* frames[0] is this host's own advertisement. */
+			for (i = 0; i < (path == full ? n : min(n, 1u)); i++) {
+				if (tbv_path_send(path, frames[i], lens[i],
+						  TBV_PATH_SEND_CONTROL, NULL,
+						  NULL))
+					atomic64_inc(&rs->adv_tx_error);
+				else
+					atomic64_inc(&rs->adv_tx);
+			}
 		}
 	}
 	mutex_unlock(&state->lock);
