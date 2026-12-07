@@ -567,8 +567,24 @@ struct tbv_read_ctx {
 	bool dispatched;
 	bool sq_counted;
 	bool retry_sent;
-	/* Dispatches again after a path reset lost the request. */
-	u8 reset_retries;
+	/*
+	 * Request frames handed to a path whose TX completion has not run
+	 * yet; a timed-out request is sent again only once this is zero, so
+	 * this end never has two copies of it in flight. Under tqp->lock.
+	 */
+	u8 tx_pending;
+	/*
+	 * Times the request was sent again, after a requester timeout or a
+	 * path reset that lost it; the QP's retry count bounds them.
+	 */
+	u8 retries;
+	/*
+	 * Requester timeouts that expired while the request waited for a TX
+	 * frame (busy_jiffies): nothing was lost, so they are no
+	 * retransmits, but they and @retries together stay within the retry
+	 * count.
+	 */
+	u8 busy_expiries;
 	struct list_head resp_frags;
 	struct tbv_read_segment segs[TBV_IBDEV_MAX_SGE];
 };
@@ -584,10 +600,25 @@ struct tbv_read_resp_ctx {
 	void *data;
 	u32 data_len;
 	unsigned long queued_jiffies;
+	/*
+	 * When the responder took the request. The response is held for the
+	 * requester's whole retry budget from here (ACK timeout x
+	 * (retry_cnt + 1)), so a request the requester sends again within it
+	 * finds the response; after TBV_READ_RESP_MAX_RETRIES unprompted
+	 * resends it waits for such a request instead of sending again.
+	 */
+	unsigned long held_jiffies;
 	u8 retries;
 	bool response_sent;
 	bool retrying;
 	bool closing;
+	/*
+	 * The requester sent the request again (its timeout expired with
+	 * the response not complete): the next resend answers it and does
+	 * not count against TBV_READ_RESP_MAX_RETRIES, as the requester's
+	 * retry count bounds those.
+	 */
+	bool rerequested;
 	struct tbv_native_data_header req;
 };
 
@@ -1661,21 +1692,9 @@ static void tbv_qp_queue_read_resp(struct tbv_qp *tqp,
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	ctx->queued_jiffies = 0;
+	ctx->held_jiffies = jiffies ?: 1;
 	tbv_read_resp_ctx_get(ctx);
 	list_add_tail(&ctx->node, &tqp->pending_read_resps);
-	spin_unlock_irqrestore(&tqp->lock, flags);
-}
-
-static void tbv_qp_arm_read_timeout(struct tbv_qp *tqp,
-				    struct tbv_read_ctx *read)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&tqp->lock, flags);
-	if (!list_empty(&read->node) && !read->queued_jiffies) {
-		read->queued_jiffies = jiffies;
-		tbv_qp_schedule_timeout_locked(tqp);
-	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
@@ -2068,6 +2087,14 @@ static struct tbv_read_resp_ctx *tbv_qp_take_read_resp(struct tbv_qp *tqp,
 	return found;
 }
 
+/*
+ * A READ request arrived again for @psn, which this responder has already
+ * taken: the requester's timeout expired before the response was complete.
+ * If the response is still held (no READ_ACK OK yet), send it again now;
+ * the requester takes each byte once, by PSN and fragment offset. If it is
+ * not held, the requester already acknowledged it and the request is a
+ * stale copy: nothing to do.
+ */
 static bool tbv_qp_retry_read_resp(struct tbv_qp *tqp, u32 psn)
 {
 	struct tbv_read_resp_ctx *ctx;
@@ -2084,6 +2111,7 @@ static bool tbv_qp_retry_read_resp(struct tbv_qp *tqp, u32 psn)
 				tbv_qp_tx_timeout_jiffies_locked(tqp));
 			ctx->queued_jiffies = timeout ?
 					      jiffies - timeout : 1;
+			ctx->rerequested = true;
 			tbv_qp_schedule_timeout_now_locked(tqp);
 			found = true;
 		}
@@ -4327,10 +4355,11 @@ static bool tbv_read_complete(struct tbv_read_ctx *read, int status)
 }
 
 /*
- * Whether the QP sends again what a path reset lost (-ENETRESET), over the
- * rails that are ready and within its retry count: the ACK timer
- * retransmits a send, and a READ request is dispatched again. Without an
- * ACK timeout nothing would, and the frame fails as canceled.
+ * Whether the QP sends again what a path reset lost (-ENETRESET) or what
+ * its requester timeout found unanswered, over the rails that are ready
+ * and within its retry count: the ACK timer retransmits a send, and a READ
+ * request is dispatched again. Without an ACK timeout nothing would, and
+ * the frame fails as canceled.
  */
 static bool tbv_qp_resends_after_reset_locked(struct tbv_qp *tqp)
 {
@@ -4341,57 +4370,84 @@ static bool tbv_qp_resends_after_reset_locked(struct tbv_qp *tqp)
 }
 
 /*
- * A path reset lost @read's request: dispatch it again from timeout_work,
- * on a ready rail. Its requester timeout runs from now, so a request that
- * finds no rail times out. Returns 0, or the status @read fails with: the
- * retry count spent, or nothing to resend it.
+ * Send @read's request again: it goes back among the pending READs
+ * undispatched and timeout_work dispatches it on a ready rail, ahead of
+ * the READs posted after it. Its requester timeout runs from now. The
+ * responder answers a request it already took by sending the response
+ * again, and the requester takes each response byte once, so a copy of
+ * the request or of the response that was not lost after all is harmless.
+ * Caller checked the retry count and that no request frame is pending.
  */
-static int tbv_qp_redispatch_read(struct tbv_qp *tqp,
-				  struct tbv_read_ctx *read)
+static void tbv_qp_resend_read_locked(struct tbv_qp *tqp,
+				      struct tbv_read_ctx *read)
 {
-	unsigned long flags;
-	int ret = -ECANCELED;
+	lockdep_assert_held(&tqp->lock);
 
-	spin_lock_irqsave(&tqp->lock, flags);
-	if (!tbv_qp_resends_after_reset_locked(tqp) || !read->dispatched ||
-	    read->ready || list_empty(&read->node))
-		goto out;
-	ret = -ETIMEDOUT;
-	if (read->reset_retries >= tbv_qp_send_max_retries(tqp))
-		goto out;
-	read->reset_retries++;
-	read->dispatched = false;
-	if (tqp->reads_inflight)
-		tqp->reads_inflight--;
+	read->retries++;
+	if (read->dispatched) {
+		read->dispatched = false;
+		if (tqp->reads_inflight)
+			tqp->reads_inflight--;
+	}
 	read->queued_jiffies = jiffies;
+	/* A request still waiting for a TX frame starts its next wait now. */
+	read->busy_jiffies = 0;
 	tqp->reads_redispatch = true;
+}
+
+/*
+ * A request frame of @read finished leaving with @status. Called with
+ * tqp->lock held; the frame is no longer pending. Returns 0 when nothing
+ * fails @read here, or the status @read fails with.
+ *
+ * A copy whose READ has its response, is gone, or is already going
+ * again (the timeout put it back undispatched, or dispatched it again,
+ * while this frame was in a TX ring) changes nothing: its result is not
+ * the READ's. A path reset that lost the only copy (-ENETRESET)
+ * dispatches it again from timeout_work on a ready rail, within the
+ * retry count; failing that, the status is the retry count spent or
+ * nothing to resend it.
+ */
+static int tbv_read_tx_done_locked(struct tbv_qp *tqp,
+				   struct tbv_read_ctx *read, int status)
+{
+	lockdep_assert_held(&tqp->lock);
+
+	if (read->tx_pending)
+		read->tx_pending--;
+	if (read->ready || list_empty(&read->node) || !read->dispatched ||
+	    read->tx_pending)
+		return 0;
+	if (!status) {
+		if (!read->queued_jiffies) {
+			read->queued_jiffies = jiffies;
+			tbv_qp_schedule_timeout_locked(tqp);
+		}
+		return 0;
+	}
+	if (status != -ENETRESET)
+		return status;
+	if (!tbv_qp_resends_after_reset_locked(tqp))
+		return -ECANCELED;
+	if (read->retries >= tbv_qp_send_max_retries(tqp))
+		return -ETIMEDOUT;
+	tbv_qp_resend_read_locked(tqp, read);
 	tbv_qp_schedule_timeout_now_locked(tqp);
 	atomic64_inc(&tqp->owner->data_wr_reset_resend);
-	ret = 0;
-out:
-	spin_unlock_irqrestore(&tqp->lock, flags);
-	return ret;
+	return 0;
 }
 
 static void tbv_read_tx_done(void *ctx, int status)
 {
 	struct tbv_read_ctx *read = ctx;
 	struct tbv_qp *tqp = read->tqp;
+	unsigned long flags;
 
-	if (status == -ENETRESET) {
-		status = tbv_qp_redispatch_read(tqp, read);
-		if (!status) {
-			tbv_read_ctx_put(read);
-			return;
-		}
-	}
-	if (!status) {
-		tbv_qp_arm_read_timeout(tqp, read);
-		tbv_read_ctx_put(read);
-		return;
-	}
+	spin_lock_irqsave(&tqp->lock, flags);
+	status = tbv_read_tx_done_locked(tqp, read, status);
+	spin_unlock_irqrestore(&tqp->lock, flags);
 
-	if (tbv_qp_unqueue_read(tqp, read)) {
+	if (status && tbv_qp_unqueue_read(tqp, read)) {
 		tbv_read_complete(read, status);
 		tbv_read_ctx_put(read);
 	}
@@ -4514,6 +4570,8 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 {
 	struct tbv_send_ctx *send, *send_tmp;
 	struct tbv_read_ctx *read, *read_tmp;
+	u32 attempts;
+	bool busy;
 	unsigned long flags;
 	bool need_resched = false;
 
@@ -4625,6 +4683,44 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 		}
 		if (!tbv_qp_entry_expired(read->queued_jiffies, now, timeout))
 			continue;
+		/*
+		 * The request never left: it waits for a TX frame. That is
+		 * no loss, so it counts as no retransmit; the wait starts
+		 * again. Such expiries and the retries share the retry
+		 * count, so a READ lives at most (retry count + 1) timeouts,
+		 * the time the responder holds its response for.
+		 */
+		attempts = read->retries + read->busy_expiries;
+		busy = !read->dispatched && read->busy_jiffies;
+		if (busy && attempts < tbv_qp_send_max_retries(tqp)) {
+			read->busy_expiries++;
+			read->busy_jiffies = now ?: 1;
+			read->queued_jiffies = read->busy_jiffies;
+			atomic64_inc(&tqp->owner->data_read_req_busy_expired);
+			need_resched = true;
+			continue;
+		}
+		/*
+		 * No response, or one that stopped, within the timeout: the
+		 * request or the response was lost (a CRC drop, a link
+		 * that stopped). Send the request again, as RC does, up to
+		 * the retry count. A request frame still on its way out
+		 * spends the attempt without a second copy.
+		 */
+		if (!busy && attempts < tbv_qp_send_max_retries(tqp) &&
+		    tbv_qp_resends_after_reset_locked(tqp)) {
+			if (read->dispatched && read->tx_pending) {
+				read->retries++;
+				read->queued_jiffies = now;
+			} else {
+				tbv_qp_resend_read_locked(tqp, read);
+				atomic64_inc(&tqp->owner->data_read_req_retransmit);
+			}
+			need_resched = true;
+			continue;
+		}
+		if (attempts)
+			atomic64_inc(&tqp->owner->data_wr_retry_exhausted);
 		if (read->dispatched) {
 			read->dispatched = false;
 			if (tqp->reads_inflight)
@@ -4737,11 +4833,22 @@ static bool tbv_qp_timeout_reap_rx(struct tbv_qp *tqp, unsigned long now,
 	return need_resched;
 }
 
+/*
+ * Held READ responses: send again those whose resend interval @timeout
+ * expired, up to TBV_READ_RESP_MAX_RETRIES unprompted resends, and any the
+ * requester asked for again. A response stays held for @hold, the
+ * requester's whole retry budget, so a request sent again late in it is
+ * still answered; past that the requester has given up, and the response
+ * goes to @expire alone, with the QP left as it is. A closing or failed
+ * QP's responses go to @drop.
+ */
 static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 					   struct list_head *retry,
 					   struct list_head *drop,
+					   struct list_head *expire,
 					   unsigned long now,
-					   unsigned long timeout)
+					   unsigned long timeout,
+					   unsigned long hold)
 {
 	struct tbv_read_resp_ctx *ctx;
 	struct tbv_read_resp_ctx *tmp;
@@ -4758,11 +4865,22 @@ static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 			need_resched = true;
 			continue;
 		}
-		if (ctx->retries >= TBV_READ_RESP_MAX_RETRIES ||
-		    tqp->closing || tqp->state == IB_QPS_ERR) {
+		if (tqp->closing || tqp->state == IB_QPS_ERR) {
 			list_del_init(&ctx->node);
 			ctx->closing = true;
 			list_add_tail(&ctx->retry_node, drop);
+			continue;
+		}
+		if (!ctx->rerequested &&
+		    tbv_qp_entry_expired(ctx->held_jiffies, now, hold)) {
+			list_del_init(&ctx->node);
+			ctx->closing = true;
+			list_add_tail(&ctx->retry_node, expire);
+			continue;
+		}
+		if (ctx->retries >= TBV_READ_RESP_MAX_RETRIES &&
+		    !ctx->rerequested) {
+			need_resched = true;
 			continue;
 		}
 
@@ -4803,6 +4921,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 	LIST_HEAD(timed_out_reads);
 	LIST_HEAD(retry_read_resps);
 	LIST_HEAD(drop_read_resps);
+	LIST_HEAD(expired_read_resps);
 	unsigned long timeout;
 	unsigned long rx_timeout;
 	unsigned long read_resp_timeout;
@@ -4841,8 +4960,10 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 	} else {
 		need_resched |=
 			tbv_qp_timeout_reap_read_resps(tqp, &retry_read_resps,
-						       &drop_read_resps, now,
-						       read_resp_timeout);
+						       &drop_read_resps,
+						       &expired_read_resps,
+						       now, read_resp_timeout,
+						       rx_timeout);
 	}
 
 	while (!list_empty(&retry_sends)) {
@@ -4953,12 +5074,15 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		bool closing;
 		bool attempted = false;
 		bool was_sent = false;
+		bool rerequested;
 		int ret = 0;
 
 		list_del_init(&ctx->retry_node);
 		spin_lock_irqsave(&tqp->lock, flags);
 		closing = ctx->closing;
 		was_sent = ctx->response_sent;
+		rerequested = ctx->rerequested;
+		ctx->rerequested = false;
 		spin_unlock_irqrestore(&tqp->lock, flags);
 		if (!closing) {
 			attempted = true;
@@ -4977,7 +5101,8 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		spin_lock_irqsave(&tqp->lock, flags);
 		if (!ctx->closing) {
 			if (!ret) {
-				if (was_sent && ctx->retries < U8_MAX)
+				if (was_sent && !rerequested &&
+				    ctx->retries < U8_MAX)
 					ctx->retries++;
 				ctx->response_sent = true;
 				ctx->queued_jiffies = jiffies;
@@ -5010,6 +5135,16 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 	}
 	if (read_resp_dropped)
 		tbv_qp_mark_error_gen(tqp, gen);
+	while (!list_empty(&expired_read_resps)) {
+		struct tbv_read_resp_ctx *ctx =
+			list_first_entry(&expired_read_resps,
+					 struct tbv_read_resp_ctx,
+					 retry_node);
+
+		list_del_init(&ctx->retry_node);
+		atomic64_inc(&tqp->owner->data_read_resp_drop);
+		tbv_read_resp_ctx_put(ctx);
+	}
 
 	need_resched |= tbv_qp_timeout_reap_rx(tqp, now, rx_timeout);
 	need_resched |= tbv_qp_timeout_redispatch_reads(tqp);
@@ -6367,10 +6502,13 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 		if (!path) {
 			atomic64_inc(&tqp->owner->data_wr_no_path);
 			ret = -ENOTCONN;
-			goto err_read;
+			goto err_send;
 		}
 
 		tbv_read_ctx_get(read);
+		spin_lock_irqsave(&tqp->lock, flags);
+		read->tx_pending++;
+		spin_unlock_irqrestore(&tqp->lock, flags);
 		atomic64_inc(&tqp->owner->data_wr_path_send);
 		if (tbv_dev_force_tx_busy())
 			ret = -ENOMEM;
@@ -6379,13 +6517,16 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 					    tbv_read_tx_done, read);
 		tbv_release_path_refs(&path, 1);
 		if (ret) {
+			spin_lock_irqsave(&tqp->lock, flags);
+			read->tx_pending--;
+			spin_unlock_irqrestore(&tqp->lock, flags);
 			tbv_read_ctx_put(read);
 			if (tbv_qp_requeue_busy_read(tqp, read, ret)) {
 				tbv_read_ctx_put(read);
 				break;
 			}
 			atomic64_inc(&tqp->owner->data_wr_path_send_error);
-			goto err_read;
+			goto err_send;
 		}
 		spin_lock_irqsave(&tqp->lock, flags);
 		read->busy_jiffies = 0;
@@ -6394,6 +6535,28 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 		tbv_read_ctx_put(read);
 		continue;
 
+err_send:
+		/*
+		 * A request sent again (timeout or path reset) that finds no
+		 * ready rail, or whose send fails, goes back undispatched: the
+		 * timeout makes the next attempt, within the retry count,
+		 * once a rail may be back.
+		 */
+		spin_lock_irqsave(&tqp->lock, flags);
+		if (read->retries && read->dispatched && !read->ready &&
+		    !list_empty(&read->node)) {
+			read->dispatched = false;
+			if (tqp->reads_inflight)
+				tqp->reads_inflight--;
+			/* Not a wait for a frame: the timeout runs from now. */
+			read->busy_jiffies = 0;
+			read->queued_jiffies = jiffies;
+			tbv_qp_schedule_timeout_locked(tqp);
+			spin_unlock_irqrestore(&tqp->lock, flags);
+			tbv_read_ctx_put(read);
+			break;
+		}
+		spin_unlock_irqrestore(&tqp->lock, flags);
 err_read:
 		if (read == initial && tbv_qp_unpost_read(tqp, read)) {
 			tbv_read_ctx_put(read);
@@ -8400,6 +8563,7 @@ static void tbv_rx_buffer_read_req_locked(
 	lockdep_assert_held(&tqp->rx_lock);
 
 	if (delta < 0) {
+		atomic64_inc(&state->data_rx_read_req_duplicate);
 		tbv_qp_retry_read_resp(tqp, psn);
 		return;
 	}

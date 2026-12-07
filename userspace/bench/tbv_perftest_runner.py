@@ -103,6 +103,8 @@ IMPORTANT_COUNTERS = [
     "data_rx_read_ack_ok",
     "data_rx_read_ack_retry",
     "data_rx_read_ack_error",
+    "data_read_req_retransmit",
+    "data_rx_read_req_duplicate",
     "data_read_resp_retransmit",
     "data_read_resp_drop",
     "data_rx_read_resp_duplicate",

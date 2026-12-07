@@ -103,6 +103,9 @@
 	C(data_rx_read_ack_ok) \
 	C(data_rx_read_ack_retry) \
 	C(data_rx_read_ack_error) \
+	C(data_read_req_retransmit) \
+	C(data_read_req_busy_expired) \
+	C(data_rx_read_req_duplicate) \
 	C(data_read_resp_retransmit) \
 	C(data_read_resp_drop) \
 	C(data_rx_read_resp_duplicate) \
