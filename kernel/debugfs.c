@@ -10,6 +10,25 @@
 #include "verbs_internal.h"
 #include "verbs_control.h"
 
+/* Names of enum tbv_path_frame_type, by value. */
+static const char *const tbv_debugfs_frame_type_names[TBV_PATH_FRAME_TYPES] = {
+	"other", "send", "ack", "write", "write_imm", "recv_credit",
+	"send_imm", "read_req", "read_resp", "credit", "read_ack", "mad",
+	"route", "credit_sync", "credit_request", "raw",
+};
+
+static void tbv_debugfs_frame_types(struct seq_file *s, const char *what,
+				    const atomic64_t *counts)
+{
+	unsigned int i;
+
+	seq_printf(s, "    %s", what);
+	for (i = 0; i < TBV_PATH_FRAME_TYPES; i++)
+		seq_printf(s, " %s=%lld", tbv_debugfs_frame_type_names[i],
+			   atomic64_read(&counts[i]));
+	seq_putc(s, '\n');
+}
+
 static u32 tbv_debugfs_wire_path_flags(const struct tbv_path *path)
 {
 	u32 flags = 0;
@@ -184,6 +203,12 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   atomic64_read(&rail->path.credit_test_dropped),
 				   READ_ONCE(rail->path.rx_credit_total),
 				   READ_ONCE(rail->path.tx_credit_seen));
+			tbv_debugfs_frame_types(s, "control_tx_type",
+						rail->path.control_tx_type);
+			tbv_debugfs_frame_types(s, "rx_type",
+						rail->path.rx_type);
+			seq_printf(s, "    data_rx_unstamped=%lld\n",
+				   atomic64_read(&rail->path.data_rx_unstamped));
 			seq_printf(s,
 				   "    tx_pump data_queued=%u control_queued=%u reserved=%u inflight=%d frames=%u free=%u remote_credits=%u scheduling=%u raw_stream=%u raw_inflight=%u\n",
 				   rail->path.tx_data_queued,

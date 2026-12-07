@@ -1863,6 +1863,27 @@ static void tbv_path_tx_reap_other(struct tb_ring *ring,
 		frame->callback(ring, frame, false);
 }
 
+/* The type a frame's per-path counters count it as. */
+static unsigned int tbv_path_frame_type(const void *buf, u32 len)
+{
+	const u8 *p = buf;
+	u8 op;
+
+	BUILD_BUG_ON(TBV_NATIVE_DATA_OP_MAX >= TBV_PATH_FRAME_CREDIT_SYNC);
+	if (len < TBV_NATIVE_DATA_HDR_SIZE)
+		return TBV_PATH_FRAME_OTHER;
+	op = p[8];
+	if (op == TBV_NATIVE_DATA_OP_PATH_CREDIT) {
+		if (p[9] & TBV_NATIVE_DATA_F_CREDIT_REQUEST)
+			return TBV_PATH_FRAME_CREDIT_REQUEST;
+		if (p[9] & TBV_NATIVE_DATA_F_CREDIT_SYNC)
+			return TBV_PATH_FRAME_CREDIT_SYNC;
+	}
+	if (!op || op > TBV_NATIVE_DATA_OP_MAX)
+		return TBV_PATH_FRAME_OTHER;
+	return op;
+}
+
 /*
  * Checks a native data frame's path sequence number and returns how many
  * frames went missing on the path before it; their data credits must be
@@ -1894,6 +1915,30 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 	pr_warn_ratelimited("native RX lost %u frame(s) before path seq %u\n",
 			    lost, seq);
 	return lost;
+}
+
+/*
+ * The data credits a frame of a credit-taking opcode returns: its own and
+ * those of the frames lost before it. A sender that numbers its frames
+ * numbers every frame that took a credit, so one without a number was
+ * sent credit-free, as a control frame (a READ status response): it takes
+ * no sequence number and returns no credit. Returning one would give the
+ * sender a credit with no RX buffer behind it, and its zero sequence
+ * number would move the expected one, so the next frames would look lost
+ * or restart the sequence. Frames on a path without a peer (ring loop)
+ * are never numbered and each returns its credit.
+ */
+static u32 tbv_path_rx_take_credits(struct tbv_path *path, const void *buf)
+{
+	u16 v = tbv_wire_get_le16((const tbv_wire_u8 *)buf +
+				  TBV_NATIVE_DATA_PATH_SEQ_OFFSET);
+
+	if (!(v & TBV_NATIVE_DATA_PATH_SEQ_PRESENT) && path->rail &&
+	    path->rail->peer) {
+		atomic64_inc(&path->data_rx_unstamped);
+		return 0;
+	}
+	return 1 + tbv_path_rx_note_seq(path, buf);
 }
 
 static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
@@ -1978,6 +2023,8 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 		goto repost;
 	}
 	was_raw_payload = path->rx_raw_pending;
+	atomic64_inc(&path->rx_type[was_raw_payload ? TBV_PATH_FRAME_RAW :
+				    tbv_path_frame_type(f->buf, len)]);
 	if (len <= TBV_DATA_FRAME_SIZE && state) {
 		struct tbv_native_data_header hdr;
 		int ret;
@@ -1995,8 +2042,8 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 							hdr.opcode);
 
 					if (consumes)
-						return_rx_credits = 1 +
-							tbv_path_rx_note_seq(
+						return_rx_credits =
+							tbv_path_rx_take_credits(
 								path, f->buf);
 					/*
 					 * The credit goes back at repost, as
@@ -2055,17 +2102,17 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 						   TBV_NATIVE_DATA_F_RAW_STREAM))) {
 					atomic64_inc(&state->data_rx_bad_frame);
 				} else {
-					return_rx_credits = 1 +
-						tbv_path_rx_note_seq(path,
-								     f->buf);
+					return_rx_credits =
+						tbv_path_rx_take_credits(path,
+									 f->buf);
 					tbv_path_rx_start_raw(path, &hdr);
 				}
 			} else {
 				if (!ret &&
 				    tbv_native_data_consumes_rx_credit(hdr.opcode))
-					return_rx_credits = 1 +
-						tbv_path_rx_note_seq(path,
-								     f->buf);
+					return_rx_credits =
+						tbv_path_rx_take_credits(path,
+									 f->buf);
 				tbv_ibdev_rx_frame(state, path, f->buf, len);
 			}
 		}
@@ -2854,6 +2901,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 		bool charged_data_credit = false;
 		bool seq_assigned;
 		bool tx_control;
+		unsigned int tx_type;
 		u32 tx_len;
 		bool from_control_queue;
 		u32 old_start_credit_group_frames = 0;
@@ -2934,6 +2982,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 						&batch, struct tbv_data_frame,
 						node);
 					list_del_init(&f->node);
+					/* Credit-free frames go unnumbered (as below). */
 					seq_assigned = charged_data_credit &&
 						       f->len >=
 						       TBV_NATIVE_DATA_HDR_SIZE &&
@@ -3266,6 +3315,15 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 		memcpy(f->buf, packet->buf, packet->len);
 		if (packet->control)
 			tbv_path_stamp_credit_frame(path, f->buf, packet->len);
+		/*
+		 * Only a frame that took a data credit is numbered; one sent
+		 * credit-free (a READ status response) goes out unnumbered and
+		 * the receiver returns no credit for it
+		 * (tbv_path_rx_take_credits()). A receiver from before that
+		 * rule returns one, and takes the zero as a sequence number,
+		 * so both ends must run this build: mixed versions are not
+		 * tested.
+		 */
 		seq_assigned = charged_data_credit &&
 			       packet->len >= TBV_NATIVE_DATA_HDR_SIZE &&
 			       path->rail && path->rail->peer;
@@ -3290,13 +3348,16 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 
 		tx_len = packet->len;
 		tx_control = packet->control;
+		/* Before the frame goes: its completion may reuse it. */
+		tx_type = tx_control ? tbv_path_frame_type(f->buf, tx_len) : 0;
 		ret = path->ring_ops->tx(path->tx_ring, &f->frame);
 		if (!ret) {
 			if (state)
 				atomic64_inc(&state->data_tx_posted);
-			if (tx_control)
+			if (tx_control) {
 				atomic64_inc(&path->control_tx_posted);
-			else
+				atomic64_inc(&path->control_tx_type[tx_type]);
+			} else
 				atomic64_inc(&path->data_tx_posted);
 			atomic64_add(tx_len, &path->tx_bytes);
 			posted_any = true;

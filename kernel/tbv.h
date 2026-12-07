@@ -142,6 +142,20 @@ static inline int tbv_loopback_start(struct tbv_state *state) { return 0; }
 static inline void tbv_loopback_stop(struct tbv_state *state) {}
 #endif
 
+/*
+ * Frame types the per-path counters split frames by: the native data
+ * opcodes, with PATH_CREDIT split by kind, a headerless raw-stream chunk,
+ * and anything else.
+ */
+enum tbv_path_frame_type {
+	TBV_PATH_FRAME_OTHER = 0,
+	/* 1..TBV_NATIVE_DATA_OP_MAX: by opcode (PATH_CREDIT: a credit return) */
+	TBV_PATH_FRAME_CREDIT_SYNC = 13,
+	TBV_PATH_FRAME_CREDIT_REQUEST = 14,
+	TBV_PATH_FRAME_RAW = 15,
+	TBV_PATH_FRAME_TYPES = 16,
+};
+
 struct tbv_path {
 	enum tbv_path_state state;
 	struct tbv_path_config cfg;
@@ -297,6 +311,17 @@ struct tbv_path {
 	atomic64_t data_rx_repost_failed;
 	atomic64_t data_rx_lost;
 	atomic64_t data_rx_crc_error;
+	/*
+	 * Frames by type (tbv_path_frame_type()): control frames as they
+	 * enter the TX ring; every frame RX takes, before any check but those
+	 * of the descriptor and of a path reset. A type's loss on a link is its TX count
+	 * at one end less its RX count at the other. data_rx_unstamped: frames
+	 * of a credit-taking opcode that the sender sent credit-free (no path
+	 * sequence number), so they take no sequence and return no credit.
+	 */
+	atomic64_t control_tx_type[TBV_PATH_FRAME_TYPES];
+	atomic64_t rx_type[TBV_PATH_FRAME_TYPES];
+	atomic64_t data_rx_unstamped;
 	atomic64_t credit_sync_received;
 	atomic64_t credit_sync_adopted;
 	atomic64_t credit_requests_sent;
