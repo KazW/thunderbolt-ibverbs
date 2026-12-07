@@ -144,8 +144,10 @@ void tbv_route_debugfs_init(struct tbv_state *state);
 /* A rail became data-ready: advertise and rebuild the FIB soon. */
 void tbv_route_links_changed(struct tbv_state *state);
 /*
- * @rail is going away (rail->removing set): drop it from the FIB and from
- * relay credit returns before the caller waits for its references.
+ * @rail is going away (rail->removing set) or resets: drop it from the FIB
+ * and from relay credit returns before the caller waits for its
+ * references. Routes through its neighbour go only once no link to it is
+ * left, or by their hold time.
  */
 void tbv_route_rail_down(struct tbv_state *state, struct tbv_rail *rail);
 /*

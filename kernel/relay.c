@@ -31,6 +31,14 @@
  * watchdog also drops relayed frames that sit on an outgoing path that has
  * had no credit and no completion for TBV_RELAY_STALL_MS, so stale frames
  * do not tie up staging frames.
+ *
+ * A reset of an outgoing path (the remote rail went away or restarted,
+ * tbv_path_reset()) completes the relayed frames queued or in flight on it
+ * with -ENETRESET, counted in relay_tx_canceled: dropped like a full queue,
+ * with no credit to give back (their incoming credit was returned at RX,
+ * and the reset zeroes the path's own). The routes over the rail are
+ * withdrawn when the reset starts, so nothing is relayed onto it meanwhile,
+ * and RX on a resetting path drops what arrives.
  */
 
 #define pr_fmt(fmt) "thunderbolt_ibverbs: " fmt

@@ -834,6 +834,34 @@ int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
 	return -ENOENT;
 }
 
+/*
+ * A best route to @node_id in the RIB (@direct: to a neighbour itself),
+ * still within its hold time: the FIB leaves it out while no rail to its
+ * next hop is heard, as when the only one resets.
+ */
+static bool tbv_route_rib_holds_locked(struct tbv_route_state *rs,
+				       u16 node_id, bool direct)
+{
+	struct tbv_route_entry *e;
+
+	list_for_each_entry(e, &rs->rib, node) {
+		if (e->node_id != node_id ||
+		    (direct && (e->hops != 1 || memcmp(e->via, e->host, 16))))
+			continue;
+		if (tbv_route_is_best_locked(rs, e) &&
+		    !tbv_route_node_clash_locked(rs, e))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Whether a QP routed to @dst through neighbour @via keeps its route: the
+ * FIB has it, or the RIB still holds it. A rail reset leaves the RIB as it
+ * is, so routed QPs ride it out (their frames wait or go again by their
+ * retry rules); they move to ERR once the hold time ends with no route, or
+ * when the last link to the neighbour is removed.
+ */
 bool tbv_route_qp_reachable_locked(struct tbv_state *state, u16 dst, u16 via)
 {
 	struct tbv_route_state *rs = state->route;
@@ -842,12 +870,14 @@ bool tbv_route_qp_reachable_locked(struct tbv_state *state, u16 dst, u16 via)
 	lockdep_assert_held(&state->lock);
 	if (!rs)
 		return false;
-	if (!tbv_route_neighbour_locked(rs, via))
+	if (!tbv_route_neighbour_locked(rs, via) &&
+	    !tbv_route_rib_holds_locked(rs, via, true))
 		return false;
 	if (dst == rs->node_id || dst == via)
 		return true;
 	fib = rcu_dereference_protected(rs->fib, lockdep_is_held(&state->lock));
-	return tbv_route_fib_find(fib, dst) != NULL;
+	return tbv_route_fib_find(fib, dst) ||
+	       tbv_route_rib_holds_locked(rs, dst, false);
 }
 
 static void tbv_route_show_peer_path(struct seq_file *s,

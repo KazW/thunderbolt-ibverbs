@@ -866,7 +866,11 @@ const char *tbv_rail_reset_reason_name(u8 reason)
 /*
  * Marks @rail resetting and takes the reference reset_work drops. Data
  * selection and native control leave the rail at once (it is no longer
- * negotiated nor ready); reset_work resets the path.
+ * negotiated nor ready); reset_work resets the path. Multi-hop leaves it
+ * too: until its next HELLO the remote's MULTIHOP capability is unknown
+ * (a restarted remote may lack it), and until the new incarnation's ROUTE
+ * frames arrive the rail is not heard. tbv_native_control_queue_reset()
+ * withdraws the routes over it.
  */
 static bool tbv_native_control_start_reset_locked(
 	struct tbv_rail *rail, enum tbv_rail_reset_reason reason)
@@ -888,12 +892,26 @@ static bool tbv_native_control_start_reset_locked(
 	rail->native_negotiated = false;
 	rail->native_ready_sent = false;
 	rail->native_remote_ready = false;
+	WRITE_ONCE(path->multihop, false);
+	WRITE_ONCE(path->route_heard, 0);
 	refcount_inc(&rail->refcnt);
 	return true;
 }
 
+/*
+ * Called once the rail is marked resetting, without state->lock. The rail
+ * leaves the FIB now, not at the next advertisement round, so the relay
+ * stops picking it. The routes themselves stay for their hold time: the
+ * neighbour's other rails, heard on their own, keep carrying them, and
+ * routed QPs whose next hop has no heard rail left until the reset ends
+ * keep their route (tbv_route_qp_reachable_locked()) and move to ERR only
+ * if it expires. Relayed frames already queued on the path are dropped by
+ * the reset itself (tbv_path_reset() completes them with -ENETRESET); the
+ * endpoints' retransmit recovers them.
+ */
 static void tbv_native_control_queue_reset(struct tbv_rail *rail)
 {
+	tbv_route_rail_down(rail->peer->state, rail);
 	/* It stops rings and waits for their callbacks: not system_wq. */
 	if (!queue_work(system_long_wq, &rail->reset_work))
 		tbv_rail_put(rail);
