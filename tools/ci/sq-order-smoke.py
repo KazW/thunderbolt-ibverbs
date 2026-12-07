@@ -9,7 +9,8 @@ body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_release_sendq_counted_locked',
                          'tbv_qp_takes_posts_locked',
                          'tbv_qp_sq_add_locked', 'tbv_qp_sq_release',
                          'tbv_qp_sq_finish', 'tbv_qp_sq_cancel_locked',
-                         'tbv_qp_sq_discard_locked', 'tbv_qp_sq_cancel'))
+                         'tbv_qp_sq_discard_locked', 'tbv_qp_can_unpost_locked',
+                         'tbv_qp_unpost_read', 'tbv_qp_flush_reads'))
 shim = r'''
 #include <assert.h>
 #include <errno.h>
@@ -32,6 +33,14 @@ static void list_add_tail(struct list_head *n, struct list_head *h)
 { n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n; }
 static void list_del_init(struct list_head *n)
 { n->prev->next = n->next; n->next->prev = n->prev; INIT_LIST_HEAD(n); }
+static void list_splice_init(struct list_head *l, struct list_head *h)
+{
+	if (list_empty(l))
+		return;
+	l->next->prev = h->prev; h->prev->next = l->next;
+	l->prev->next = h; h->prev = l->prev;
+	INIT_LIST_HEAD(l);
+}
 #define list_first_entry_or_null(h, t, m) \
 	(list_empty(h) ? NULL : container_of((h)->next, t, m))
 #define list_for_each_entry(pos, h, m) \
@@ -62,6 +71,8 @@ struct tbv_qp {
 	enum ib_qp_state state;
 	u32 sendq_count;
 	u32 send_psn;
+	struct list_head pending_reads;
+	u32 reads_inflight;
 	struct list_head sq_order;
 	bool sq_releasing;
 	bool sq_flushing;
@@ -70,7 +81,15 @@ struct tbv_qp {
 	int errors_queued;
 };
 struct tbv_send_ctx { struct tbv_sq_entry sqe; int refs; bool sq_counted; };
-struct tbv_read_ctx { struct tbv_sq_entry sqe; int refs; bool sq_counted; };
+struct tbv_read_ctx {
+	struct list_head node;
+	struct tbv_sq_entry sqe;
+	int refs;
+	u32 psn;
+	bool sq_counted;
+	bool ready;
+	bool dispatched;
+};
 static void tbv_send_ctx_put(struct tbv_send_ctx *s) { assert(s->refs-- > 0); }
 static void tbv_read_ctx_put(struct tbv_read_ctx *r) { assert(r->refs-- > 0); }
 static void tbv_qp_queue_error_gen(struct tbv_qp *tqp, u32 gen)
@@ -118,11 +137,13 @@ static void reset(void)
 	qp = (struct tbv_qp){ .base.send_cq = &cq.base, .send_psn = 100,
 			      .state = IB_QPS_RTS };
 	INIT_LIST_HEAD(&qp.sq_order);
+	INIT_LIST_HEAD(&qp.pending_reads);
 	for (int i = 0; i < 8; i++) {
 		sends[i] = (struct tbv_send_ctx){ .refs = 1 };
 		reads[i] = (struct tbv_read_ctx){ .refs = 1 };
 		INIT_LIST_HEAD(&sends[i].sqe.node);
 		INIT_LIST_HEAD(&reads[i].sqe.node);
+		INIT_LIST_HEAD(&reads[i].node);
 	}
 }
 
@@ -298,25 +319,81 @@ static void test_reset_discards(void)
 	}
 }
 
-/* A post that failed leaves order without a WC and frees the later ones. */
+/* Queues @read as tbv_qp_queue_read() does: numbered, then pending. */
+static u32 add_read(struct tbv_read_ctx *read)
+{
+	read->psn = add(&read->sqe, true);
+	list_add_tail(&read->node, &qp.pending_reads);
+	return read->psn;
+}
+
+/*
+ * A post that failed leaves order without a WC, gives its slot and PSN
+ * back and frees the later ones; only the last request on its queue and
+ * in PSN order can.
+ */
 static void test_cancel(void)
 {
 	static const u64 ids[] = { 1, 3 };
 	static const enum ib_wc_status ok[2];
+	bool put;
 
 	reset();
 	add(&sends[0].sqe, false);
-	add(&sends[1].sqe, false);
-	add(&sends[2].sqe, false);
-	finish(&sends[2].sqe, 3, IB_WC_SUCCESS, true);
+	add_read(&reads[0]);
+	add_read(&reads[1]);
+	/* Not the last PSN or on its queue: it cannot give its PSN back. */
+	assert(!tbv_qp_unpost_read(&qp, &reads[0]));
+	assert(!tbv_qp_can_unpost_locked(&qp, &qp.pending_reads,
+					 &reads[0].node, 101));
+	assert(tbv_qp_can_unpost_locked(&qp, &qp.pending_reads,
+					 &reads[1].node, 102));
+	finish(&reads[0].sqe, 3, IB_WC_SUCCESS, true);
 	finish(&sends[0].sqe, 1, IB_WC_SUCCESS, true);
-	assert(cq.count == 1);
-	tbv_qp_sq_cancel(&qp, &sends[1].sqe);
+	assert(cq.count == 2 && qp.sendq_count == 1);
+	reads[1].dispatched = true;
+	qp.reads_inflight = 1;
+	assert(tbv_qp_unpost_read(&qp, &reads[1]));
 	expect(ids, ok, 2);
-	assert(!sends[1].refs && !qp.sendq_count);
+	assert(qp.send_psn == 102 && !qp.sendq_count && !qp.reads_inflight);
+	assert(!reads[1].refs && list_empty(&reads[1].node));
+	assert(list_empty(&qp.sq_order));
 	/* Cancelling twice puts once. */
-	tbv_qp_sq_cancel(&qp, &sends[1].sqe);
-	assert(!sends[1].refs);
+	tbv_qp_sq_cancel_locked(&qp, &reads[1].sqe, &put);
+	assert(!put);
+}
+
+/*
+ * The race of the fix4 review: a flush moves pending_reads to its own list
+ * under the lock, and then the poster whose first dispatch of the last
+ * READ failed tries to unpost it. The flush owns it now: the unpost must
+ * leave it on the flush's list, in posting order and holding its PSN,
+ * slot and references, for the flush to finish and report it.
+ */
+static void test_unpost_after_flush(void)
+{
+	struct list_head flush;
+
+	reset();
+	INIT_LIST_HEAD(&flush);
+	add_read(&reads[0]);
+	add_read(&reads[1]);
+	reads[1].dispatched = true;
+	qp.reads_inflight = 1;
+	tbv_qp_flush_reads(&qp, &flush);
+	assert(!tbv_qp_unpost_read(&qp, &reads[1]));
+	assert(flush.next == &reads[0].node && flush.prev == &reads[1].node);
+	assert(reads[1].node.next == &flush);
+	assert(reads[1].refs == 1 && reads[1].sq_counted);
+	assert(qp.send_psn == 102 && qp.sendq_count == 2);
+	assert(qp.sq_order.prev == &reads[1].sqe.node);
+	/* The flush finishes both, in order, as tbv_qp_flush_error() does. */
+	list_del_init(&reads[0].node);
+	finish(&reads[0].sqe, 1, IB_WC_WR_FLUSH_ERR, true);
+	list_del_init(&reads[1].node);
+	finish(&reads[1].sqe, 2, IB_WC_WR_FLUSH_ERR, false);
+	assert(cq.count == 2 && !qp.sendq_count && list_empty(&flush));
+	assert(!reads[0].refs && !reads[1].refs);
 }
 
 /*
@@ -376,6 +453,7 @@ int main(void)
 	test_error_flushes_later();
 	test_reset_discards();
 	test_cancel();
+	test_unpost_after_flush();
 	test_concurrent_finish();
 	test_unordered();
 	test_slot_free_when_polled();

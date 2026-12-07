@@ -1575,20 +1575,6 @@ static void tbv_qp_reset_locked(struct tbv_qp *tqp)
 	WRITE_ONCE(tqp->dest_qp_known, false);
 }
 
-static void tbv_qp_sq_cancel(struct tbv_qp *tqp, struct tbv_sq_entry *e)
-{
-	unsigned long flags;
-	bool put;
-
-	spin_lock_irqsave(&tqp->lock, flags);
-	tbv_qp_sq_cancel_locked(tqp, e, &put);
-	spin_unlock_irqrestore(&tqp->lock, flags);
-	if (!put)
-		return;
-	tbv_sq_entry_put(e);
-	tbv_qp_sq_release(tqp);
-}
-
 /*
  * Numbers @send and queues it, last in posting order, or fails as
  * tbv_qp_sq_add_locked does and leaves it alone.
@@ -1707,36 +1693,75 @@ static void tbv_qp_note_read_resp_sent(struct tbv_qp *tqp,
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
+enum tbv_unpost {
+	/* Out of the queue, its PSN given back: the post fails. */
+	TBV_UNPOST_DONE,
+	/* Stays posted: its WC reports how it ends. */
+	TBV_UNPOST_POSTED,
+	/*
+	 * Stays posted, but nothing would send it again: fail it, as a send
+	 * whose retries are spent.
+	 */
+	TBV_UNPOST_FAIL,
+};
+
 /*
- * @send's first post failed: it leaves the queue and posting order, and
- * the post fails.
+ * Whether a request whose first post failed with nothing of it sent can
+ * leave without a trace: it is still the last one on its queue @head and
+ * no request was numbered after it, so its PSN can be given back.
+ * Otherwise a post that failed would leave a PSN the responder waits for
+ * until the requests after it fail. The queue decides, not whether @node
+ * is on some list: a flush or a timeout moves requests to a list of its
+ * own under the lock and finishes them after, and owns them from then.
  */
-static bool tbv_qp_unqueue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
+static bool tbv_qp_can_unpost_locked(struct tbv_qp *tqp,
+				     struct list_head *head,
+				     struct list_head *node, u32 psn)
 {
-	struct tbv_send_ctx *pos;
+	lockdep_assert_held(&tqp->lock);
+	return !list_empty(head) && head->prev == node &&
+	       (tqp->send_psn & TBV_PSN_MASK) == tbv_psn_next(psn);
+}
+
+/*
+ * The first post of @send failed with nothing of it sent. It leaves the
+ * queue and posting order if it can (tbv_qp_can_unpost_locked()). If not,
+ * it stays posted, as a send lost on the way: its ACK timer sends it
+ * again within the retry count; with no ACK timer, the caller fails it.
+ * A send a flush already took has its WC from the flush.
+ */
+static enum tbv_unpost tbv_qp_unpost_send(struct tbv_qp *tqp,
+					  struct tbv_send_ctx *send)
+{
+	enum tbv_unpost result = TBV_UNPOST_POSTED;
 	unsigned long flags;
-	bool found = false;
 	bool put = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	list_for_each_entry(pos, &tqp->pending_sends, node) {
-		if (pos != send)
-			continue;
+	if (send->ready || !send->pending) {
+		/* Taken by a flush or completed: its WC tells. */
+	} else if (tbv_qp_can_unpost_locked(tqp, &tqp->pending_sends,
+					    &send->node, send->psn)) {
 		list_del_init(&send->node);
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
 		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
 		tbv_qp_sq_cancel_locked(tqp, &send->sqe, &put);
-		found = true;
-		break;
+		tqp->send_psn = send->psn;
+		result = TBV_UNPOST_DONE;
+	} else if (send->retryable && !tqp->closing &&
+		   tqp->state != IB_QPS_ERR &&
+		   tbv_qp_tx_timeout_jiffies_locked(tqp)) {
+		tbv_send_mark_queued(send, jiffies);
+		tbv_qp_schedule_timeout_locked(tqp);
+	} else {
+		result = TBV_UNPOST_FAIL;
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
-	if (put) {
+	if (put)
 		tbv_sq_entry_put(&send->sqe);
-		tbv_qp_sq_release(tqp);
-	}
-	return found;
+	return result;
 }
 
 static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
@@ -1793,6 +1818,39 @@ static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 	tbv_qp_drain_ready_sends_locked(tqp, complete);
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	return true;
+}
+
+/*
+ * The first dispatch of @read failed with nothing of it sent: it leaves
+ * the queue and posting order if it can (tbv_qp_can_unpost_locked()), and
+ * the post fails. Returns false when it cannot; the caller fails it with a
+ * WC instead.
+ */
+static bool tbv_qp_unpost_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
+{
+	unsigned long flags;
+	bool unposted = false;
+	bool put = false;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (!read->ready &&
+	    tbv_qp_can_unpost_locked(tqp, &tqp->pending_reads, &read->node,
+				     read->psn)) {
+		list_del_init(&read->node);
+		if (read->dispatched) {
+			read->dispatched = false;
+			if (tqp->reads_inflight)
+				tqp->reads_inflight--;
+		}
+		tbv_qp_release_sendq_counted_locked(tqp, &read->sq_counted);
+		tbv_qp_sq_cancel_locked(tqp, &read->sqe, &put);
+		tqp->send_psn = read->psn;
+		unposted = true;
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (put)
+		tbv_sq_entry_put(&read->sqe);
+	return unposted;
 }
 
 static bool tbv_qp_unqueue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
@@ -5916,9 +5974,7 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 		continue;
 
 err_read:
-		if (read == initial) {
-			tbv_qp_unqueue_read(tqp, read);
-			tbv_qp_sq_cancel(tqp, &read->sqe);
+		if (read == initial && tbv_qp_unpost_read(tqp, read)) {
 			tbv_read_ctx_put(read);
 			initial_ret = ret;
 			break;
@@ -6203,6 +6259,23 @@ err_put_qp:
 	return ret;
 }
 
+/* Fails posted @send with @status: reported behind the requests before it. */
+static void tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
+{
+	LIST_HEAD(complete);
+	struct tbv_send_ctx *pos;
+
+	if (!tbv_qp_complete_send_ordered(send->tqp, send->psn, status,
+					  &complete, NULL))
+		return;
+	while (!list_empty(&complete)) {
+		pos = list_first_entry(&complete, struct tbv_send_ctx, node);
+		list_del_init(&pos->node);
+		tbv_send_complete(pos, pos->completion_status);
+		tbv_send_ctx_put(pos);
+	}
+}
+
 static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE] = {};
@@ -6354,13 +6427,24 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	tbv_send_ctx_get(ctx);
 	ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
 	if (ret) {
-		if (tbv_qp_unqueue_send(tqp, ctx)) {
+		switch (tbv_qp_unpost_send(tqp, ctx)) {
+		case TBV_UNPOST_DONE:
 			if (credit_consumed)
 				tbv_qp_return_remote_recv_credit(tqp, credit_gen);
 			tbv_send_ctx_put(ctx);
+			tbv_send_ctx_put(ctx);
+			return ret;
+		case TBV_UNPOST_FAIL:
+			/*
+			 * Nothing sends it again: its retries are spent
+			 * (RETRY_EXC_ERR). Not a flush error, which only
+			 * follows an error WC or a move to ERR.
+			 */
+			tbv_send_fail_posted(ctx, -ETIMEDOUT);
+			break;
+		case TBV_UNPOST_POSTED:
+			break;
 		}
-		tbv_send_ctx_put(ctx);
-		return ret;
 	}
 	atomic64_inc(&tqp->owner->data_tx_accepted);
 	tbv_send_ctx_put(ctx);
