@@ -65,6 +65,7 @@
 static_assert(TBV_RX_REORDER_MAX_FRAGS <= U16_MAX,
 	      "native fragment count overflows the u16 reorder counters");
 #define TBV_ACK_HISTORY_SIZE TBV_IBDEV_MAX_QP_WR
+#define TBV_REACK_SLOTS 16
 #define TBV_IBDEV_GID_TBL_LEN 8
 #define TBV_QP_TIMEOUT_DEFAULT_MS 5000
 #define TBV_QP_TIMEOUT_WORK_INTERVAL_MS 1000
@@ -435,6 +436,20 @@ struct tbv_qp {
 	/* Generation of the next block-write reorder entry (rx_lock). */
 	u64 rx_block_gen;
 	struct tbv_ack_history_entry ack_history[TBV_ACK_HISTORY_SIZE];
+	/*
+	 * Duplicate messages ACKed again, by PSN modulo TBV_REACK_SLOTS: when
+	 * first (ktime ns, 0: none), whether that first ACK was for the last
+	 * fragment, and whether the second ACK went too, so a message sent
+	 * again is ACKed again at most twice per TBV_REACK_GAP_NS, not once
+	 * per fragment, even when the fragments of several messages sent
+	 * again interleave (rx_lock).
+	 */
+	struct {
+		u64 ns;
+		u32 psn;
+		bool first_last;
+		bool second;
+	} reack[TBV_REACK_SLOTS];
 	u32 rx_reorder_count;
 	u32 rx_reorder_bytes;
 	bool qpn_allocated;
@@ -1377,18 +1392,53 @@ static bool tbv_qp_ack_history_lookup_locked(struct tbv_qp *tqp, u32 psn,
 	return true;
 }
 
+/*
+ * Every fragment of a message sent again arrives as a duplicate; an ACK
+ * for each (256 for a 1 MiB message, back to back) is a burst of control
+ * frames, which take no data credit, into an RX ring that keeps only
+ * TBV_DATA_CREDIT_CONTROL_RESERVE buffers for them. On a relay busy
+ * forwarding, such bursts overran the ring: they lost most of themselves
+ * and the data frames behind them, and every loss caused more messages to
+ * be sent again. The first duplicate fragment of a message is ACKed, and
+ * its last fragment (F_LAST, @last) once more, in case the first ACK is
+ * lost too; then nothing until TBV_REACK_GAP_NS has passed since the
+ * first. Fragments striped over several rails can arrive out of order: if
+ * the first duplicate was the last fragment, the second ACK goes to the
+ * next duplicate fragment, so the message still draws two ACKs, not one.
+ * Each message has its own slot (by PSN), so messages sent again
+ * together, whose fragments interleave across striped rails, do not undo
+ * each other's limit. An ACK that could not be sent (no control TX frame)
+ * leaves the slot as it was, so the next duplicate tries again. The gap is
+ * shorter than any ACK timeout (at least a jiffy), so each time the sender
+ * sends the message again it gets an ACK again.
+ */
+#define TBV_REACK_GAP_NS (500 * NSEC_PER_USEC)
+
 static bool tbv_rx_reack_duplicate_locked(struct tbv_state *state,
 					  struct tbv_qp *tqp,
 					  struct tbv_path *rx_path,
 					  u32 dest_qp, u32 src_qp,
-					  u32 psn)
+					  u32 psn, bool last)
 {
 	int status = 0;
+	bool fresh;
+	u64 now;
+	typeof(&tqp->reack[0]) slot;
 
 	lockdep_assert_held(&tqp->rx_lock);
 
 	if (tbv_psn_delta(psn, tqp->rx_expected_psn) >= 0)
 		return false;
+
+	psn &= TBV_PSN_MASK;
+	slot = &tqp->reack[psn % TBV_REACK_SLOTS];
+	now = ktime_get_ns();
+	fresh = !slot->ns || slot->psn != psn ||
+		now - slot->ns >= TBV_REACK_GAP_NS;
+	if (!fresh && (slot->second || (!last && !slot->first_last))) {
+		atomic64_inc(&state->data_rx_duplicate_ack_skipped);
+		return true;
+	}
 
 	if (tbv_qp_ack_history_lookup_locked(tqp, psn, &status)) {
 		atomic64_inc(&state->data_rx_duplicate_ack);
@@ -1401,7 +1451,16 @@ static bool tbv_rx_reack_duplicate_locked(struct tbv_state *state,
 		atomic64_inc(&state->data_rx_ack_history_miss);
 		status = TBV_NATIVE_SEND_ACK_OK;
 	}
-	tbv_send_ack_on_path(tqp, rx_path, dest_qp, src_qp, psn, status);
+	if (tbv_send_ack_on_path(tqp, rx_path, dest_qp, src_qp, psn, status))
+		return true;
+	if (fresh) {
+		slot->ns = now ?: 1;
+		slot->psn = psn;
+		slot->first_last = last;
+		slot->second = false;
+	} else {
+		slot->second = true;
+	}
 	return true;
 }
 
@@ -8383,8 +8442,9 @@ out:
  * before the reset is canceled (its finish sees the new generation and
  * reports nothing). Then the send queue is emptied without WCs
  * (tbv_qp_sq_discard_locked), and RX drops, also without WCs, the
- * message it was taking, the out-of-order ones it held, and the ACKs it
- * remembered for duplicates: none belongs to the QP used again.
+ * message it was taking, the out-of-order ones it held, the ACKs it
+ * remembered for duplicates and those it sent them again (reack): none
+ * belongs to the QP used again.
  */
 static void tbv_qp_reset_finish(struct tbv_qp *tqp)
 {
@@ -8400,6 +8460,7 @@ static void tbv_qp_reset_finish(struct tbv_qp *tqp)
 	tbv_qp_flush_active_rx(tqp);
 	tbv_qp_flush_reorder(tqp);
 	memset(tqp->ack_history, 0, sizeof(tqp->ack_history));
+	memset(tqp->reack, 0, sizeof(tqp->reack));
 	tqp->rx_rnr_active = false;
 	mutex_unlock(&tqp->rx_lock);
 	mutex_unlock(&tqp->flush_mutex);
@@ -8647,7 +8708,7 @@ static void tbv_rx_prune_stale_reorder_locked(struct tbv_state *state,
 			tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 						      msg->src_qp,
 						      tqp->base.qp_num,
-						      msg->psn);
+						      msg->psn, true);
 		tbv_rx_reorder_unlink_msg_locked(tqp, msg);
 		tbv_rx_reorder_free_msg(msg);
 	}
@@ -8875,7 +8936,8 @@ static void tbv_rx_buffer_fragment_locked(struct tbv_state *state,
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 					      hdr->src_qp, hdr->dest_qp,
-					      psn);
+					      psn,
+					      hdr->flags & TBV_NATIVE_DATA_F_LAST);
 		return;
 	}
 	if (delta >= TBV_RX_REORDER_MAX_MESSAGES) {
@@ -8980,7 +9042,8 @@ static void tbv_rx_buffer_write_fragment_locked(
 
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
-					      hdr->src_qp, hdr->dest_qp, psn);
+					      hdr->src_qp, hdr->dest_qp, psn,
+					      hdr->flags & TBV_NATIVE_DATA_F_LAST);
 		return;
 	}
 	if (delta >= TBV_RX_REORDER_MAX_MESSAGES) {
@@ -9142,7 +9205,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 		if (delta < 0) {
 			tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 						      hdr->src_qp,
-						      hdr->dest_qp, psn);
+						      hdr->dest_qp, psn,
+						      hdr->flags & TBV_NATIVE_DATA_F_LAST);
 			mutex_unlock(&tqp->rx_lock);
 			return;
 		}
@@ -9232,7 +9296,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 							      rx_path,
 							      hdr->src_qp,
 							      hdr->dest_qp,
-							      psn);
+							      psn,
+							      hdr->flags & TBV_NATIVE_DATA_F_LAST);
 				mutex_unlock(&tqp->rx_lock);
 				return;
 			}
@@ -9450,7 +9515,8 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 	delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
-					      hdr->dest_qp, psn);
+					      hdr->dest_qp, psn,
+					      hdr->flags & TBV_NATIVE_DATA_F_LAST);
 		goto out_unlock;
 	}
 	if (delta >= TBV_RX_REORDER_MAX_MESSAGES) {
@@ -9632,7 +9698,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	}
 
 	if (tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
-					  hdr->dest_qp, psn)) {
+					  hdr->dest_qp, psn,
+					  hdr->flags & TBV_NATIVE_DATA_F_LAST)) {
 		mutex_unlock(&tqp->rx_lock);
 		return;
 	}
@@ -9652,7 +9719,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 				tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 							      hdr->src_qp,
 							      hdr->dest_qp,
-							      psn);
+							      psn,
+							      hdr->flags & TBV_NATIVE_DATA_F_LAST);
 				mutex_unlock(&tqp->rx_lock);
 				return;
 			}

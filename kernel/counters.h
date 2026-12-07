@@ -98,6 +98,7 @@
 	C(data_tx_ack_send_error) \
 	C(data_rx_ack_rnr) \
 	C(data_rx_duplicate_ack) \
+	C(data_rx_duplicate_ack_skipped) \
 	C(data_rx_ack_history_miss) \
 	C(data_tx_read_ack_ok) \
 	C(data_tx_read_ack_retry) \

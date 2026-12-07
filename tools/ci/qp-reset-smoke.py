@@ -27,6 +27,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define TBV_PSN_MASK 0x00ffffffu
 #define TBV_ACK_HISTORY_SIZE 8
+#define TBV_REACK_SLOTS 4
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(l) ((void)(l))
@@ -149,6 +150,8 @@ struct tbv_qp {
 	u32 rx_reorder_count;
 	u32 rx_reorder_bytes;
 	struct tbv_ack_history_entry ack_history[TBV_ACK_HISTORY_SIZE];
+	struct { u64 ns; u32 psn; bool first_last; bool second; }
+		reack[TBV_REACK_SLOTS];
 	bool rx_rnr_active;
 	/* Test hooks. */
 	int flushes_sq;
@@ -262,6 +265,8 @@ static void dirty_rx(u32 psn)
 	qp.rx_write = (struct tbv_rx_write){ .active = true, .psn = psn + 1 };
 	qp.ack_history[psn % TBV_ACK_HISTORY_SIZE] =
 		(struct tbv_ack_history_entry){ .psn = psn, .valid = true };
+	qp.reack[psn % TBV_REACK_SLOTS].ns = 1;
+	qp.reack[psn % TBV_REACK_SLOTS].psn = psn;
 	qp.rx_rnr_active = true;
 }
 
@@ -286,6 +291,7 @@ static void connect(u32 sq_psn)
 static void assert_clean(void)
 {
 	static const struct tbv_ack_history_entry none[TBV_ACK_HISTORY_SIZE];
+	static const typeof(qp.reack) no_reack;
 
 	assert(!qp.recv_count && !qp.recv_head && !qp.recv_tail);
 	for (u32 i = 0; i < qp.recvq_size; i++)
@@ -294,6 +300,7 @@ static void assert_clean(void)
 	assert(list_empty(&qp.rx_reorder) && !qp.rx_reorder_count &&
 	       !qp.rx_reorder_bytes);
 	assert(!memcmp(qp.ack_history, none, sizeof(none)));
+	assert(!memcmp(qp.reack, no_reack, sizeof(no_reack)));
 	assert(!qp.rx_rnr_active);
 	assert(!qp.recv_credits_advertised && !qp.remote_recv_credits);
 	assert(!qp.early_remote_recv_credit_src_known);
