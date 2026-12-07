@@ -29,7 +29,7 @@ struct tbv_native_data_header {u32 opcode,dest_qp,psn,length;};
 struct wqe {u64 addr,length;u32 lkey;};
 struct tbv_mr {struct {struct pd *pd;} base;void *dmabuf;bool dma_mr,eligible;u32 access;u64 virt_addr,start,length;};
 struct tbv_qp {struct {struct pd *pd;} base;int rx_lock,lock,type;u32 rx_expected_psn,recv_count,recv_head,recv_popped;bool closing;struct wqe recvq[1];struct tbv_rail *rail;};
-struct tbv_dmabuf_recv_ctx {struct tbv_qp *tqp;struct wqe wqe;u32 recv_popped;struct tbv_native_data_header hdr;bool peeked;struct tbv_mr *mr;u64 address;};
+struct tbv_dmabuf_recv_ctx {struct tbv_qp *tqp;struct wqe wqe;u32 recv_popped;u32 gen;struct tbv_native_data_header hdr;bool peeked;struct tbv_mr *mr;u64 address;};
 struct tbv_dmabuf_buffer {void *mr,*host_mr,*owner,*context;u64 offset;int (*copy)(void*,u32,void*,u32,bool);bool (*alive)(void*);int (*finish)(void*,int);};
 static struct pd pd;static struct peer peer;static struct tbv_rail rail={&peer};
 static struct tbv_qp qp;static struct tbv_mr mr;static unsigned qprefs,mrrefs,allocations;
@@ -37,7 +37,7 @@ static bool dmabuf_host_credits,lookup=true,allocation_fail,posting=true;static 
 static struct tbv_qp *tbv_qp_get_by_num(struct tbv_state *s,u32 n){(void)s;(void)n;if(!lookup)return NULL;qprefs++;return &qp;}
 static void tbv_qp_put(struct tbv_qp *p){assert(p==&qp&&qprefs);qprefs--;}
 static bool tbv_qp_allows_post(struct tbv_qp *p){(void)p;return posting;}
-static int tbv_qp_validate_native_endpoint(struct tbv_qp *p,struct tbv_native_data_header *h){(void)p;(void)h;return endpoint;}
+static int tbv_qp_validate_native_endpoint(struct tbv_qp *p,struct tbv_native_data_header *h,u32 *g){(void)p;(void)h;if(g)*g=5;return endpoint;}
 static void *kzalloc(size_t n,int flags){(void)flags;if(allocation_fail)return NULL;allocations++;return calloc(1,n);}
 static void kfree(void *p){if(p){assert(allocations);allocations--;free(p);}}
 static struct tbv_mr *tbv_mr_get(struct tbv_state *s,u32 key){(void)s;if(key!=7)return NULL;mrrefs++;return &mr;}

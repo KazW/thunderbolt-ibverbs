@@ -18,6 +18,7 @@
 #include <linux/overflow.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/thunderbolt.h>
@@ -351,6 +352,11 @@ struct tbv_qp {
 	 */
 	struct mutex ack_lock;
 	struct mutex post_lock;
+	/*
+	 * Held by a flush to ERR (tbv_qp_flush_error), so a move to RESET
+	 * waits for one that is running before the QP can be used again.
+	 */
+	struct mutex flush_mutex;
 	bool dmabuf_draining;
 	wait_queue_head_t credit_wait;
 	wait_queue_head_t refs_wait;
@@ -359,6 +365,26 @@ struct tbv_qp {
 	struct list_head pending_sends;
 	struct list_head pending_reads;
 	u32 reads_inflight;
+	/*
+	 * Every posted SEND, WRITE and READ, in posting (PSN) order, until
+	 * its work completion is reported (tbv_qp_sq_release()). Under lock.
+	 * sq_releasing: one caller reports at a time, so the WCs reach the
+	 * CQ in this order. sq_flushing: an error WC was reported; every
+	 * later one is a flush error until the QP is reset. A request keeps
+	 * its send queue slot (sendq_count) until its WC is reported, so at
+	 * most max_send_wr requests are posted or waiting to be reported.
+	 */
+	struct list_head sq_order;
+	bool sq_releasing;
+	bool sq_flushing;
+	/*
+	 * Bumped, under lock, by every move to RESET. An error decision
+	 * carries the generation it was made in (tbv_qp_reset_gen), and one
+	 * made before a reset does nothing to the QP after it: no move to
+	 * ERR, no flush. error_gen: the generation error_work acts for.
+	 */
+	u32 reset_gen;
+	u32 error_gen;
 	struct list_head pending_read_resps;
 	struct work_struct error_work;
 	struct delayed_work timeout_work;
@@ -433,8 +459,28 @@ struct tbv_ibdev {
 	struct tbv_rail *rail;
 };
 
+/*
+ * A send queue request's place in posting order on tqp->sq_order and its
+ * work completion. IB RC reports a send queue's WCs in the order the
+ * requests were posted, but a SEND or WRITE completes on its ACK, a READ
+ * on its response, and either one on an error or a flush: one that
+ * finished before an earlier one waits here until that one has. The
+ * entry holds a reference to its request until its WC is reported.
+ */
+struct tbv_sq_entry {
+	struct list_head node;
+	struct ib_wc wc;
+	bool is_read;
+	bool done;
+	/* Signaled, or failed: the WC goes to the CQ. */
+	bool report;
+	/* Posted before a reset to RESET: leaves without a WC. */
+	bool discard;
+};
+
 struct tbv_send_ctx {
 	struct list_head node;
+	struct tbv_sq_entry sqe;
 	struct list_head retry_node;
 	struct tbv_qp *tqp;
 	refcount_t refs;
@@ -449,6 +495,8 @@ struct tbv_send_ctx {
 	u32 rkey;
 	u32 imm_data;
 	u32 psn;
+	/* The reset generation it was numbered in. */
+	u32 gen;
 	enum tbv_native_data_op opcode;
 	enum ib_wc_opcode wc_opcode;
 	atomic_t tx_pending;
@@ -472,6 +520,7 @@ struct tbv_send_ctx {
 
 struct tbv_read_ctx {
 	struct list_head node;
+	struct tbv_sq_entry sqe;
 	struct tbv_qp *tqp;
 	refcount_t refs;
 	spinlock_t lock;
@@ -539,9 +588,11 @@ struct tbv_gsi_send_ctx {
 
 static DEFINE_IDA(tbv_qpn_ida);
 
+static void tbv_send_ctx_get(struct tbv_send_ctx *send);
 static void tbv_send_ctx_put(struct tbv_send_ctx *send);
 static bool tbv_send_complete(struct tbv_send_ctx *send, int status);
 static void tbv_send_tx_done(void *ctx, int status);
+static void tbv_read_ctx_get(struct tbv_read_ctx *read);
 static void tbv_read_ctx_put(struct tbv_read_ctx *read);
 static bool tbv_read_complete(struct tbv_read_ctx *read, int status);
 static void tbv_read_tx_done(void *ctx, int status);
@@ -562,7 +613,9 @@ static void tbv_rx_fail_active_write_locked(struct tbv_state *state,
 						struct tbv_qp *tqp,
 						struct tbv_path *rx_path,
 						enum ib_wc_status status);
-static void tbv_qp_flush_error(struct tbv_qp *tqp);
+static void tbv_qp_flush_error(struct tbv_qp *tqp, u32 gen);
+static void tbv_qp_reset_finish(struct tbv_qp *tqp);
+static void tbv_qp_flush_sq(struct tbv_qp *tqp);
 static void tbv_rx_drop_reorder_msg_locked(struct tbv_state *state,
 					   struct tbv_qp *tqp,
 					   struct tbv_rx_reorder_msg *msg);
@@ -570,8 +623,8 @@ static void tbv_rx_drain_reorder_locked(struct tbv_state *state,
 					struct tbv_qp *tqp,
 					struct tbv_path *rx_path);
 static void tbv_qp_advertise_recv_credits(struct tbv_qp *tqp);
-static int tbv_qp_consume_remote_recv_credit(struct tbv_qp *tqp);
-static void tbv_qp_return_remote_recv_credit(struct tbv_qp *tqp);
+static int tbv_qp_consume_remote_recv_credit(struct tbv_qp *tqp, u32 *gen);
+static void tbv_qp_return_remote_recv_credit(struct tbv_qp *tqp, u32 gen);
 static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 						       struct tbv_path **paths,
 						       u32 max_paths);
@@ -916,13 +969,25 @@ static void tbv_qp_schedule_timeout(struct tbv_qp *tqp)
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
-static bool tbv_qp_mark_error(struct tbv_qp *tqp)
+/* The QP's reset generation now, for an error decided now. */
+static u32 tbv_qp_reset_gen(struct tbv_qp *tqp)
+{
+	return READ_ONCE(tqp->reset_gen);
+}
+
+/*
+ * Moves the QP to ERR and flushes it, for an error decided in reset
+ * generation @gen. A QP reset since stays as it is: the error was about
+ * requests that left with the reset, and the QP may be in use again.
+ */
+static bool tbv_qp_mark_error_gen(struct tbv_qp *tqp, u32 gen)
 {
 	unsigned long flags;
 	bool changed = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	if (!tqp->closing && tqp->state != IB_QPS_ERR) {
+	if (!tqp->closing && tqp->state != IB_QPS_ERR &&
+	    tqp->state != IB_QPS_RESET && gen == tqp->reset_gen) {
 		tqp->state = IB_QPS_ERR;
 		tqp->attr.qp_state = IB_QPS_ERR;
 		changed = true;
@@ -931,36 +996,136 @@ static bool tbv_qp_mark_error(struct tbv_qp *tqp)
 
 	if (changed) {
 		wake_up_all(&tqp->credit_wait);
-		tbv_qp_flush_error(tqp);
+		tbv_qp_flush_error(tqp, gen);
 	}
 
 	return changed;
 }
 
+static bool tbv_qp_mark_error(struct tbv_qp *tqp)
+{
+	return tbv_qp_mark_error_gen(tqp, tbv_qp_reset_gen(tqp));
+}
+
 static void tbv_qp_error_work(struct work_struct *work)
 {
 	struct tbv_qp *tqp = container_of(work, struct tbv_qp, error_work);
+	unsigned long flags;
+	u32 gen;
 
-	tbv_qp_mark_error(tqp);
+	spin_lock_irqsave(&tqp->lock, flags);
+	gen = tqp->error_gen;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	tbv_qp_mark_error_gen(tqp, gen);
 	tbv_qp_put(tqp);
 }
 
-static void tbv_qp_queue_error(struct tbv_qp *tqp)
+/*
+ * Queues error_work for an error decided in reset generation @gen; one
+ * decided before a reset queues nothing. The work acts for the newest
+ * generation it was queued for (a reset cancels one queued before it).
+ */
+static void tbv_qp_queue_error_gen(struct tbv_qp *tqp, u32 gen)
 {
 	struct workqueue_struct *wq;
+	unsigned long flags;
+	bool stale;
 
 	if (!tbv_qp_get_live(tqp))
 		return;
 
+	spin_lock_irqsave(&tqp->lock, flags);
+	stale = gen != tqp->reset_gen;
+	if (!stale)
+		tqp->error_gen = gen;
+	spin_unlock_irqrestore(&tqp->lock, flags);
 	wq = tqp->owner && tqp->owner->workqueue ? tqp->owner->workqueue :
 						   system_wq;
-	if (!queue_work(wq, &tqp->error_work))
+	if (stale || !queue_work(wq, &tqp->error_work))
 		tbv_qp_put(tqp);
+}
+
+static void tbv_qp_queue_error(struct tbv_qp *tqp)
+{
+	tbv_qp_queue_error_gen(tqp, tbv_qp_reset_gen(tqp));
+}
+
+/*
+ * debugfs: one line per QP with its send queue accounting: slots taken
+ * (sendq) against max_send_wr, requests in posting order and how many of
+ * them are done but not yet reported, and the queued SENDs and READs.
+ */
+void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state)
+{
+	unsigned long index = 0;
+
+	for (;;) {
+		struct tbv_qp *found = NULL;
+		struct tbv_sq_entry *e;
+		struct list_head *pos;
+		struct tbv_qp *tqp;
+		unsigned long flags;
+		u32 order = 0, order_done = 0, sends = 0, reads = 0;
+		u32 sendq, max_wr, inflight, recv, reset_gen;
+		bool releasing, flushing, closing;
+		int qp_state;
+
+		xa_lock_irqsave(&state->verbs_qps_xa, flags);
+		xa_for_each_start(&state->verbs_qps_xa, index, tqp, index) {
+			if (refcount_inc_not_zero(&tqp->refs)) {
+				found = tqp;
+				break;
+			}
+		}
+		xa_unlock_irqrestore(&state->verbs_qps_xa, flags);
+		if (!found)
+			return;
+		index++;
+
+		spin_lock_irqsave(&found->lock, flags);
+		list_for_each_entry(e, &found->sq_order, node) {
+			order++;
+			if (e->done)
+				order_done++;
+		}
+		list_for_each(pos, &found->pending_sends)
+			sends++;
+		list_for_each(pos, &found->pending_reads)
+			reads++;
+		sendq = found->sendq_count;
+		max_wr = found->init_attr.cap.max_send_wr;
+		inflight = found->reads_inflight;
+		recv = found->recv_count;
+		reset_gen = found->reset_gen;
+		releasing = found->sq_releasing;
+		flushing = found->sq_flushing;
+		closing = found->closing;
+		qp_state = found->state;
+		spin_unlock_irqrestore(&found->lock, flags);
+
+		seq_printf(s, "qp %u state=%d reset_gen=%u sendq=%u/%u sq_order=%u sq_done=%u sq_releasing=%u sq_flushing=%u pending_sends=%u pending_reads=%u reads_inflight=%u recv=%u closing=%u\n",
+			   found->base.qp_num, qp_state, reset_gen, sendq,
+			   max_wr, order, order_done, releasing, flushing,
+			   sends, reads, inflight, recv, closing);
+		tbv_qp_put(found);
+	}
 }
 
 void tbv_ibdev_cq_overflow(struct ib_qp *qp)
 {
 	tbv_qp_queue_error(container_of(qp, struct tbv_qp, base));
+}
+
+/*
+ * Whether a work request may be posted: not while closing, in RESET, or
+ * in ERR, where a post fails at once (it is not queued to complete as a
+ * flush error).
+ */
+static bool tbv_qp_takes_posts_locked(struct tbv_qp *tqp)
+{
+	lockdep_assert_held(&tqp->lock);
+	return !tqp->closing && tqp->state != IB_QPS_RESET &&
+	       tqp->state != IB_QPS_ERR;
 }
 
 static bool tbv_qp_allows_post(struct tbv_qp *tqp)
@@ -969,8 +1134,7 @@ static bool tbv_qp_allows_post(struct tbv_qp *tqp)
 	bool allowed;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	allowed = !tqp->closing && tqp->state != IB_QPS_RESET &&
-		  tqp->state != IB_QPS_ERR;
+	allowed = tbv_qp_takes_posts_locked(tqp);
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	return allowed;
 }
@@ -982,14 +1146,23 @@ enum tbv_rx_endpoint_status {
 	TBV_RX_ENDPOINT_QP_ERROR,
 };
 
+/*
+ * Whether a data frame is for @tqp from its peer; *@gen (if not NULL), the
+ * reset generation it was found so in. A handler re-checks that under
+ * rx_lock, with tbv_rx_lock_gen: a reset meanwhile cleared what RX held, and
+ * the frame is the old peer's.
+ */
 static enum tbv_rx_endpoint_status
 tbv_qp_validate_native_endpoint(struct tbv_qp *tqp,
-				const struct tbv_native_data_header *hdr)
+				const struct tbv_native_data_header *hdr,
+				u32 *gen)
 {
 	enum tbv_rx_endpoint_status status = TBV_RX_ENDPOINT_OK;
 	unsigned long flags;
 
 	spin_lock_irqsave(&tqp->lock, flags);
+	if (gen)
+		*gen = tqp->reset_gen;
 	if (tqp->closing || tqp->state == IB_QPS_ERR) {
 		status = TBV_RX_ENDPOINT_QP_ERROR;
 	} else if (hdr->dest_qp != tqp->base.qp_num) {
@@ -1004,6 +1177,21 @@ tbv_qp_validate_native_endpoint(struct tbv_qp *tqp,
 	return status;
 }
 
+/*
+ * Takes rx_lock for a frame validated in reset generation @gen. False,
+ * without the lock, when the QP was reset since: the frame is the old
+ * peer's, and what it built would outlive the reset's clear of RX state.
+ */
+static bool tbv_rx_lock_gen(struct tbv_qp *tqp, u32 gen)
+{
+	mutex_lock(&tqp->rx_lock);
+	if (gen == READ_ONCE(tqp->reset_gen))
+		return true;
+	mutex_unlock(&tqp->rx_lock);
+	atomic64_inc(&tqp->owner->data_rx_unconnected_qp);
+	return false;
+}
+
 static enum tbv_rx_endpoint_status
 tbv_qp_accept_recv_credit(struct tbv_qp *tqp,
 			  const struct tbv_native_data_header *hdr)
@@ -1015,6 +1203,9 @@ tbv_qp_accept_recv_credit(struct tbv_qp *tqp,
 	spin_lock_irqsave(&tqp->lock, flags);
 	if (tqp->closing || tqp->state == IB_QPS_ERR) {
 		status = TBV_RX_ENDPOINT_QP_ERROR;
+	} else if (tqp->state == IB_QPS_RESET) {
+		/* The old peer's, after a reset: a re-used QP starts with none. */
+		status = TBV_RX_ENDPOINT_UNCONNECTED;
 	} else if (hdr->dest_qp != tqp->base.qp_num) {
 		status = TBV_RX_ENDPOINT_BAD_PEER;
 	} else if (tqp->dest_qp_known) {
@@ -1148,8 +1339,7 @@ static int tbv_qp_reserve_sendq(struct tbv_qp *tqp)
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	max_wr = tqp->init_attr.cap.max_send_wr;
-	if (tqp->closing || tqp->state == IB_QPS_RESET ||
-	    tqp->state == IB_QPS_ERR) {
+	if (!tbv_qp_takes_posts_locked(tqp)) {
 		ret = -EINVAL;
 	} else if (tqp->sendq_count >= max_wr) {
 		ret = -ENOMEM;
@@ -1183,11 +1373,239 @@ static void tbv_qp_release_sendq_counted(struct tbv_qp *tqp, bool *counted)
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
-static void tbv_qp_queue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
+static void tbv_sq_entry_put(struct tbv_sq_entry *e)
 {
+	if (e->is_read)
+		tbv_read_ctx_put(container_of(e, struct tbv_read_ctx, sqe));
+	else
+		tbv_send_ctx_put(container_of(e, struct tbv_send_ctx, sqe));
+}
+
+/* Whether @e's request holds a send queue slot (tqp->sendq_count). */
+static bool *tbv_sq_entry_counted(struct tbv_sq_entry *e)
+{
+	if (e->is_read)
+		return &container_of(e, struct tbv_read_ctx, sqe)->sq_counted;
+	return &container_of(e, struct tbv_send_ctx, sqe)->sq_counted;
+}
+
+/*
+ * Numbers a request just posted, in *@psn, and puts it last in posting
+ * order; the caller holds its reference for the entry. Numbering and the
+ * entry share one hold of the lock, so posting order is PSN order even
+ * with several posters. A QP that went to RESET or ERR, or started
+ * closing, since the post took its send queue slot takes nothing: the
+ * request is not numbered (-EINVAL), and the poster gives the slot back.
+ * Checked in this hold, a request numbered before a reset is discarded by
+ * it, and none is numbered after it with a PSN the QP may use again.
+ */
+static int tbv_qp_sq_add_locked(struct tbv_qp *tqp, struct tbv_sq_entry *e,
+				bool is_read, u32 *psn)
+{
+	lockdep_assert_held(&tqp->lock);
+	if (!tbv_qp_takes_posts_locked(tqp))
+		return -EINVAL;
+	*psn = tqp->send_psn & TBV_PSN_MASK;
+	tqp->send_psn = tbv_psn_next(*psn);
+	e->is_read = is_read;
+	e->done = false;
+	e->report = false;
+	e->discard = false;
+	list_add_tail(&e->node, &tqp->sq_order);
+	return 0;
+}
+
+/*
+ * Reports the WCs of the requests at the head of posting order that are
+ * done, in order, and stops at the first that is not: a request that
+ * finished early is reported once every request posted before it is. An
+ * unsignaled request that succeeded is reported by nothing but still keeps
+ * its place. After an error WC, every later request is a flush error, as
+ * IB flushes the send queue of a QP an error moved to ERR, and the QP goes
+ * to ERR (its flush takes what is left). A request posted before a reset
+ * leaves without a WC: see tbv_qp_sq_discard_locked. One caller reports at
+ * a time (sq_releasing), outside the lock: a request done meanwhile is
+ * reported by that caller, as it looks at the head again under the lock.
+ * A request gives its send queue slot back when its WC is reported, so
+ * requests that finished behind a slow one cannot be posted past
+ * max_send_wr and then flood the CQ; and before the WC reaches the CQ,
+ * so a poster that polls it may post again at once and find its slot.
+ */
+static void tbv_qp_sq_release(struct tbv_qp *tqp)
+{
+	struct tbv_cq *send_cq =
+		container_of(tqp->base.send_cq, struct tbv_cq, base);
+	struct tbv_sq_entry *e;
 	unsigned long flags;
+	bool report;
+	bool failed;
+	u32 gen = 0;
 
 	spin_lock_irqsave(&tqp->lock, flags);
+	if (tqp->sq_releasing) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return;
+	}
+	tqp->sq_releasing = true;
+	for (;;) {
+		e = list_first_entry_or_null(&tqp->sq_order,
+					     struct tbv_sq_entry, node);
+		if (!e || !e->done)
+			break;
+		list_del_init(&e->node);
+		report = e->report;
+		failed = false;
+		if (e->discard) {
+			report = false;
+		} else if (tqp->sq_flushing) {
+			e->wc.status = IB_WC_WR_FLUSH_ERR;
+			e->wc.byte_len = 0;
+			report = true;
+		} else if (e->wc.status != IB_WC_SUCCESS) {
+			tqp->sq_flushing = true;
+			failed = true;
+			report = true;
+			gen = tqp->reset_gen;
+		}
+		/*
+		 * The slot first: an application keeping exactly max_send_wr
+		 * requests out (perftest's tx_depth) posts the moment it polls
+		 * this WC, and found the slot still taken (-ENOMEM).
+		 */
+		tbv_qp_release_sendq_counted_locked(tqp,
+						    tbv_sq_entry_counted(e));
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		if (report)
+			tbv_cq_push(send_cq, &e->wc);
+		if (failed)
+			tbv_qp_queue_error_gen(tqp, gen);
+		tbv_sq_entry_put(e);
+		spin_lock_irqsave(&tqp->lock, flags);
+	}
+	tqp->sq_releasing = false;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+}
+
+/*
+ * @e's request finished with @wc, to be reported if @report. A request
+ * outside posting order (none today) is reported at once.
+ */
+static void tbv_qp_sq_finish(struct tbv_qp *tqp, struct tbv_sq_entry *e,
+			     const struct ib_wc *wc, bool report)
+{
+	struct tbv_cq *send_cq =
+		container_of(tqp->base.send_cq, struct tbv_cq, base);
+	unsigned long flags;
+	bool ordered;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	ordered = !list_empty(&e->node);
+	if (ordered) {
+		e->wc = *wc;
+		e->report = report;
+		e->done = true;
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (!ordered) {
+		if (report)
+			tbv_cq_push(send_cq, wc);
+		return;
+	}
+	tbv_qp_sq_release(tqp);
+}
+
+/*
+ * @e's request leaves posting order without a WC, and gives its send
+ * queue slot back: its post failed, and the error went back to the
+ * poster. The requests behind it may be reported now. *@put: the caller
+ * drops the entry's reference.
+ */
+static void tbv_qp_sq_cancel_locked(struct tbv_qp *tqp,
+				    struct tbv_sq_entry *e, bool *put)
+{
+	lockdep_assert_held(&tqp->lock);
+	*put = !list_empty(&e->node);
+	list_del_init(&e->node);
+	tbv_qp_release_sendq_counted_locked(tqp, tbv_sq_entry_counted(e));
+}
+
+/*
+ * The QP goes to RESET: every request still in posting order leaves
+ * without a WC, as IB discards the work requests of a QP reset to RESET,
+ * however they finish (the reset flushes the ones still queued). With no
+ * request left to report, an error reported before the reset no longer
+ * makes the later ones flush errors: a QP used again starts clean.
+ */
+static void tbv_qp_sq_discard_locked(struct tbv_qp *tqp)
+{
+	struct tbv_sq_entry *e;
+
+	lockdep_assert_held(&tqp->lock);
+	list_for_each_entry(e, &tqp->sq_order, node)
+		e->discard = true;
+	tqp->sq_flushing = false;
+}
+
+/*
+ * The QP goes to RESET, in the hold of the lock that sets the state: a
+ * new reset generation, so an error decided before now does nothing
+ * (tbv_qp_mark_error_gen); the send queue discarded; the receive queue
+ * emptied without WCs, as IB discards a reset QP's receive WQEs; and no
+ * receive credits either way, nor the peer they came from. What RX holds
+ * under rx_lock is cleared by tbv_qp_reset_finish.
+ */
+static void tbv_qp_reset_locked(struct tbv_qp *tqp)
+{
+	lockdep_assert_held(&tqp->lock);
+	WRITE_ONCE(tqp->reset_gen, tqp->reset_gen + 1);
+	tbv_qp_sq_discard_locked(tqp);
+	if (tqp->owner && tqp->recv_count)
+		atomic_sub(tqp->recv_count, &tqp->owner->verbs_recv_wqes);
+	/* A head peeked before the reset (dmabuf receive) is gone. */
+	tqp->recv_popped += tqp->recv_count;
+	if (tqp->recvq)
+		memset(tqp->recvq, 0, tqp->recvq_size * sizeof(*tqp->recvq));
+	tqp->recv_head = 0;
+	tqp->recv_tail = 0;
+	tqp->recv_count = 0;
+	tqp->recv_credits_advertised = 0;
+	tqp->remote_recv_credits = 0;
+	tqp->early_remote_recv_credit_src_known = false;
+	tqp->early_remote_recv_credit_src_qp = 0;
+	WRITE_ONCE(tqp->dest_qp_known, false);
+}
+
+static void tbv_qp_sq_cancel(struct tbv_qp *tqp, struct tbv_sq_entry *e)
+{
+	unsigned long flags;
+	bool put;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	tbv_qp_sq_cancel_locked(tqp, e, &put);
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (!put)
+		return;
+	tbv_sq_entry_put(e);
+	tbv_qp_sq_release(tqp);
+}
+
+/*
+ * Numbers @send and queues it, last in posting order, or fails as
+ * tbv_qp_sq_add_locked does and leaves it alone.
+ */
+static int tbv_qp_queue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	ret = tbv_qp_sq_add_locked(tqp, &send->sqe, false, &send->psn);
+	if (ret) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return ret;
+	}
+	send->gen = tqp->reset_gen;
+	tbv_send_ctx_get(send);
 	send->queued_jiffies = 0;
 	send->first_queued_jiffies = 0;
 	send->pending = true;
@@ -1196,16 +1614,27 @@ static void tbv_qp_queue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 	send->retry_reason = TBV_SEND_POST_INITIAL;
 	list_add_tail(&send->node, &tqp->pending_sends);
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	return 0;
 }
 
-static void tbv_qp_queue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
+/*
+ * Numbers @read and queues it, last in posting order, or fails as
+ * tbv_qp_sq_add_locked does and leaves it alone.
+ */
+static int tbv_qp_queue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
 {
 	unsigned long flags;
+	int ret;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	read->queued_jiffies = 0;
-	list_add_tail(&read->node, &tqp->pending_reads);
+	ret = tbv_qp_sq_add_locked(tqp, &read->sqe, true, &read->psn);
+	if (!ret) {
+		tbv_read_ctx_get(read);
+		read->queued_jiffies = 0;
+		list_add_tail(&read->node, &tqp->pending_reads);
+	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	return ret;
 }
 
 static void tbv_qp_queue_read_resp(struct tbv_qp *tqp,
@@ -1278,11 +1707,16 @@ static void tbv_qp_note_read_resp_sent(struct tbv_qp *tqp,
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
+/*
+ * @send's first post failed: it leaves the queue and posting order, and
+ * the post fails.
+ */
 static bool tbv_qp_unqueue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 {
 	struct tbv_send_ctx *pos;
 	unsigned long flags;
 	bool found = false;
+	bool put = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	list_for_each_entry(pos, &tqp->pending_sends, node) {
@@ -1293,10 +1727,15 @@ static bool tbv_qp_unqueue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 		send->retrying = false;
 		send->rnr_waiting = false;
 		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
+		tbv_qp_sq_cancel_locked(tqp, &send->sqe, &put);
 		found = true;
 		break;
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (put) {
+		tbv_sq_entry_put(&send->sqe);
+		tbv_qp_sq_release(tqp);
+	}
 	return found;
 }
 
@@ -1316,7 +1755,6 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
-		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
 	}
 }
 
@@ -1373,7 +1811,6 @@ static bool tbv_qp_unqueue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
 		}
-		tbv_qp_release_sendq_counted_locked(tqp, &read->sq_counted);
 		found = true;
 		break;
 	}
@@ -1417,7 +1854,6 @@ static bool tbv_qp_complete_read_ordered(struct tbv_qp *tqp,
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
 		}
-		tbv_qp_release_sendq_counted_locked(tqp, &pos->sq_counted);
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
 
@@ -1592,7 +2028,6 @@ static void tbv_qp_flush_sends(struct tbv_qp *tqp, struct list_head *flush)
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
-		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
 	}
 	list_splice_init(&tqp->pending_sends, flush);
 	spin_unlock_irqrestore(&tqp->lock, flags);
@@ -1604,10 +2039,8 @@ static void tbv_qp_flush_reads(struct tbv_qp *tqp, struct list_head *flush)
 	struct tbv_read_ctx *read;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	list_for_each_entry(read, &tqp->pending_reads, node) {
+	list_for_each_entry(read, &tqp->pending_reads, node)
 		read->dispatched = false;
-		tbv_qp_release_sendq_counted_locked(tqp, &read->sq_counted);
-	}
 	tqp->reads_inflight = 0;
 	list_splice_init(&tqp->pending_reads, flush);
 	spin_unlock_irqrestore(&tqp->lock, flags);
@@ -3144,12 +3577,14 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	mutex_init(&tqp->rx_lock);
 	mutex_init(&tqp->ack_lock);
 	mutex_init(&tqp->post_lock);
+	mutex_init(&tqp->flush_mutex);
 	init_waitqueue_head(&tqp->credit_wait);
 	init_waitqueue_head(&tqp->refs_wait);
 	refcount_set(&tqp->refs, 1);
 	init_completion(&tqp->refs_zero);
 	INIT_LIST_HEAD(&tqp->pending_sends);
 	INIT_LIST_HEAD(&tqp->pending_reads);
+	INIT_LIST_HEAD(&tqp->sq_order);
 	INIT_LIST_HEAD(&tqp->pending_read_resps);
 	INIT_LIST_HEAD(&tqp->rx_reorder);
 	hash_init(tqp->rx_reorder_hash);
@@ -3401,11 +3836,6 @@ static int tbv_validate_modify_qp_locked(struct tbv_qp *tqp,
 		return -EINVAL;
 	}
 
-	if ((attr_mask & IB_QP_DEST_QPN) &&
-	    tqp->early_remote_recv_credit_src_known &&
-	    tqp->early_remote_recv_credit_src_qp != attr->dest_qp_num)
-		return -EINVAL;
-
 	return 0;
 }
 
@@ -3420,6 +3850,8 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	enum ib_qp_state next_state;
 	unsigned long flags;
 	bool flush_error = false;
+	bool reset = false;
+	u32 gen = 0;
 	bool route_counted = false;
 	bool old_counted = false;
 	bool route;
@@ -3478,8 +3910,13 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	if (attr_mask & IB_QP_STATE) {
 		flush_error = cur_state != IB_QPS_ERR &&
 			      attr->qp_state == IB_QPS_ERR;
+		reset = cur_state != IB_QPS_RESET &&
+			attr->qp_state == IB_QPS_RESET;
 		tqp->state = attr->qp_state;
 		tqp->attr.qp_state = attr->qp_state;
+		if (reset)
+			tbv_qp_reset_locked(tqp);
+		gen = tqp->reset_gen;
 	}
 	if (attr_mask & IB_QP_PKEY_INDEX)
 		tqp->attr.pkey_index = attr->pkey_index;
@@ -3494,6 +3931,15 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	if (attr_mask & IB_QP_PATH_MTU)
 		tqp->attr.path_mtu = attr->path_mtu;
 	if (attr_mask & IB_QP_DEST_QPN) {
+		/*
+		 * Credits that came before the peer was known from another QP
+		 * (the old peer of a QP reset and used again) are not this
+		 * peer's: dropped, not a failed modify.
+		 */
+		if (tqp->early_remote_recv_credit_src_known &&
+		    tqp->early_remote_recv_credit_src_qp != attr->dest_qp_num)
+			tqp->remote_recv_credits = 0;
+		tqp->early_remote_recv_credit_src_known = false;
 		tqp->attr.dest_qp_num = attr->dest_qp_num;
 		tqp->dest_qp_known = true;
 	}
@@ -3530,7 +3976,9 @@ out_unlock:
 	if (ret)
 		return ret;
 	if (flush_error)
-		tbv_qp_flush_error(tqp);
+		tbv_qp_flush_error(tqp, gen);
+	if (reset)
+		tbv_qp_reset_finish(tqp);
 	if (attr_mask & (IB_QP_STATE | IB_QP_DEST_QPN))
 		tbv_qp_advertise_recv_credits(tqp);
 	return 0;
@@ -3591,9 +4039,7 @@ static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
 	if (status || send->retries || send->rnr_retries)
 		tbv_cancel_send_ctx_packets(send);
 
-	if (send->signaled || status) {
-		struct tbv_cq *send_cq =
-			container_of(tqp->base.send_cq, struct tbv_cq, base);
+	{
 		struct ib_wc wc = {};
 
 		wc.wr_id = send->wr_id;
@@ -3610,7 +4056,9 @@ static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
 		wc.opcode = send->wc_opcode;
 		wc.qp = &tqp->base;
 		wc.port_num = 1;
-		tbv_cq_push(send_cq, &wc);
+		/* Reported in posting order (tbv_qp_sq_release()). */
+		tbv_qp_sq_finish(tqp, &send->sqe, &wc,
+				 send->signaled || status);
 	}
 
 	return true;
@@ -3765,9 +4213,7 @@ static bool tbv_read_complete(struct tbv_read_ctx *read, int status)
 	if (!complete)
 		return false;
 
-	if (read->signaled) {
-		struct tbv_cq *send_cq =
-			container_of(tqp->base.send_cq, struct tbv_cq, base);
+	{
 		struct ib_wc wc = {};
 
 		wc.wr_id = read->wr_id;
@@ -3776,7 +4222,12 @@ static bool tbv_read_complete(struct tbv_read_ctx *read, int status)
 		wc.qp = &tqp->base;
 		wc.byte_len = status ? 0 : read->total_len;
 		wc.port_num = 1;
-		tbv_cq_push(send_cq, &wc);
+		/*
+		 * Reported in posting order (tbv_qp_sq_release()); a failed
+		 * READ is reported signaled or not, as a failed SEND is.
+		 */
+		tbv_qp_sq_finish(tqp, &read->sqe, &wc,
+				 read->signaled || status);
 	}
 
 	return true;
@@ -4005,7 +4456,6 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
 		}
-		tbv_qp_release_sendq_counted_locked(tqp, &read->sq_counted);
 		list_move_tail(&read->node, timed_out_reads);
 	}
 	need_resched |= !tqp->closing &&
@@ -4021,6 +4471,7 @@ static bool tbv_qp_timeout_reap_rx(struct tbv_qp *tqp, unsigned long now,
 				   unsigned long timeout)
 {
 	struct tbv_state *state = tqp->owner;
+	u32 gen = tbv_qp_reset_gen(tqp);
 	bool need_resched;
 	bool timed_out = false;
 
@@ -4107,7 +4558,7 @@ static bool tbv_qp_timeout_reap_rx(struct tbv_qp *tqp, unsigned long now,
 	mutex_unlock(&tqp->rx_lock);
 
 	if (timed_out)
-		tbv_qp_mark_error(tqp);
+		tbv_qp_mark_error_gen(tqp, gen);
 
 	return need_resched;
 }
@@ -4170,8 +4621,14 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 	bool need_resched = false;
 	bool read_resp_dropped = false;
 	bool tx_timed_out = false;
+	u32 gen;
 
+	/*
+	 * Errors this run finds, timed out READs included, are about the
+	 * requests of reset generation @gen: after a reset they do nothing.
+	 */
 	spin_lock_irqsave(&tqp->lock, flags);
+	gen = tqp->reset_gen;
 	tqp->timeout_work_armed = false;
 	timeout = tbv_qp_tx_timeout_jiffies_locked(tqp);
 	rx_timeout = tbv_qp_rx_timeout_jiffies_locked(tqp, timeout);
@@ -4280,7 +4737,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 	}
 
 	if (tx_timed_out)
-		tbv_qp_mark_error(tqp);
+		tbv_qp_mark_error_gen(tqp, gen);
 
 	while (!list_empty(&timed_out_reads)) {
 		struct tbv_read_ctx *read =
@@ -4359,7 +4816,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		tbv_read_resp_ctx_put(ctx);
 	}
 	if (read_resp_dropped)
-		tbv_qp_mark_error(tqp);
+		tbv_qp_mark_error_gen(tqp, gen);
 
 	need_resched |= tbv_qp_timeout_reap_rx(tqp, now, rx_timeout);
 	if (need_resched)
@@ -5461,6 +5918,7 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 err_read:
 		if (read == initial) {
 			tbv_qp_unqueue_read(tqp, read);
+			tbv_qp_sq_cancel(tqp, &read->sqe);
 			tbv_read_ctx_put(read);
 			initial_ret = ret;
 			break;
@@ -5480,10 +5938,8 @@ static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	struct tbv_read_segment segs[TBV_IBDEV_MAX_SGE];
 	const struct ib_rdma_wr *rwr = rdma_wr(wr);
 	struct tbv_read_ctx *ctx;
-	unsigned long flags;
 	u32 total_len = 0;
 	u64 remote_end;
-	u32 psn;
 	int nsegs = 0;
 	int ret;
 
@@ -5533,13 +5989,10 @@ static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		goto err_put_ctx;
 	ctx->sq_counted = true;
 
-	spin_lock_irqsave(&tqp->lock, flags);
-	psn = tqp->send_psn & TBV_PSN_MASK;
-	tqp->send_psn = tbv_psn_next(psn);
-	spin_unlock_irqrestore(&tqp->lock, flags);
-	ctx->psn = psn;
-
-	tbv_qp_queue_read(tqp, ctx);
+	INIT_LIST_HEAD(&ctx->sqe.node);
+	ret = tbv_qp_queue_read(tqp, ctx);
+	if (ret)
+		goto err_put_ctx;
 	ret = tbv_qp_dispatch_pending_reads(tqp, ctx);
 	if (ret)
 		goto err_put_ctx;
@@ -5754,11 +6207,10 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE] = {};
 	struct tbv_send_ctx *ctx;
-	unsigned long flags;
 	u32 total_len = 0;
-	u32 psn;
 	int nsegs = 0;
 	bool credit_consumed = false;
+	u32 credit_gen = 0;
 	bool recv_credit_required;
 	bool is_send = wr->opcode == IB_WR_SEND ||
 		       wr->opcode == IB_WR_SEND_WITH_IMM;
@@ -5831,7 +6283,7 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 
 	recv_credit_required = is_send || write_with_imm;
 	if (recv_credit_required && !tbv_dmabuf_verbs_enabled()) {
-		ret = tbv_qp_consume_remote_recv_credit(tqp);
+		ret = tbv_qp_consume_remote_recv_credit(tqp, &credit_gen);
 		if (!ret) {
 			credit_consumed = true;
 		} else if (ret == -EAGAIN) {
@@ -5895,19 +6347,16 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		goto err_put_ctx;
 	ctx->sq_counted = true;
 
-	spin_lock_irqsave(&tqp->lock, flags);
-	psn = tqp->send_psn & TBV_PSN_MASK;
-	tqp->send_psn = tbv_psn_next(psn);
-	spin_unlock_irqrestore(&tqp->lock, flags);
-	ctx->psn = psn;
-
-	tbv_qp_queue_send(tqp, ctx);
+	INIT_LIST_HEAD(&ctx->sqe.node);
+	ret = tbv_qp_queue_send(tqp, ctx);
+	if (ret)
+		goto err_put_ctx;
 	tbv_send_ctx_get(ctx);
 	ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
 	if (ret) {
 		if (tbv_qp_unqueue_send(tqp, ctx)) {
 			if (credit_consumed)
-				tbv_qp_return_remote_recv_credit(tqp);
+				tbv_qp_return_remote_recv_credit(tqp, credit_gen);
 			tbv_send_ctx_put(ctx);
 		}
 		tbv_send_ctx_put(ctx);
@@ -5921,11 +6370,11 @@ err_put_ctx:
 		tbv_qp_release_sendq_counted(tqp, &ctx->sq_counted);
 	tbv_send_ctx_put(ctx);
 	if (credit_consumed)
-		tbv_qp_return_remote_recv_credit(tqp);
+		tbv_qp_return_remote_recv_credit(tqp, credit_gen);
 	return ret;
 err_return_credit:
 	if (credit_consumed)
-		tbv_qp_return_remote_recv_credit(tqp);
+		tbv_qp_return_remote_recv_credit(tqp, credit_gen);
 err_release_segs:
 	tbv_release_send_segments(segs, nsegs);
 err_put_qp:
@@ -6373,12 +6822,13 @@ static void tbv_qp_advertise_recv_credits(struct tbv_qp *tqp)
 }
 
 static bool tbv_qp_try_consume_remote_recv_credit(struct tbv_qp *tqp,
-						  int *ret)
+						  int *ret, u32 *gen)
 {
 	unsigned long flags;
 	bool done = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
+	*gen = tqp->reset_gen;
 	if (tqp->closing || tqp->state == IB_QPS_ERR) {
 		*ret = -ECANCELED;
 		done = true;
@@ -6392,21 +6842,27 @@ static bool tbv_qp_try_consume_remote_recv_credit(struct tbv_qp *tqp,
 	return done;
 }
 
-static int tbv_qp_consume_remote_recv_credit(struct tbv_qp *tqp)
+/* *@gen: the reset generation the credit was taken in. */
+static int tbv_qp_consume_remote_recv_credit(struct tbv_qp *tqp, u32 *gen)
 {
 	int ret = -EAGAIN;
 
-	if (tbv_qp_try_consume_remote_recv_credit(tqp, &ret))
+	if (tbv_qp_try_consume_remote_recv_credit(tqp, &ret, gen))
 		return ret;
 	return -EAGAIN;
 }
 
-static void tbv_qp_return_remote_recv_credit(struct tbv_qp *tqp)
+/*
+ * Gives back a credit taken in reset generation @gen: not to a QP reset
+ * since, whose credits are the new peer's.
+ */
+static void tbv_qp_return_remote_recv_credit(struct tbv_qp *tqp, u32 gen)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	if (!tqp->closing && tqp->state != IB_QPS_ERR)
+	if (!tqp->closing && tqp->state != IB_QPS_ERR &&
+	    gen == tqp->reset_gen)
 		tqp->remote_recv_credits++;
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	wake_up_all(&tqp->credit_wait);
@@ -6877,7 +7333,8 @@ static void tbv_rx_fail_active_send(struct tbv_state *state, struct tbv_qp *tqp,
 	tbv_rx_finish_send(state, tqp, rx_path);
 }
 
-static void tbv_qp_flush_recv_wqes(struct tbv_qp *tqp)
+/* Flushes the receive queue, unless the QP was reset since @gen. */
+static void tbv_qp_flush_recv_wqes(struct tbv_qp *tqp, u32 gen)
 {
 	struct tbv_cq *recv_cq;
 
@@ -6891,7 +7348,8 @@ static void tbv_qp_flush_recv_wqes(struct tbv_qp *tqp)
 		unsigned long flags;
 
 		spin_lock_irqsave(&tqp->lock, flags);
-		if (!tqp->recv_count || !tqp->recvq) {
+		if (!tqp->recv_count || !tqp->recvq ||
+		    gen != tqp->reset_gen) {
 			spin_unlock_irqrestore(&tqp->lock, flags);
 			return;
 		}
@@ -6917,12 +7375,14 @@ static void tbv_qp_flush_recv_wqes(struct tbv_qp *tqp)
 	}
 }
 
-static void tbv_qp_flush_error(struct tbv_qp *tqp)
+/*
+ * Takes every SEND, WRITE and READ still queued and finishes it as
+ * flushed, and drops the READ responses owed to the peer. Each request is
+ * reported in posting order, or not at all if the QP was reset.
+ */
+static void tbv_qp_flush_sq(struct tbv_qp *tqp)
 {
 	LIST_HEAD(flush);
-
-	tbv_dmabuf_cancel_recv(tqp);
-	wake_up_all(&tqp->credit_wait);
 
 	if (tbv_dmabuf_verbs_enabled())
 		mutex_lock(&tqp->ack_lock);
@@ -6959,15 +7419,66 @@ static void tbv_qp_flush_error(struct tbv_qp *tqp)
 		list_del_init(&ctx->node);
 		tbv_read_resp_ctx_put(ctx);
 	}
+}
+
+/*
+ * Flushes a QP moved to ERR in reset generation @gen. Under flush_mutex,
+ * so a reset waits for it (tbv_qp_reset_finish); a flush whose QP was
+ * reset since does nothing more, and none flushes what the QP received or
+ * was given after the reset.
+ */
+static void tbv_qp_flush_error(struct tbv_qp *tqp, u32 gen)
+{
+	mutex_lock(&tqp->flush_mutex);
+	if (gen != tbv_qp_reset_gen(tqp))
+		goto out;
+	tbv_dmabuf_cancel_recv(tqp);
+	wake_up_all(&tqp->credit_wait);
+	tbv_qp_flush_sq(tqp);
 
 	mutex_lock(&tqp->rx_lock);
-	tbv_rx_fail_active_send(tqp->owner, tqp, NULL, IB_WC_WR_FLUSH_ERR);
-	tbv_rx_fail_active_write_locked(tqp->owner, tqp, NULL,
-					    IB_WC_WR_FLUSH_ERR);
-	tbv_qp_flush_reorder(tqp);
+	if (gen == tbv_qp_reset_gen(tqp)) {
+		tbv_rx_fail_active_send(tqp->owner, tqp, NULL,
+					IB_WC_WR_FLUSH_ERR);
+		tbv_rx_fail_active_write_locked(tqp->owner, tqp, NULL,
+						    IB_WC_WR_FLUSH_ERR);
+		tbv_qp_flush_reorder(tqp);
+	}
 	mutex_unlock(&tqp->rx_lock);
 
-	tbv_qp_flush_recv_wqes(tqp);
+	tbv_qp_flush_recv_wqes(tqp, gen);
+out:
+	mutex_unlock(&tqp->flush_mutex);
+}
+
+/*
+ * The rest of a move to RESET, after tbv_qp_reset_locked and outside
+ * the lock. An error work queued before the reset is cancelled, and a
+ * flush to ERR still running is waited for (flush_mutex): neither moves
+ * or flushes the QP once it may be used again. A DMA-BUF receive armed
+ * before the reset is canceled (its finish sees the new generation and
+ * reports nothing). Then the send queue is emptied without WCs
+ * (tbv_qp_sq_discard_locked), and RX drops, also without WCs, the
+ * message it was taking, the out-of-order ones it held, and the ACKs it
+ * remembered for duplicates: none belongs to the QP used again.
+ */
+static void tbv_qp_reset_finish(struct tbv_qp *tqp)
+{
+	if (cancel_work_sync(&tqp->error_work))
+		tbv_qp_put(tqp);
+	wake_up_all(&tqp->credit_wait);
+	mutex_lock(&tqp->flush_mutex);
+	/* A DMA-BUF receive armed before the reset ends first (no WC). */
+	tbv_dmabuf_cancel_recv(tqp);
+	tbv_qp_flush_sq(tqp);
+
+	mutex_lock(&tqp->rx_lock);
+	tbv_qp_flush_active_rx(tqp);
+	tbv_qp_flush_reorder(tqp);
+	memset(tqp->ack_history, 0, sizeof(tqp->ack_history));
+	tqp->rx_rnr_active = false;
+	mutex_unlock(&tqp->rx_lock);
+	mutex_unlock(&tqp->flush_mutex);
 }
 
 static bool tbv_rx_deliver_reorder_msg_locked(struct tbv_state *state,
@@ -7644,7 +8155,7 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 					struct tbv_qp *tqp,
 					const struct tbv_native_data_header *hdr,
 					const void *payload,
-					struct tbv_path *rx_path)
+					struct tbv_path *rx_path, u32 rx_gen)
 {
 	struct tbv_rx_message *msg = &tqp->rx_msg;
 	u32 total_len = hdr->imm_data;
@@ -7676,7 +8187,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	copy_offset = offset;
 	copy_len = hdr->length;
 
-	mutex_lock(&tqp->rx_lock);
+	if (!tbv_rx_lock_gen(tqp, rx_gen))
+		return;
 	if (tbv_rx_rnr_matches_locked(tqp, hdr->src_qp, psn)) {
 		if (!tbv_rx_rnr_is_first_retry_locked(tqp, hdr->src_qp, psn,
 						      hdr->remote_addr,
@@ -7971,7 +8483,7 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 					       struct tbv_qp *tqp,
 					       const struct tbv_native_data_header *hdr,
 					       const void *payload,
-					       struct tbv_path *rx_path)
+					       struct tbv_path *rx_path, u32 rx_gen)
 {
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
@@ -8008,7 +8520,8 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 	    !(tqp->attr.qp_access_flags & IB_ACCESS_REMOTE_WRITE))
 		goto bad_header;
 
-	mutex_lock(&tqp->rx_lock);
+	if (!tbv_rx_lock_gen(tqp, rx_gen))
+		return;
 	delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
@@ -8137,7 +8650,7 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 					      struct tbv_qp *tqp,
 					      const struct tbv_native_data_header *hdr,
 					      const void *payload,
-					      struct tbv_path *rx_path)
+					      struct tbv_path *rx_path, u32 rx_gen)
 {
 	struct tbv_rx_write *wrx = &tqp->rx_write;
 	const void *copy_payload = payload;
@@ -8155,7 +8668,7 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 
 	if (hdr->flags & TBV_NATIVE_DATA_F_BLOCK) {
 		tbv_rx_handle_block_write_fragment(state, tqp, hdr, payload,
-						   rx_path);
+						   rx_path, rx_gen);
 		return;
 	}
 
@@ -8180,7 +8693,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 		return;
 	}
 
-	mutex_lock(&tqp->rx_lock);
+	if (!tbv_rx_lock_gen(tqp, rx_gen))
+		return;
 	if (tbv_rx_rnr_matches_locked(tqp, hdr->src_qp, psn)) {
 		if (!tbv_rx_rnr_is_first_retry_locked(tqp, hdr->src_qp, psn,
 						      hdr->remote_addr,
@@ -8599,7 +9113,7 @@ static void tbv_rx_queue_rdma_read_req_work(
 static void tbv_rx_handle_rdma_read_req(struct tbv_state *state,
 					struct tbv_qp *tqp,
 					const struct tbv_native_data_header *hdr,
-					struct tbv_path *rx_path)
+					struct tbv_path *rx_path, u32 rx_gen)
 {
 	u32 psn = hdr->psn & TBV_PSN_MASK;
 	s32 delta;
@@ -8617,7 +9131,8 @@ static void tbv_rx_handle_rdma_read_req(struct tbv_state *state,
 		return;
 	}
 
-	mutex_lock(&tqp->rx_lock);
+	if (!tbv_rx_lock_gen(tqp, rx_gen))
+		return;
 	delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	if (delta < 0) {
 		tbv_rx_buffer_read_req_locked(state, tqp, rx_path, hdr, psn);
@@ -8830,6 +9345,7 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 {
 	struct tbv_qp *tqp;
 	enum tbv_rx_endpoint_status endpoint_status;
+	u32 rx_gen;
 
 	if (!state || !state->verbs_registered)
 		return;
@@ -8881,6 +9397,8 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		if (endpoint_status != TBV_RX_ENDPOINT_OK) {
 			if (endpoint_status == TBV_RX_ENDPOINT_QP_ERROR)
 				atomic64_inc(&state->data_rx_qp_error);
+			else if (endpoint_status == TBV_RX_ENDPOINT_UNCONNECTED)
+				atomic64_inc(&state->data_rx_unconnected_qp);
 			else
 				atomic64_inc(&state->data_rx_bad_peer);
 			tbv_qp_put(tqp);
@@ -8893,7 +9411,7 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		return;
 	}
 
-	endpoint_status = tbv_qp_validate_native_endpoint(tqp, hdr);
+	endpoint_status = tbv_qp_validate_native_endpoint(tqp, hdr, &rx_gen);
 	if (endpoint_status != TBV_RX_ENDPOINT_OK) {
 		if (endpoint_status == TBV_RX_ENDPOINT_UNCONNECTED)
 			atomic64_inc(&state->data_rx_unconnected_qp);
@@ -8912,9 +9430,17 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		bool saw_ack = false;
 		bool completed_ack = false;
 		bool completed_error = false;
+		u32 gen = rx_gen;
 
 		atomic64_inc(&state->data_rx_ack);
 		mutex_lock(&tqp->ack_lock);
+		/* The old peer's ACK, validated before a reset. */
+		if (gen != tbv_qp_reset_gen(tqp)) {
+			mutex_unlock(&tqp->ack_lock);
+			atomic64_inc(&state->data_rx_unconnected_qp);
+			tbv_qp_put(tqp);
+			return;
+		}
 		switch (hdr->imm_data) {
 		case TBV_NATIVE_SEND_ACK_OK:
 			status = 0;
@@ -8968,7 +9494,7 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		}
 		mutex_unlock(&tqp->ack_lock);
 		if (completed_error && completed_ack)
-			tbv_qp_mark_error(tqp);
+			tbv_qp_mark_error_gen(tqp, gen);
 		tbv_qp_put(tqp);
 		return;
 	}
@@ -8990,7 +9516,7 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 	}
 
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_READ_REQ) {
-		tbv_rx_handle_rdma_read_req(state, tqp, hdr, rx_path);
+		tbv_rx_handle_rdma_read_req(state, tqp, hdr, rx_path, rx_gen);
 		tbv_qp_put(tqp);
 		return;
 	}
@@ -9014,10 +9540,10 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_SEND ||
 	    hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM)
 		tbv_rx_handle_send_fragment(state, tqp, hdr, payload,
-					    rx_path);
+					    rx_path, rx_gen);
 	else
 		tbv_rx_handle_rdma_write_fragment(state, tqp, hdr, payload,
-						  rx_path);
+						  rx_path, rx_gen);
 	tbv_qp_put(tqp);
 }
 
@@ -9055,6 +9581,8 @@ struct tbv_dmabuf_recv_ctx {
 	u64 address;
 	/* A pre-armed credit inspects the head WQE without consuming it. */
 	u64 recv_popped;
+	/* The reset generation it was validated in. */
+	u32 gen;
 	bool has_recv;
 	bool peeked;
 };
@@ -9100,12 +9628,20 @@ static int tbv_dmabuf_send_finish(void *context, int status)
 {
 	struct tbv_send_ctx *send = context;
 	struct tbv_qp *tqp = send->tqp;
+	u32 gen = send->gen;
 	LIST_HEAD(complete);
+	bool stale;
 
 	/* The worker's reference survives the ordered completion drain. Local
-	 * descriptors and remote placement are both complete before success. */
+	 * descriptors and remote placement are both complete before success.
+	 * A send numbered before a reset left with it (its PSN may be a new
+	 * send's now): no completion, no error. A reset flushes the send
+	 * queue under ack_lock, so none starts between check and match. */
 	mutex_lock(&tqp->ack_lock);
-	tbv_qp_complete_send_ordered(tqp, send->psn, status, &complete, NULL);
+	stale = gen != tbv_qp_reset_gen(tqp);
+	if (!stale)
+		tbv_qp_complete_send_ordered(tqp, send->psn, status, &complete,
+					     NULL);
 	while (!list_empty(&complete)) {
 		struct tbv_send_ctx *pos = list_first_entry(&complete,
 							 struct tbv_send_ctx, node);
@@ -9115,9 +9651,9 @@ static int tbv_dmabuf_send_finish(void *context, int status)
 		tbv_send_ctx_put(pos);
 	}
 	mutex_unlock(&tqp->ack_lock);
-	if (status)
-		tbv_qp_queue_error(tqp);
-	else
+	if (!stale && status)
+		tbv_qp_queue_error_gen(tqp, gen);
+	else if (!stale)
 		atomic64_inc(&tqp->owner->data_rx_ack);
 	/* Drops exactly the reference and tx_pending reserved at submission.
 	 * No timeout is armed for a send already removed from pending_sends. */
@@ -9195,6 +9731,7 @@ static int tbv_dmabuf_recv_finish(void *context, int status)
 {
 	struct tbv_dmabuf_recv_ctx *ctx = context;
 	struct tbv_qp *tqp = ctx->tqp;
+	u32 gen = ctx->gen;
 	bool is_write = ctx->hdr.opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE ||
 			ctx->hdr.opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
 	bool imm = ctx->hdr.opcode == TBV_NATIVE_DATA_OP_SEND_IMM ||
@@ -9208,6 +9745,14 @@ static int tbv_dmabuf_recv_finish(void *context, int status)
 		return status;
 	}
 	mutex_lock(&tqp->rx_lock);
+	if (gen != tbv_qp_reset_gen(tqp)) {
+		/*
+		 * A transfer that crossed a reset: its WQE went with the reset,
+		 * without a WC, and the PSN state is the re-used QP's.
+		 */
+		mutex_unlock(&tqp->rx_lock);
+		goto out;
+	}
 	if (ctx->has_recv) {
 		struct tbv_cq *cq = container_of(tqp->base.recv_cq, struct tbv_cq, base);
 		struct ib_wc wc = {};
@@ -9232,7 +9777,8 @@ static int tbv_dmabuf_recv_finish(void *context, int status)
 		status ? TBV_NATIVE_SEND_ACK_ERROR : TBV_NATIVE_SEND_ACK_OK);
 	mutex_unlock(&tqp->rx_lock);
 	if (status)
-		tbv_qp_queue_error(tqp);
+		tbv_qp_queue_error_gen(tqp, gen);
+out:
 	tbv_mr_put(ctx->mr);
 	tbv_qp_put(tqp);
 	kfree(ctx);
@@ -9251,12 +9797,13 @@ int tbv_ibdev_dmabuf_begin(struct tbv_state *state, struct tbv_rail *rail,
 	u64 end, mr_end;
 	int old_status;
 	int ret = -EACCES;
+	u32 gen;
 
 	tqp = tbv_qp_get_by_num(state, hdr->dest_qp);
 	if (!tqp)
 		return -ENOENT;
 	if (tqp->type != IB_QPT_RC || !tbv_qp_allows_post(tqp) ||
-	    tbv_qp_validate_native_endpoint(tqp, hdr) != TBV_RX_ENDPOINT_OK ||
+	    tbv_qp_validate_native_endpoint(tqp, hdr, &gen) != TBV_RX_ENDPOINT_OK ||
 	    memcmp(tqp->rail->peer->remote_host_id, rail->peer->remote_host_id, 16)) {
 		tbv_qp_put(tqp);
 		return -EACCES;
@@ -9268,7 +9815,12 @@ int tbv_ibdev_dmabuf_begin(struct tbv_state *state, struct tbv_rail *rail,
 	}
 	ctx->tqp = tqp;
 	ctx->hdr = *hdr;
-	mutex_lock(&tqp->rx_lock);
+	ctx->gen = gen;
+	if (!tbv_rx_lock_gen(tqp, gen)) {
+		tbv_qp_put(tqp);
+		kfree(ctx);
+		return -EACCES;
+	}
 	if (hdr->psn != tqp->rx_expected_psn) {
 		ret = tbv_qp_ack_history_lookup_locked(tqp, hdr->psn, &old_status) ?
 			(old_status == TBV_NATIVE_SEND_ACK_OK ? TBV_DMABUF_DONE : -EIO) :
@@ -9353,6 +9905,7 @@ int tbv_ibdev_dmabuf_peek(struct tbv_state *state, struct tbv_rail *rail,
 	unsigned long flags;
 	u64 end, mr_end;
 	int ret = -EACCES;
+	u32 gen;
 
 	if ((hdr->opcode != TBV_NATIVE_DATA_OP_SEND &&
 	     hdr->opcode != TBV_NATIVE_DATA_OP_SEND_IMM) || !hdr->length)
@@ -9363,7 +9916,7 @@ int tbv_ibdev_dmabuf_peek(struct tbv_state *state, struct tbv_rail *rail,
 	mutex_lock(&tqp->rx_lock);
 	hdr->psn = tqp->rx_expected_psn;
 	if (tqp->type != IB_QPT_RC || !tbv_qp_allows_post(tqp) ||
-	    tbv_qp_validate_native_endpoint(tqp, hdr) != TBV_RX_ENDPOINT_OK ||
+	    tbv_qp_validate_native_endpoint(tqp, hdr, &gen) != TBV_RX_ENDPOINT_OK ||
 	    memcmp(tqp->rail->peer->remote_host_id, rail->peer->remote_host_id, 16))
 		goto put;
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -9384,6 +9937,7 @@ int tbv_ibdev_dmabuf_peek(struct tbv_state *state, struct tbv_rail *rail,
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	ctx->tqp = tqp;
 	ctx->hdr = *hdr;
+	ctx->gen = gen;
 	ctx->peeked = true;
 	ctx->mr = tbv_mr_get(state, ctx->wqe.lkey);
 	if (!ctx->mr || ctx->mr->dma_mr || ctx->mr->base.pd != tqp->base.pd ||
@@ -9441,7 +9995,7 @@ int tbv_ibdev_dmabuf_claim(struct tbv_dmabuf_buffer *buffer,
 		return -EINVAL;
 	mutex_lock(&tqp->rx_lock);
 	if (hdr->psn != tqp->rx_expected_psn || hdr->length != ctx->hdr.length ||
-	    !tbv_qp_allows_post(tqp))
+	    ctx->gen != tbv_qp_reset_gen(tqp) || !tbv_qp_allows_post(tqp))
 		goto out;
 	/* The sequence check and the removal share one lock hold, so the
 	 * consumed WQE is the one whose pages the credit armed. */

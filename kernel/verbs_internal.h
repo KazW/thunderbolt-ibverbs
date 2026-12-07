@@ -137,6 +137,7 @@ int tbv_host_dma_address(struct tbv_mr *mr, struct tbv_host_dma_map *map,
 
 struct tbv_state *tbv_ibdev_state(struct ib_device *ibdev);
 void tbv_ibdev_cq_overflow(struct ib_qp *qp);
+void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state);
 
 struct tbv_mr *tbv_mr_get(struct tbv_state *state, u32 key);
 

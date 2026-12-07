@@ -218,6 +218,14 @@ static int tbv_debugfs_configured_links_show(struct seq_file *s, void *unused)
 
 DEFINE_SHOW_ATTRIBUTE(tbv_debugfs_configured_links);
 
+static int tbv_debugfs_qps_show(struct seq_file *s, void *unused)
+{
+	tbv_ibdev_qps_debugfs_show(s, s->private);
+	return 0;
+}
+
+DEFINE_SHOW_ATTRIBUTE(tbv_debugfs_qps);
+
 int tbv_debugfs_init(struct tbv_state *state)
 {
 	state->debugfs_dir = debugfs_create_dir(TBV_DRV_NAME, NULL);
@@ -238,6 +246,8 @@ int tbv_debugfs_init(struct tbv_state *state)
 	tbv_control_debugfs_init(state, state->debugfs_dir);
 	debugfs_create_file("configured_links", 0444, state->debugfs_dir,
 			    state, &tbv_debugfs_configured_links_fops);
+	debugfs_create_file("qps", 0444, state->debugfs_dir, state,
+			    &tbv_debugfs_qps_fops);
 	return 0;
 }
 
