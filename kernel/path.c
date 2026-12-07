@@ -12,6 +12,7 @@
 #include <linux/wait_bit.h>
 
 #include "../proto/native_data.h"
+#include "../proto/tx_liveness.h"
 #include "tbv.h"
 #include "verbs_dmabuf.h"
 
@@ -591,6 +592,8 @@ static void tbv_path_set_state(struct tbv_path *path,
 /* How long a stalled CREDIT_SYNC path waits for credits before it asks. */
 #define TBV_CREDIT_PROBE_MS 2
 #define TBV_PATH_RX_DEAD_MS 3000
+/* Data waiting and nothing back from the remote for this long. */
+#define TBV_PATH_TX_STALE_MS 2000
 /* While quarantined: how often to ask the remote for its credit total. */
 #define TBV_PATH_RX_DEAD_PROBE_MS 1000
 
@@ -1176,6 +1179,7 @@ void tbv_path_init(struct tbv_path *path,
 	INIT_DELAYED_WORK(&path->credit_probe_work,
 			  tbv_path_credit_probe_work);
 	atomic_set(&path->tx_inflight, 0);
+	atomic_set(&path->tx_control_inflight, 0);
 	atomic_set(&path->tx_cancel_users, 0);
 	path->local_transmit_path = -1;
 	path->local_tx_hop = -1;
@@ -1365,6 +1369,8 @@ static void tbv_path_tx_complete_flush(struct tbv_path *path,
 				break;
 
 			list_del_init(&f->frame.list);
+			if (packet && packet->control)
+				atomic_dec(&path->tx_control_inflight);
 			f->packet = NULL;
 			f->done = NULL;
 			f->done_batch = NULL;
@@ -1614,6 +1620,59 @@ static void tbv_path_tx_irq_watch(struct tbv_path *path)
 }
 
 /*
+ * TX liveness. A path whose remote end is gone while this end still looks
+ * ready (the remote reloaded and its HELLO never reached this host, or
+ * this host's answers never reached it) takes frames and returns nothing:
+ * with E2E flow control they stay in the TX ring, otherwise they leave
+ * and no credit comes back, and once the credits are spent the rest wait
+ * in the queue. The sends those frames belong to never see them retire,
+ * so their ACK timers do not start. Progress is only what the remote end
+ * causes (tbv_tx_liveness_mark()): data credits it returns, or with E2E
+ * data TX completions. Control frames do not count: without E2E they
+ * complete locally, and credit requests and credit returns keep going
+ * while the remote takes no data. A path with no data waiting is idle,
+ * not dead. After TBV_PATH_TX_STALE_MS with data waiting and no
+ * progress, data selection leaves the path (rx_dead, cleared by the next
+ * credit, as for the credit stall quarantine) and the rail is reset,
+ * which completes the waiting frames with -ENETRESET so their sends go
+ * again over the host's other links. Not for paths without a peer
+ * (loopback) or not yet enabled.
+ */
+static void tbv_path_tx_watch(struct tbv_path *path)
+{
+	unsigned long flags;
+	bool credit_window;
+	bool waiting;
+	u64 mark;
+
+	if (path->state != TBV_PATH_TUNNEL_ENABLED || !path->rail ||
+	    !path->rail->peer || path->ring_ops != &tbv_hw_ring_ops) {
+		path->tx_watch_ticks = 0;
+		return;
+	}
+	spin_lock_irqsave(&path->tx_lock, flags);
+	waiting = atomic_read(&path->tx_inflight) >
+			  atomic_read(&path->tx_control_inflight) ||
+		  path->tx_data_queued || path->tx_zcopy_queued;
+	credit_window = path->tx_remote_data_credit_max != 0;
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	mark = tbv_tx_liveness_mark(path->cfg.e2e, credit_window,
+				    atomic64_read(&path->data_tx_completed),
+				    atomic64_read(&path->data_tx_credit_received));
+	if (!tbv_tx_liveness_tick(&path->tx_watch_mark, &path->tx_watch_ticks,
+				  waiting, mark, TBV_RX_WATCH_MS,
+				  TBV_PATH_TX_STALE_MS))
+		return;
+
+	WRITE_ONCE(path->rx_dead, true);
+	if (tbv_path_state(path))
+		atomic64_inc(&tbv_path_state(path)->data_path_tx_stale);
+	pr_warn_ratelimited("rail %u: data has waited %u ms and the remote end took none of it; data leaves the link and it is reset\n",
+			    path->rail->rail_id, TBV_PATH_TX_STALE_MS);
+	tbv_native_control_rail_stale(path->rail);
+}
+
+/*
  * Every second: if the RX ring holds a completed frame at the same tail as
  * a second ago, the ring's interrupt did not run in between (its status bit
  * stuck on an NHI without auto-clear, see tbv_ring_clear_int()). The ring
@@ -1676,6 +1735,7 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 	path->rx_watch_seen = done;
 	path->rx_watch_tail = tail;
 	tbv_path_tx_irq_watch(path);
+	tbv_path_tx_watch(path);
 	tbv_path_queue_delayed_work(path, &path->rx_watch_work,
 				    msecs_to_jiffies(TBV_RX_WATCH_MS));
 }
@@ -2375,9 +2435,22 @@ int tbv_path_enable_tunnel(struct tbv_path *path, struct tb_xdomain *xd,
 		/* A reset left the tunnel: reuse it, or move it. */
 		if (path->remote_transmit_path == remote_transmit_path) {
 			path->tunnel_kept = false;
+			WRITE_ONCE(path->tunnel_pinned, false);
 			tbv_path_set_state(path, TBV_PATH_TUNNEL_ENABLED);
 			tbv_path_schedule_tx(path);
 			return 0;
+		}
+		/*
+		 * After a stale reset the hop may still hold packets that
+		 * never left; disabling paths under them has wedged the hop
+		 * until a cold cycle. Leave the rail down instead.
+		 */
+		if (READ_ONCE(path->tunnel_pinned)) {
+			pr_warn_ratelimited("rail %u: remote hop changed from %d to %d after a stale reset; not moving the tunnel, which may still hold stuck packets\n",
+					    path->rail ? path->rail->rail_id : 0,
+					    path->remote_transmit_path,
+					    remote_transmit_path);
+			return -EBUSY;
 		}
 		ret = tbv_path_disable_tunnel(path, xd);
 		if (ret)
@@ -2432,6 +2505,7 @@ int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd)
 	tb_xdomain_release_in_hopid(xd, path->remote_transmit_path);
 	path->remote_transmit_path = -1;
 	path->tunnel_kept = false;
+	WRITE_ONCE(path->tunnel_pinned, false);
 	tbv_path_set_state(path, TBV_PATH_RING_STARTED);
 	return 0;
 }
@@ -3093,6 +3167,8 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			path->tx_free_count--;
 		}
 		atomic_inc(&path->tx_inflight);
+		if (packet->control)
+			atomic_inc(&path->tx_control_inflight);
 		spin_unlock_irqrestore(&path->tx_lock, flags);
 
 		if (packet->zcopy) {
@@ -3237,10 +3313,14 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			}
 			packet->queued = true;
 			path->tx_scheduling = false;
+			if (packet->control)
+				atomic_dec(&path->tx_control_inflight);
 			spin_unlock_irqrestore(&path->tx_lock, flags);
 			atomic_dec(&path->tx_inflight);
 			goto out_arm;
 		}
+		if (packet->control)
+			atomic_dec(&path->tx_control_inflight);
 		spin_unlock_irqrestore(&path->tx_lock, flags);
 		atomic_dec(&path->tx_inflight);
 		tbv_path_tx_packet_release(packet, ret);

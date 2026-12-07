@@ -234,6 +234,17 @@ struct tbv_path {
 	int rx_ring_vector;
 	int rx_ring_irq;
 	/*
+	 * TX liveness, checked by the same work: data frames wait on the path
+	 * (in the TX ring or queued for it) and the remote took none for
+	 * TBV_PATH_TX_STALE_MS (no data credit back, or with E2E no data TX
+	 * completion; ../proto/tx_liveness.h). The remote end takes
+	 * nothing, as when it reloaded and its end of the path is gone while
+	 * this end still looks ready: the path is quarantined (rx_dead) and
+	 * the rail reset (tbv_native_control_rail_stale()).
+	 */
+	u64 tx_watch_mark;
+	u32 tx_watch_ticks;
+	/*
 	 * Blocks of native sends whose frames this path still has to build
 	 * (ibdev.c). A work item builds them in order, in parallel with the
 	 * other paths, so post_send does not build large sends itself.
@@ -244,6 +255,8 @@ struct tbv_path {
 	u32 build_active;
 	struct delayed_work build_work;
 	atomic_t tx_inflight;
+	/* Of tx_inflight, the control frames: TX liveness watches data only. */
+	atomic_t tx_control_inflight;
 	/*
 	 * Frame cancellation (tbv_path_cancel_data_match()) against teardown:
 	 * tbv_path_destroy() sets tx_cancel_closed under tx_lock, then waits
@@ -304,6 +317,13 @@ struct tbv_path {
 	 */
 	bool tunnel_kept;
 	/*
+	 * A local_stale reset kept the tunnel with packets likely stuck in
+	 * the hop: the next enable reuses it but never moves it (no
+	 * tb_xdomain_disable_paths()/enable_paths()). Cleared once the
+	 * tunnel is reused or torn down with the path.
+	 */
+	bool tunnel_pinned;
+	/*
 	 * tbv_path_reset() is stopping the rings: TX frames it takes off
 	 * complete with -ENETRESET (lost, send again) rather than -ECANCELED.
 	 */
@@ -348,6 +368,11 @@ struct tbv_rail {
 	 * starts native work, which says HELLO itself.
 	 */
 	struct work_struct reset_work;
+	/* tbv_native_control_rail_stale(): decides on a reset under state->lock. */
+	struct work_struct stale_work;
+	/* Stale resets that repeat, and when the last began, for their backoff. */
+	unsigned long stale_reset_jiffies;
+	u8 stale_resets;
 	bool resetting;
 	bool reset_hello_seen;
 	u8 reset_reason;
@@ -626,10 +651,12 @@ void tbv_native_control_cancel_rail(struct tbv_rail *rail);
 enum tbv_rail_reset_reason {
 	TBV_RAIL_RESET_REMOTE_DOWN = 1,
 	TBV_RAIL_RESET_REMOTE_RESTART,
+	TBV_RAIL_RESET_LOCAL_STALE,
 };
 
 const char *tbv_rail_reset_reason_name(u8 reason);
 void tbv_native_control_send_rail_down(struct tbv_rail *rail);
+void tbv_native_control_rail_stale(struct tbv_rail *rail);
 void tbv_rail_key_init(struct tbv_rail_key *key, u64 route,
 		       u32 local_adapter, u32 remote_adapter, u32 path_id);
 int tbv_rail_key_cmp(const struct tbv_rail_key *a,

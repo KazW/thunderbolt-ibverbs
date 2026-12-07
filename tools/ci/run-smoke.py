@@ -13,6 +13,7 @@ C_TESTS = {
     "dmabuf-tx-fsm": [],
     "proto": [],
     "read-resp": [],
+    "tx-liveness": [],
     "ctrl-txn": [],
     "reliability": ["proto/reliability.c"],
     "identity": ["proto/identity.c"],

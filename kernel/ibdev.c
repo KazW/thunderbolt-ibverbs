@@ -69,6 +69,12 @@ static_assert(TBV_RX_REORDER_MAX_FRAGS <= U16_MAX,
 #define TBV_QP_TIMEOUT_DEFAULT_MS 5000
 #define TBV_QP_TIMEOUT_WORK_INTERVAL_MS 1000
 #define TBV_SEND_MAX_RETRIES 7
+/*
+ * The least a send's frames may wait to leave before it fails: longer than
+ * the path TX liveness check (path.c) takes to reset a path whose remote
+ * end takes nothing, which sends them again over other links.
+ */
+#define TBV_SEND_TX_STUCK_MIN_MS 5000
 #define TBV_SEND_RNR_RETRIES_INFINITE ((u8)~0u)
 #define TBV_READ_RESP_RETRY_MS 100
 #define TBV_READ_RESP_MAX_RETRIES 3
@@ -507,6 +513,11 @@ struct tbv_send_ctx {
 	 * budget fails as retries exhausted.
 	 */
 	unsigned long busy_jiffies;
+	/*
+	 * When the send's frames last made progress: posted, or one retired.
+	 * Under tqp->lock. Bounds how long its frames may wait to leave.
+	 */
+	unsigned long tx_progress_jiffies;
 	u64 wr_id;
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE];
 	int nsegs;
@@ -1391,6 +1402,7 @@ static void tbv_send_mark_queued(struct tbv_send_ctx *send,
 				 unsigned long now)
 {
 	send->queued_jiffies = now;
+	send->tx_progress_jiffies = now;
 	if (!send->first_queued_jiffies)
 		send->first_queued_jiffies = now;
 }
@@ -1657,6 +1669,7 @@ static int tbv_qp_queue_send_locked(struct tbv_qp *tqp,
 	tbv_send_ctx_get(send);
 	send->queued_jiffies = 0;
 	send->first_queued_jiffies = 0;
+	send->tx_progress_jiffies = jiffies;
 	send->pending = true;
 	send->retrying = false;
 	send->rnr_waiting = false;
@@ -4467,6 +4480,7 @@ static void tbv_send_retire_frames(struct tbv_send_ctx *send, u32 frames,
 	if (!send->retryable)
 		return;
 	spin_lock_irqsave(&tqp->lock, flags);
+	send->tx_progress_jiffies = jiffies;
 	tx_drained = atomic_sub_and_test(frames, &send->tx_pending);
 	if (tx_drained) {
 		send->retrying = false;
@@ -4570,12 +4584,15 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 {
 	struct tbv_send_ctx *send, *send_tmp;
 	struct tbv_read_ctx *read, *read_tmp;
+	unsigned long stuck_timeout;
 	u32 attempts;
 	bool busy;
 	unsigned long flags;
 	bool need_resched = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
+	stuck_timeout = max(tbv_qp_rx_timeout_jiffies_locked(tqp, timeout),
+			    msecs_to_jiffies(TBV_SEND_TX_STUCK_MIN_MS));
 	list_for_each_entry_safe(send, send_tmp, &tqp->pending_sends, node) {
 		u8 max_retries = send->max_retries;
 		unsigned long send_timeout =
@@ -4640,13 +4657,41 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			continue;
 		}
 
+		/*
+		 * The ACK timer starts once the send's frames have left. A
+		 * frame that never leaves (on a path whose remote end takes
+		 * nothing) would keep it from starting for good: once its
+		 * frames have made no progress for the QP's whole retry
+		 * budget, and for longer than the path's TX liveness check
+		 * needs to reset such a path and send them again elsewhere,
+		 * the send fails as retries exhausted.
+		 */
+		if (send->retryable && atomic_read(&send->tx_pending)) {
+			if (!tbv_qp_entry_expired(send->tx_progress_jiffies,
+						  now, stuck_timeout)) {
+				need_resched = true;
+				continue;
+			}
+			atomic64_inc(&tqp->owner->data_wr_tx_stuck);
+			pr_warn_ratelimited("qp %u: send psn %u: %u frames did not leave for %u ms; failing it\n",
+					    tqp->base.qp_num, send->psn,
+					    atomic_read(&send->tx_pending),
+					    jiffies_to_msecs(now -
+							     send->tx_progress_jiffies));
+			if (!send->ready) {
+				send->ready = true;
+				send->completion_status = -ETIMEDOUT;
+				send->retrying = false;
+				send->rnr_waiting = false;
+			}
+			if (tx_failed)
+				*tx_failed = true;
+			tbv_qp_drain_ready_sends_locked(tqp, completed_sends);
+			continue;
+		}
 		if (!tbv_qp_entry_expired(send->queued_jiffies, now,
 					  send_timeout))
 			continue;
-		if (send->retryable && atomic_read(&send->tx_pending)) {
-			need_resched = true;
-			continue;
-		}
 		if (send->retryable && max_retries && send->retrying) {
 			if (!tbv_qp_entry_expired(send->queued_jiffies, now,
 						  timeout)) {

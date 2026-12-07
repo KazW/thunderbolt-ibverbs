@@ -17,6 +17,7 @@
 #include <net/ipv6.h>
 
 #include "../proto/native_wire.h"
+#include "../proto/tx_liveness.h"
 #include "tbv.h"
 #include "verbs_control.h"
 
@@ -35,6 +36,7 @@
 
 static void tbv_native_control_work(struct work_struct *work);
 static void tbv_native_control_reset_work(struct work_struct *work);
+static void tbv_native_control_stale_work(struct work_struct *work);
 
 static bool credit_sync = true;
 module_param(credit_sync, bool, 0444);
@@ -198,6 +200,7 @@ void tbv_native_control_init_rail(struct tbv_rail *rail,
 	rail->peer = peer;
 	INIT_DELAYED_WORK(&rail->native_work, tbv_native_control_work);
 	INIT_WORK(&rail->reset_work, tbv_native_control_reset_work);
+	INIT_WORK(&rail->stale_work, tbv_native_control_stale_work);
 	rail->local_tag = tbv_native_control_new_tag();
 }
 
@@ -231,6 +234,8 @@ void tbv_native_control_cancel_rail(struct tbv_rail *rail)
 	 * A reset that has not run yet holds a rail reference. One that runs
 	 * sees native_work_stop and does not start native work again.
 	 */
+	if (cancel_work_sync(&rail->stale_work))
+		tbv_rail_put(rail);
 	if (cancel_work_sync(&rail->reset_work))
 		tbv_rail_put(rail);
 	cancel_delayed_work_sync(&rail->native_work);
@@ -846,6 +851,8 @@ const char *tbv_rail_reset_reason_name(u8 reason)
 		return "remote_down";
 	case TBV_RAIL_RESET_REMOTE_RESTART:
 		return "remote_restart";
+	case TBV_RAIL_RESET_LOCAL_STALE:
+		return "local_stale";
 	default:
 		return "none";
 	}
@@ -1026,6 +1033,97 @@ void tbv_native_control_send_rail_down(struct tbv_rail *rail)
 			peer->peer_id, rail->rail_id);
 }
 
+/*
+ * The path's TX liveness check found that the remote end takes nothing
+ * (tbv_path_tx_watch()); called from that work, which must not take
+ * state->lock. Data selection has already left the path (rx_dead).
+ */
+void tbv_native_control_rail_stale(struct tbv_rail *rail)
+{
+	if (!rail->peer || !refcount_inc_not_zero(&rail->refcnt))
+		return;
+	if (!queue_work(system_long_wq, &rail->stale_work))
+		tbv_rail_put(rail);
+}
+
+/*
+ * Resets a stale rail as a new incarnation: a new local tag, so the
+ * remote's next HELLO from this end resets its end too if it is still
+ * negotiated with the old one, and native work negotiates again, as after
+ * a restarted remote. The frames waiting on the path complete with
+ * -ENETRESET and their sends go again over the host's other links. If the
+ * remote end is gone, HELLO fails and the rail stays out of data
+ * selection until it answers. A remote without
+ * TBV_NATIVE_WIRE_CAP_RAIL_DOWN would not reset its end on the new tag,
+ * and the two ends' credit and sequence state would disagree: for it the
+ * rail only stays quarantined, until a credit comes back, and the sends
+ * whose frames wait there fail by their ACK timeout.
+ *
+ * A remote that answers HELLO but takes no data goes stale again soon
+ * after each reset. Resets that repeat back off (tbv_stale_reset_backoff_ms():
+ * at most one per 10 s, the wait doubling up to 2 min); one that comes
+ * too soon is left for a later check, with the rail still out of data
+ * selection.
+ *
+ * The reset keeps the USB4 tunnel (tbv_path_reset(): tunnel_kept) and
+ * only stops and restarts this end's rings. A stale path most likely has
+ * packets stuck in the hop, and toggling a tunnel with packets in flight
+ * has wedged the hop until a cold cycle, so the tunnel is pinned
+ * (tunnel_pinned): if the renegotiation after the reset names another
+ * remote hop, tbv_path_enable_tunnel() refuses to move the tunnel rather
+ * than disable and enable paths, and the rail stays down.
+ */
+static void tbv_native_control_stale_work(struct work_struct *work)
+{
+	struct tbv_rail *rail = container_of(work, struct tbv_rail,
+					     stale_work);
+	struct tbv_state *state = rail->peer->state;
+	unsigned long now = jiffies;
+	u32 backoff_ms = 0;
+	bool deferred = false;
+	bool queue = false;
+	u16 old_tag = 0;
+
+	mutex_lock(&state->lock);
+	if (READ_ONCE(rail->path.rx_dead) && rail->native_negotiated &&
+	    (rail->remote_caps & TBV_NATIVE_WIRE_CAP_RAIL_DOWN)) {
+		if (rail->stale_resets &&
+		    time_after_eq(now, rail->stale_reset_jiffies +
+				  msecs_to_jiffies(TBV_STALE_RESET_QUIET_MS)))
+			rail->stale_resets = 0;
+		backoff_ms = tbv_stale_reset_backoff_ms(rail->stale_resets);
+		if (backoff_ms &&
+		    time_before(now, rail->stale_reset_jiffies +
+				msecs_to_jiffies(backoff_ms))) {
+			deferred = true;
+		} else {
+			queue = tbv_native_control_start_reset_locked(
+				rail, TBV_RAIL_RESET_LOCAL_STALE);
+		}
+		if (queue) {
+			WRITE_ONCE(rail->path.tunnel_pinned, true);
+			old_tag = rail->local_tag;
+			rail->local_tag = tbv_native_control_new_tag();
+			rail->stale_reset_jiffies = now;
+			if (rail->stale_resets < U8_MAX)
+				rail->stale_resets++;
+		}
+	}
+	mutex_unlock(&state->lock);
+
+	if (queue) {
+		pr_warn_ratelimited("peer %u rail %u: the remote end takes nothing; resetting the path as a new incarnation (tag 0x%04x, was 0x%04x)\n",
+				    rail->peer->peer_id, rail->rail_id,
+				    READ_ONCE(rail->local_tag), old_tag);
+		tbv_native_control_queue_reset(rail);
+	} else if (deferred) {
+		pr_warn_ratelimited("peer %u rail %u: the remote end still takes nothing; next reset no sooner than %u ms after the last\n",
+				    rail->peer->peer_id, rail->rail_id,
+				    backoff_ms);
+	}
+	tbv_rail_put(rail);
+}
+
 static void tbv_native_control_reset_work(struct work_struct *work)
 {
 	struct tbv_rail *rail = container_of(work, struct tbv_rail,
@@ -1063,7 +1161,8 @@ static void tbv_native_control_reset_work(struct work_struct *work)
 	rail->native_remote_ready = false;
 	stop = rail->removing || READ_ONCE(rail->native_work_stop);
 	restart = rail->reset_hello_seen ||
-		  reason == TBV_RAIL_RESET_REMOTE_RESTART;
+		  reason == TBV_RAIL_RESET_REMOTE_RESTART ||
+		  reason == TBV_RAIL_RESET_LOCAL_STALE;
 	rail->reset_hello_seen = false;
 	if (!stop && restart) {
 		rail->native_attempts = 0;
