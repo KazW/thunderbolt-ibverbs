@@ -49,6 +49,7 @@
 	C(data_path_tx_stale) \
 	C(data_wr_rnr_retry_exhausted) \
 	C(data_wr_timeout) \
+	C(data_wr_flushed_post) \
 	C(data_tx_accepted) \
 	C(data_tx_posted) \
 	C(data_tx_completed) \

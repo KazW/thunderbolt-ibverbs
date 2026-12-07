@@ -1214,9 +1214,10 @@ void tbv_ibdev_cq_overflow(struct ib_qp *qp)
 }
 
 /*
- * Whether a work request may be posted: not while closing, in RESET, or
- * in ERR, where a post fails at once (it is not queued to complete as a
- * flush error).
+ * Whether a work request may be posted to run: not while closing, in
+ * RESET, or in ERR. In ERR a post is taken and completes as a flush error
+ * in order (tbv_post_send_flushed(), tbv_post_recv_impl()), as IB has it;
+ * in RESET or while closing it fails at once.
  */
 static bool tbv_qp_takes_posts_locked(struct tbv_qp *tqp)
 {
@@ -1605,7 +1606,7 @@ static void tbv_qp_sq_release(struct tbv_qp *tqp)
 			report = true;
 		} else if (e->wc.status != IB_WC_SUCCESS) {
 			tqp->sq_flushing = true;
-			failed = true;
+			failed = (tqp->state != IB_QPS_ERR);
 			report = true;
 			gen = tqp->reset_gen;
 		}
@@ -4262,8 +4263,7 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	}
 
 	if (attr_mask & IB_QP_STATE) {
-		flush_error = cur_state != IB_QPS_ERR &&
-			      attr->qp_state == IB_QPS_ERR;
+		flush_error = attr->qp_state == IB_QPS_ERR;
 		reset = cur_state != IB_QPS_RESET &&
 			attr->qp_state == IB_QPS_RESET;
 		tqp->state = attr->qp_state;
@@ -7150,7 +7150,84 @@ static void tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
 	}
 }
 
-static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
+static enum ib_wc_opcode tbv_wr_wc_opcode(enum ib_wr_opcode opcode)
+{
+	switch (opcode) {
+	case IB_WR_RDMA_WRITE:
+	case IB_WR_RDMA_WRITE_WITH_IMM:
+		return IB_WC_RDMA_WRITE;
+	case IB_WR_RDMA_READ:
+		return IB_WC_RDMA_READ;
+	default:
+		return IB_WC_SEND;
+	}
+}
+
+/*
+ * A work request posted to a QP in ERR completes as a flush error behind
+ * the requests posted before it, as IB has it: ib_drain_sq() moves the QP
+ * to ERR, posts a marker and waits for its WC. Nothing is sent and the
+ * request's buffers are not looked at. It takes a send queue slot until
+ * its WC is reported. A QP in RESET or closing (or a GSI QP) refuses it.
+ */
+static int tbv_post_send_flushed(struct tbv_qp *tqp,
+				 const struct ib_send_wr *wr)
+{
+	struct tbv_send_ctx *ctx;
+	unsigned long flags;
+	int ret = 0;
+
+	if (tqp->type == IB_QPT_GSI || READ_ONCE(tqp->state) != IB_QPS_ERR ||
+	    !tbv_qp_get_live(tqp))
+		return -EINVAL;
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		tbv_qp_put(tqp);
+		return -ENOMEM;
+	}
+	atomic64_inc(&tqp->owner->data_wr_live);
+	ctx->tqp = tqp;
+	refcount_set(&ctx->refs, 1);
+	spin_lock_init(&ctx->lock);
+	INIT_LIST_HEAD(&ctx->node);
+	INIT_LIST_HEAD(&ctx->retry_node);
+	INIT_LIST_HEAD(&ctx->hold_node);
+	INIT_LIST_HEAD(&ctx->sqe.node);
+	ctx->wr_id = wr->wr_id;
+	ctx->wc_opcode = tbv_wr_wc_opcode(wr->opcode);
+	ctx->completed = true;
+	ctx->sqe.wc.wr_id = wr->wr_id;
+	ctx->sqe.wc.status = IB_WC_WR_FLUSH_ERR;
+	ctx->sqe.wc.opcode = ctx->wc_opcode;
+	ctx->sqe.wc.qp = &tqp->base;
+	ctx->sqe.wc.port_num = 1;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (tqp->closing || tqp->state != IB_QPS_ERR) {
+		ret = -EINVAL;
+	} else if (tqp->sendq_count >= tqp->init_attr.cap.max_send_wr) {
+		ret = -ENOMEM;
+	} else {
+		/* The entry takes the post's reference. */
+		tqp->sendq_count++;
+		ctx->sq_counted = true;
+		ctx->sqe.is_read = false;
+		ctx->sqe.done = true;
+		ctx->sqe.report = true;
+		ctx->sqe.discard = false;
+		list_add_tail(&ctx->sqe.node, &tqp->sq_order);
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (ret) {
+		tbv_send_ctx_put(ctx);
+		return ret;
+	}
+	atomic64_inc(&tqp->owner->data_wr_flushed_post);
+	tbv_qp_sq_release(tqp);
+	return 0;
+}
+
+static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE] = {};
 	struct tbv_send_ctx *ctx;
@@ -7168,9 +7245,6 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 			wr->opcode == IB_WR_RDMA_WRITE_WITH_IMM;
 	bool write_with_imm = wr->opcode == IB_WR_RDMA_WRITE_WITH_IMM;
 	int ret;
-
-	if (READ_ONCE(tqp->dmabuf_draining) || !tbv_qp_allows_post(tqp))
-		return -EINVAL;
 
 	if (tqp->type == IB_QPT_GSI)
 		return tbv_post_gsi_send(tqp, wr);
@@ -7362,6 +7436,21 @@ err_put_qp:
 	return ret;
 }
 
+static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
+{
+	int ret;
+
+	if (READ_ONCE(tqp->dmabuf_draining))
+		return -EINVAL;
+	if (!tbv_qp_allows_post(tqp))
+		return tbv_post_send_flushed(tqp, wr);
+	ret = tbv_post_send_normal(tqp, wr);
+	if ((ret == -EINVAL || ret == -ECANCELED) &&
+	    READ_ONCE(tqp->state) == IB_QPS_ERR && !READ_ONCE(tqp->closing))
+		return tbv_post_send_flushed(tqp, wr);
+	return ret;
+}
+
 static int tbv_post_send_impl(struct ib_qp *qp, const struct ib_send_wr *wr,
 			 const struct ib_send_wr **bad_wr)
 {
@@ -7454,43 +7543,59 @@ static int tbv_post_recv_impl(struct ib_qp *qp, const struct ib_recv_wr *wr,
 	unsigned long flags;
 	const struct ib_recv_wr *cur;
 	u32 posted = 0;
+	bool flush = false;
+	u32 gen = 0;
 	int ret;
-
-	if (!tbv_qp_allows_post(tqp)) {
-		if (bad_wr)
-			*bad_wr = wr;
-		return -EINVAL;
-	}
 
 	for (cur = wr; cur; cur = cur->next) {
 		const struct ib_sge *sge = NULL;
+		bool in_err = (READ_ONCE(tqp->state) == IB_QPS_ERR);
+		bool sge_validated = false;
 
-		if (cur->num_sge > 1) {
-			ret = -EINVAL;
-			goto err_bad;
-		}
-		if (cur->num_sge == 1) {
-			sge = cur->sg_list;
-			if (!sge) {
+retry_wr:
+		if (!in_err && !sge_validated) {
+			if (cur->num_sge > 1) {
 				ret = -EINVAL;
 				goto err_bad;
 			}
-			ret = tbv_validate_recv_sge(tqp, sge);
-			if (ret)
-				goto err_bad;
+			if (cur->num_sge == 1) {
+				sge = cur->sg_list;
+				if (!sge) {
+					ret = -EINVAL;
+					goto err_bad;
+				}
+				ret = tbv_validate_recv_sge(tqp, sge);
+				if (ret)
+					goto err_bad;
+			}
+			sge_validated = true;
 		}
 
 		spin_lock_irqsave(&tqp->lock, flags);
 		if (tqp->closing || tqp->state == IB_QPS_RESET ||
-		    tqp->state == IB_QPS_ERR) {
+		    (tqp->state == IB_QPS_ERR && tqp->type == IB_QPT_GSI)) {
 			spin_unlock_irqrestore(&tqp->lock, flags);
 			ret = -EINVAL;
 			goto err_bad;
+		}
+		if (tqp->state != IB_QPS_ERR && !sge_validated) {
+			spin_unlock_irqrestore(&tqp->lock, flags);
+			in_err = false;
+			goto retry_wr;
 		}
 		if (tqp->recv_count == tqp->recvq_size) {
 			spin_unlock_irqrestore(&tqp->lock, flags);
 			ret = -ENOMEM;
 			goto err_bad;
+		}
+		/*
+		 * In ERR the WQE is queued and flushed below, behind the ones
+		 * posted before it, as IB has it (ib_drain_rq()).
+		 */
+		if (tqp->state == IB_QPS_ERR) {
+			flush = true;
+			gen = tqp->reset_gen;
+			sge = NULL;
 		}
 
 		tbv_recv_wqe_set_wr(tqp, &tqp->recvq[tqp->recv_tail], cur);
@@ -7504,6 +7609,8 @@ static int tbv_post_recv_impl(struct ib_qp *qp, const struct ib_recv_wr *wr,
 		spin_unlock_irqrestore(&tqp->lock, flags);
 	}
 
+	if (flush)
+		goto flush;
 	if (posted)
 		tbv_qp_advertise_recv_credits(tqp);
 	if (posted)
@@ -7515,8 +7622,15 @@ static int tbv_post_recv_impl(struct ib_qp *qp, const struct ib_recv_wr *wr,
 	}
 	return 0;
 
+flush:
+	/* Serialized with a flush to ERR still running, which keeps order. */
+	tbv_qp_flush_error(tqp, gen);
+	return 0;
+
 err_bad:
-	if (posted)
+	if (flush && posted)
+		tbv_qp_flush_error(tqp, gen);
+	else if (posted)
 		tbv_qp_advertise_recv_credits(tqp);
 	if (bad_wr)
 		*bad_wr = cur;
