@@ -165,9 +165,9 @@ bool tbv_route_find_gid_locked(struct tbv_state *state, const u8 gid[16],
 			       u8 host[16], u16 *node_id);
 u16 tbv_route_host_node_locked(struct tbv_state *state, const u8 host[16]);
 int tbv_route_next_hop_locked(struct tbv_state *state, u16 dst,
-			      u8 via[16], u16 *via_node);
+			      u8 via[16], u16 *via_node, u32 *bw_mbps);
 int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
-			    u16 *via_node);
+			    u16 *via_node, u32 *bw_mbps);
 bool tbv_route_qp_reachable_locked(struct tbv_state *state, u16 dst,
 				   u16 via);
 /* Moves routed QPs whose route is gone to ERR (ibdev.c). */

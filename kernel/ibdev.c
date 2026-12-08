@@ -79,6 +79,10 @@ static_assert(TBV_RX_REORDER_MAX_FRAGS <= U16_MAX,
 #define TBV_SEND_RNR_RETRIES_INFINITE ((u8)~0u)
 #define TBV_READ_RESP_RETRY_MS 100
 #define TBV_READ_RESP_MAX_RETRIES 3
+#define TBV_PACE_INIT_WINDOW 256u
+#define TBV_PACE_MIN_WINDOW 16u
+#define TBV_PACE_MAX_WINDOW 1024u
+#define TBV_PACE_SLACK_FRAMES 64u
 #define TBV_GSI_QPN 1
 #define TBV_GSI_MAD_META_SIZE 40
 #define TBV_GSI_MAD_META_SGID_OFF 0
@@ -479,6 +483,17 @@ struct tbv_qp {
 	 */
 	u16 route_dst;
 	u16 route_via;
+	u32 route_bw_mbps;
+	u32 pace_window;
+	u32 pace_max_window;
+	u32 pace_inflight;
+	u64 pace_rtt_us;
+	u32 pace_acked_frames;
+	u64 pace_last_reduce_ns;
+	u32 read_resp_window;
+	u32 read_resp_inflight;
+	u32 read_resp_acked_frames;
+	u64 read_resp_last_reduce_ns;
 };
 
 struct tbv_ah {
@@ -552,6 +567,8 @@ struct tbv_send_ctx {
 	u32 psn;
 	/* The reset generation it was numbered in. */
 	u32 gen;
+	u32 nfrags;
+	u64 sent_ns;
 	enum tbv_native_data_op opcode;
 	enum ib_wc_opcode wc_opcode;
 	atomic_t tx_pending;
@@ -571,6 +588,8 @@ struct tbv_send_ctx {
 	bool recv_credit_required;
 	bool solicited;
 	bool sq_counted;
+	bool pace_deferred;
+	bool pace_charged;
 };
 
 struct tbv_read_ctx {
@@ -592,6 +611,8 @@ struct tbv_read_ctx {
 	u32 rkey;
 	u32 psn;
 	u32 total_len;
+	u32 nfrags;
+	u64 sent_ns;
 	u32 received;
 	u32 resp_buffered_bytes;
 	int nsegs;
@@ -602,6 +623,8 @@ struct tbv_read_ctx {
 	bool dispatched;
 	bool sq_counted;
 	bool retry_sent;
+	bool pace_deferred;
+	bool pace_charged;
 	/*
 	 * Request frames handed to a path whose TX completion has not run
 	 * yet; a timed-out request is sent again only once this is zero, so
@@ -634,6 +657,8 @@ struct tbv_read_resp_ctx {
 	/* Stable RDMA_READ payload snapshot; retries must not re-read the MR. */
 	void *data;
 	u32 data_len;
+	u32 nfrags;
+	u64 sent_ns;
 	unsigned long queued_jiffies;
 	/*
 	 * When the responder took the request. The response is held for the
@@ -647,6 +672,8 @@ struct tbv_read_resp_ctx {
 	bool response_sent;
 	bool retrying;
 	bool closing;
+	bool pace_deferred;
+	bool pace_charged;
 	/*
 	 * The requester sent the request again (its timeout expired with
 	 * the response not complete): the next resend answers it and does
@@ -750,6 +777,7 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 static bool tbv_qp_hold_send_locked(struct tbv_qp *tqp,
 				    struct tbv_send_ctx *send);
 static void tbv_qp_release_held_sends(struct tbv_qp *tqp);
+static void tbv_qp_dispatch_deferred_read_resps(struct tbv_qp *tqp);
 static void tbv_release_send_segments(struct tbv_send_segment *segs,
 				      int nsegs);
 static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
@@ -1168,6 +1196,9 @@ void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state)
 		unsigned long flags;
 		u32 order = 0, order_done = 0, sends = 0, reads = 0;
 		u32 sendq, max_wr, inflight, recv, reset_gen;
+		u32 route_dst = 0, pace_w = 0, pace_max_w = 0, pace_inflight = 0;
+		u32 resp_w = 0, resp_inflight = 0;
+		u64 rtt_us = 0;
 		bool releasing, flushing, closing;
 		int qp_state;
 
@@ -1202,12 +1233,27 @@ void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state)
 		flushing = found->sq_flushing;
 		closing = found->closing;
 		qp_state = found->state;
+		route_dst = found->route_dst;
+		if (route_dst) {
+			pace_w = found->pace_window;
+			pace_max_w = found->pace_max_window;
+			pace_inflight = found->pace_inflight;
+			rtt_us = found->pace_rtt_us;
+			resp_w = found->read_resp_window;
+			resp_inflight = found->read_resp_inflight;
+		}
 		spin_unlock_irqrestore(&found->lock, flags);
 
-		seq_printf(s, "qp %u state=%d reset_gen=%u sendq=%u/%u sq_order=%u sq_done=%u sq_releasing=%u sq_flushing=%u pending_sends=%u pending_reads=%u reads_inflight=%u recv=%u closing=%u\n",
+		seq_printf(s, "qp %u state=%d reset_gen=%u sendq=%u/%u sq_order=%u sq_done=%u sq_releasing=%u sq_flushing=%u pending_sends=%u pending_reads=%u reads_inflight=%u recv=%u closing=%u",
 			   found->base.qp_num, qp_state, reset_gen, sendq,
 			   max_wr, order, order_done, releasing, flushing,
 			   sends, reads, inflight, recv, closing);
+		if (route_dst)
+			seq_printf(s, " pace_w=%u/%u pace_inflight=%u rtt_us=%llu resp_w=%u resp_inflight=%u",
+				   pace_w, pace_max_w, pace_inflight,
+				   (unsigned long long)rtt_us,
+				   resp_w, resp_inflight);
+		seq_putc(s, '\n');
 		tbv_qp_put(found);
 	}
 }
@@ -1472,6 +1518,7 @@ static bool tbv_rx_reack_duplicate_locked(struct tbv_state *state,
 static void tbv_send_mark_queued(struct tbv_send_ctx *send,
 				 unsigned long now)
 {
+	now = now ?: 1;
 	send->queued_jiffies = now;
 	send->tx_progress_jiffies = now;
 	if (!send->first_queued_jiffies)
@@ -1701,11 +1748,132 @@ static void tbv_qp_sq_discard_locked(struct tbv_qp *tqp)
  * receive credits either way, nor the peer they came from. What RX holds
  * under rx_lock is cleared by tbv_qp_reset_finish.
  */
+static u32 tbv_msg_nfrags(u32 total_len)
+{
+	return max_t(u32, DIV_ROUND_UP(total_len, TBV_NATIVE_DATA_MAX_PAYLOAD),
+		     1u);
+}
+
+static u32 tbv_pace_compute_max_window(u32 bw_mbps, u64 rtt_us)
+{
+	u64 bdp_frames;
+
+	if (!bw_mbps || !rtt_us)
+		return TBV_PACE_MAX_WINDOW;
+	bdp_frames = div_u64((u64)bw_mbps * rtt_us, 8ULL * 4096ULL) +
+		     TBV_PACE_SLACK_FRAMES;
+	return (u32)clamp_t(u64, bdp_frames, TBV_PACE_MIN_WINDOW,
+			    TBV_PACE_MAX_WINDOW);
+}
+
+static void tbv_qp_pace_init_locked(struct tbv_qp *tqp, u32 bw_mbps)
+{
+	lockdep_assert_held(&tqp->lock);
+	tqp->route_bw_mbps = bw_mbps;
+	tqp->pace_window = TBV_PACE_INIT_WINDOW;
+	tqp->pace_max_window = TBV_PACE_MAX_WINDOW;
+	tqp->pace_inflight = 0;
+	tqp->pace_rtt_us = 0;
+	tqp->pace_acked_frames = 0;
+	tqp->pace_last_reduce_ns = 0;
+	tqp->read_resp_window = TBV_PACE_INIT_WINDOW;
+	tqp->read_resp_inflight = 0;
+	tqp->read_resp_acked_frames = 0;
+	tqp->read_resp_last_reduce_ns = 0;
+}
+
+static bool tbv_qp_pace_can_admit_locked(u32 inflight, u32 window, u32 nfrags)
+{
+	if (!inflight)
+		return true;
+	return nfrags <= window && inflight <= window - nfrags;
+}
+
+static void tbv_pace_charge_locked(u32 *inflight, bool *charged, u32 nfrags,
+				   u64 *sent_ns)
+{
+	if (*charged)
+		return;
+	*inflight += nfrags;
+	*charged = true;
+	if (sent_ns)
+		*sent_ns = ktime_get_ns();
+}
+
+static void tbv_pace_uncharge_locked(u32 *inflight, bool *charged, u32 nfrags)
+{
+	if (!*charged)
+		return;
+	if (WARN_ON_ONCE(*inflight < nfrags))
+		*inflight = 0;
+	else
+		*inflight -= nfrags;
+	*charged = false;
+}
+
+static void tbv_pace_update_rtt_locked(struct tbv_qp *tqp, u64 sent_ns)
+{
+	u64 now_ns;
+	u64 sample_us;
+
+	lockdep_assert_held(&tqp->lock);
+	if (!tqp->route_dst || !sent_ns)
+		return;
+	now_ns = ktime_get_ns();
+	if (now_ns <= sent_ns)
+		sample_us = 1;
+	else
+		sample_us = max_t(u64, div_u64(now_ns - sent_ns, 1000ULL),
+				  1ULL);
+	if (!tqp->pace_rtt_us)
+		tqp->pace_rtt_us = sample_us;
+	else
+		tqp->pace_rtt_us = ((tqp->pace_rtt_us * 7ULL) + sample_us) >> 3;
+	tqp->pace_max_window = tbv_pace_compute_max_window(tqp->route_bw_mbps,
+							   tqp->pace_rtt_us);
+	if (tqp->pace_window > tqp->pace_max_window)
+		tqp->pace_window = tqp->pace_max_window;
+}
+
+static bool tbv_pace_backoff_locked(u32 *window, u64 *last_reduce_ns,
+				    u64 rtt_us)
+{
+	u64 now_ns = ktime_get_ns();
+	u64 min_gap_ns = max_t(u64, rtt_us * 1000ULL, 1000000ULL);
+	u32 next_window;
+
+	if (*last_reduce_ns && now_ns >= *last_reduce_ns &&
+	    now_ns - *last_reduce_ns < min_gap_ns)
+		return false;
+	next_window = max_t(u32, *window >> 1, TBV_PACE_MIN_WINDOW);
+	if (next_window == *window)
+		return false;
+	*window = next_window;
+	*last_reduce_ns = now_ns;
+	return true;
+}
+
 static void tbv_qp_reset_locked(struct tbv_qp *tqp)
 {
+	struct tbv_send_ctx *send;
+	struct tbv_read_ctx *read;
+	struct tbv_read_resp_ctx *resp;
+
 	lockdep_assert_held(&tqp->lock);
 	WRITE_ONCE(tqp->reset_gen, tqp->reset_gen + 1);
 	tbv_qp_sq_discard_locked(tqp);
+	list_for_each_entry(send, &tqp->pending_sends, node) {
+		send->pace_deferred = false;
+		send->pace_charged = false;
+	}
+	list_for_each_entry(read, &tqp->pending_reads, node) {
+		read->pace_deferred = false;
+		read->pace_charged = false;
+	}
+	list_for_each_entry(resp, &tqp->pending_read_resps, node) {
+		resp->pace_deferred = false;
+		resp->pace_charged = false;
+	}
 	if (tqp->owner && tqp->recv_count)
 		atomic_sub(tqp->recv_count, &tqp->owner->verbs_recv_wqes);
 	/* A head peeked before the reset (dmabuf receive) is gone. */
@@ -1720,6 +1888,9 @@ static void tbv_qp_reset_locked(struct tbv_qp *tqp)
 	tqp->early_remote_recv_credit_src_known = false;
 	tqp->early_remote_recv_credit_src_qp = 0;
 	WRITE_ONCE(tqp->dest_qp_known, false);
+	WRITE_ONCE(tqp->route_dst, 0);
+	WRITE_ONCE(tqp->route_via, 0);
+	tbv_qp_pace_init_locked(tqp, 0);
 }
 
 /*
@@ -1770,21 +1941,57 @@ static int tbv_qp_queue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
 }
 
 static bool tbv_qp_queue_read_resp(struct tbv_qp *tqp,
-				   struct tbv_read_resp_ctx *ctx, u32 gen)
+				   struct tbv_read_resp_ctx *ctx, u32 gen,
+				   bool *send_now)
 {
 	unsigned long flags;
 	bool queued = false;
+	bool deferred = false;
+	bool admit = true;
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	if (gen == tqp->reset_gen && !tqp->closing &&
 	    tqp->state != IB_QPS_RESET && tqp->state != IB_QPS_ERR) {
+		struct tbv_read_resp_ctx *pos;
+		bool has_deferred = false;
+
+		if (tqp->route_dst) {
+			list_for_each_entry(pos, &tqp->pending_read_resps,
+					    node) {
+				if (pos->pace_deferred && !pos->closing) {
+					has_deferred = true;
+					break;
+				}
+			}
+		}
 		ctx->queued_jiffies = 0;
 		ctx->held_jiffies = jiffies ?: 1;
+		if (tqp->route_dst &&
+		    (has_deferred ||
+		     !tbv_qp_pace_can_admit_locked(tqp->read_resp_inflight,
+						    tqp->read_resp_window,
+						    ctx->nfrags))) {
+			ctx->pace_deferred = true;
+			deferred = true;
+			admit = false;
+			tbv_qp_schedule_timeout_locked(tqp);
+		} else {
+			ctx->pace_deferred = false;
+			if (tqp->route_dst)
+				tbv_pace_charge_locked(
+					&tqp->read_resp_inflight,
+					&ctx->pace_charged, ctx->nfrags,
+					&ctx->sent_ns);
+		}
 		tbv_read_resp_ctx_get(ctx);
 		list_add_tail(&ctx->node, &tqp->pending_read_resps);
 		queued = true;
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (deferred)
+		atomic64_inc(&tqp->owner->data_read_resp_pace_deferred);
+	if (send_now)
+		*send_now = queued && admit;
 	return queued;
 }
 
@@ -1813,7 +2020,7 @@ static void tbv_qp_arm_read_resp_timeout(struct tbv_qp *tqp,
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	if (!list_empty(&ctx->node) && !ctx->queued_jiffies) {
-		ctx->queued_jiffies = jiffies;
+		ctx->queued_jiffies = jiffies ?: 1;
 		tbv_qp_schedule_timeout_locked(tqp);
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
@@ -1827,7 +2034,7 @@ static void tbv_qp_note_read_resp_sent(struct tbv_qp *tqp,
 	spin_lock_irqsave(&tqp->lock, flags);
 	if (!list_empty(&ctx->node) && !ctx->closing) {
 		ctx->response_sent = true;
-		ctx->queued_jiffies = jiffies;
+		ctx->queued_jiffies = jiffies ?: 1;
 		tbv_qp_schedule_timeout_locked(tqp);
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
@@ -1887,6 +2094,9 @@ static enum tbv_unpost tbv_qp_unpost_send(struct tbv_qp *tqp,
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
+		send->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &send->pace_charged,
+					 send->nfrags);
 		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
 		tbv_qp_sq_cancel_locked(tqp, &send->sqe, &put);
 		tqp->send_psn = send->psn;
@@ -1922,6 +2132,9 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
+		send->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &send->pace_charged,
+					 send->nfrags);
 	}
 }
 
@@ -1945,10 +2158,17 @@ static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 		if (matched_out && refcount_inc_not_zero(&send->refs))
 			*matched_out = send;
 		if (!send->ready) {
+			if (!status && tqp->route_dst && send->sent_ns &&
+			    !send->retries && !send->rnr_retries)
+				tbv_pace_update_rtt_locked(tqp, send->sent_ns);
 			send->ready = true;
 			send->completion_status = status;
 			send->retrying = false;
 			send->rnr_waiting = false;
+			send->pace_deferred = false;
+			tbv_pace_uncharge_locked(&tqp->pace_inflight,
+						 &send->pace_charged,
+						 send->nfrags);
 		}
 		break;
 	}
@@ -1984,6 +2204,9 @@ static bool tbv_qp_unpost_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
 		}
+		read->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &read->pace_charged,
+					 read->nfrags);
 		tbv_qp_release_sendq_counted_locked(tqp, &read->sq_counted);
 		tbv_qp_sq_cancel_locked(tqp, &read->sqe, &put);
 		tqp->send_psn = read->psn;
@@ -2000,6 +2223,7 @@ static bool tbv_qp_unqueue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
 	struct tbv_read_ctx *pos;
 	unsigned long flags;
 	bool found = false;
+	bool uncharged = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	list_for_each_entry(pos, &tqp->pending_reads, node) {
@@ -2011,8 +2235,33 @@ static bool tbv_qp_unqueue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
 		}
+		read->pace_deferred = false;
+		uncharged = read->pace_charged;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &read->pace_charged,
+					 read->nfrags);
 		found = true;
 		break;
+	}
+	if (found && tqp->route_dst && uncharged && !tqp->closing &&
+	    tqp->state != IB_QPS_RESET && tqp->state != IB_QPS_ERR) {
+		bool kick = false;
+
+		list_for_each_entry(pos, &tqp->pending_reads, node) {
+			if (!pos->ready && !pos->dispatched) {
+				tqp->reads_redispatch = true;
+				kick = true;
+				break;
+			}
+		}
+		if (!kick && !list_empty(&tqp->held_sends))
+			kick = true;
+		if (kick) {
+			if (tbv_qp_tx_timeout_jiffies_locked(tqp))
+				tbv_qp_schedule_timeout_now_locked(tqp);
+			else
+				tbv_qp_schedule_timeout_delay_locked(tqp, 1,
+								     true);
+		}
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	return found;
@@ -2032,8 +2281,15 @@ static bool tbv_qp_complete_read_ordered(struct tbv_qp *tqp,
 		if (pos != read)
 			continue;
 		if (!read->ready) {
+			if (!status && tqp->route_dst && read->sent_ns &&
+			    !read->retries && !read->busy_expiries)
+				tbv_pace_update_rtt_locked(tqp, read->sent_ns);
 			read->ready = true;
 			read->completion_status = status;
+			read->pace_deferred = false;
+			tbv_pace_uncharge_locked(&tqp->pace_inflight,
+						 &read->pace_charged,
+						 read->nfrags);
 		}
 		found = true;
 		break;
@@ -2054,6 +2310,9 @@ static bool tbv_qp_complete_read_ordered(struct tbv_qp *tqp,
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
 		}
+		pos->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &pos->pace_charged,
+					 pos->nfrags);
 	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
 
@@ -2095,6 +2354,10 @@ static bool tbv_qp_note_rnr_ack(struct tbv_qp *tqp, u32 psn,
 				send->completion_status = -EAGAIN;
 				send->retrying = false;
 				send->rnr_waiting = false;
+				send->pace_deferred = false;
+				tbv_pace_uncharge_locked(&tqp->pace_inflight,
+							 &send->pace_charged,
+							 send->nfrags);
 			}
 			tbv_qp_drain_ready_sends_locked(tqp, complete);
 			break;
@@ -2102,6 +2365,9 @@ static bool tbv_qp_note_rnr_ack(struct tbv_qp *tqp, u32 psn,
 
 		send->rnr_waiting = true;
 		send->retrying = false;
+		send->sent_ns = 0;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &send->pace_charged,
+					 send->nfrags);
 		tbv_send_mark_queued(send, jiffies);
 		if (tbv_send_rnr_waits_for_recv_credit(send)) {
 			if (tqp->remote_recv_credits)
@@ -2179,6 +2445,9 @@ static struct tbv_read_resp_ctx *tbv_qp_take_read_resp(struct tbv_qp *tqp,
 			continue;
 		list_del_init(&ctx->node);
 		ctx->closing = true;
+		ctx->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->read_resp_inflight,
+					 &ctx->pace_charged, ctx->nfrags);
 		found = ctx;
 		break;
 	}
@@ -2209,12 +2478,13 @@ static bool tbv_qp_retry_read_resp(struct tbv_qp *tqp, u32 psn, u32 gen)
 	list_for_each_entry(ctx, &tqp->pending_read_resps, node) {
 		if (ctx->req.psn != psn)
 			continue;
-		if (!ctx->closing) {
+		if (!ctx->closing && !ctx->pace_deferred) {
 			timeout = tbv_read_resp_retry_jiffies(
 				tbv_qp_tx_timeout_jiffies_locked(tqp));
 			ctx->queued_jiffies = timeout ?
 					      jiffies - timeout : 1;
 			ctx->rerequested = true;
+			ctx->sent_ns = 0;
 			tbv_qp_schedule_timeout_now_locked(tqp);
 			found = true;
 		}
@@ -2230,8 +2500,12 @@ static void tbv_qp_cancel_read_resps(struct tbv_qp *tqp, struct list_head *flush
 	unsigned long flags;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	list_for_each_entry(ctx, &tqp->pending_read_resps, node)
+	list_for_each_entry(ctx, &tqp->pending_read_resps, node) {
 		ctx->closing = true;
+		ctx->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->read_resp_inflight,
+					 &ctx->pace_charged, ctx->nfrags);
+	}
 	list_splice_init(&tqp->pending_read_resps, flush);
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
@@ -2251,6 +2525,9 @@ static void tbv_qp_flush_sends(struct tbv_qp *tqp, struct list_head *flush)
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
+		send->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &send->pace_charged,
+					 send->nfrags);
 	}
 	list_splice_init(&tqp->pending_sends, flush);
 	spin_unlock_irqrestore(&tqp->lock, flags);
@@ -2262,8 +2539,12 @@ static void tbv_qp_flush_reads(struct tbv_qp *tqp, struct list_head *flush)
 	struct tbv_read_ctx *read;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	list_for_each_entry(read, &tqp->pending_reads, node)
+	list_for_each_entry(read, &tqp->pending_reads, node) {
 		read->dispatched = false;
+		read->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &read->pace_charged,
+					 read->nfrags);
+	}
 	tqp->reads_inflight = 0;
 	list_splice_init(&tqp->pending_reads, flush);
 	spin_unlock_irqrestore(&tqp->lock, flags);
@@ -2764,19 +3045,24 @@ static bool tbv_peer_multihop_locked(const struct tbv_peer *peer)
  */
 static int tbv_qp_route_locked(struct tbv_qp *tqp, struct tbv_state *state,
 			       u16 dst_node, bool direct,
-			       u8 via[16], u16 *dst, u16 *via_node)
+			       u8 via[16], u16 *dst, u16 *via_node,
+			       u32 *bw_mbps)
 {
+	u32 bw = 0;
 	int ret;
 
 	*dst = 0;
 	*via_node = 0;
+	if (bw_mbps)
+		*bw_mbps = 0;
 	if (!dst_node)
 		return direct ? 0 : -ENETUNREACH;
-	ret = tbv_route_forced_locked(state, dst_node, via, via_node);
+	ret = tbv_route_forced_locked(state, dst_node, via, via_node, &bw);
 	if (ret == -ENOENT) {
 		if (direct)
 			return 0;
-		ret = tbv_route_next_hop_locked(state, dst_node, via, via_node);
+		ret = tbv_route_next_hop_locked(state, dst_node, via, via_node,
+						&bw);
 	}
 	if (ret)
 		return ret == -EHOSTUNREACH ? -ENETUNREACH : ret;
@@ -2786,6 +3072,8 @@ static int tbv_qp_route_locked(struct tbv_qp *tqp, struct tbv_state *state,
 		return -EOPNOTSUPP;
 	}
 	*dst = dst_node;
+	if (bw_mbps)
+		*bw_mbps = bw;
 	return 0;
 }
 
@@ -2808,7 +3096,7 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 					  const struct rdma_ah_attr *ah,
 					  bool local, struct tbv_rail **railp,
 					  bool *counted, u16 *route_dst,
-					  u16 *route_via)
+					  u16 *route_via, u32 *route_bw_mbps)
 {
 	struct tbv_state *state = dev->state;
 	const union ib_gid *dgid = &rdma_ah_read_grh(ah)->dgid;
@@ -2828,6 +3116,8 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 	*counted = false;
 	*route_dst = 0;
 	*route_via = 0;
+	if (route_bw_mbps)
+		*route_bw_mbps = 0;
 	if (!tqp->rail || !tqp->rail->peer)
 		return 0;
 	home = dev->rail ? dev->rail->peer : tqp->rail->peer;
@@ -2847,7 +3137,7 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 	chosen = tbv_pick_peer_for_host_locked(state, host, home, tqp->rail,
 					       tqp->rail_binding_counted);
 	ret = tbv_qp_route_locked(tqp, state, dst_node, chosen != NULL,
-				  via, route_dst, route_via);
+				  via, route_dst, route_via, route_bw_mbps);
 	if (ret) {
 		pr_warn_ratelimited("qp %u: no data-ready link or route to host %16phN (%d)\n",
 				    tqp->base.qp_num, host, ret);
@@ -2862,6 +3152,8 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 					    tqp->base.qp_num, via);
 			*route_dst = 0;
 			*route_via = 0;
+			if (route_bw_mbps)
+				*route_bw_mbps = 0;
 			return -ENETUNREACH;
 		}
 		pr_info("qp %u: routed to node 0x%04x through node 0x%04x (peer %u)\n",
@@ -3964,6 +4256,9 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	tqp->state = IB_QPS_RESET;
 	tqp->type = init_attr->qp_type;
 	tqp->qpn_allocated = !gsi;
+	spin_lock_irqsave(&tqp->lock, flags);
+	tbv_qp_pace_init_locked(tqp, 0);
+	spin_unlock_irqrestore(&tqp->lock, flags);
 	qp->qp_num = qpn;
 	init_attr->cap.max_inline_data = 0;
 	if (!gsi) {
@@ -4227,6 +4522,7 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	bool old_counted = false;
 	u16 route_dst = 0;
 	u16 route_via = 0;
+	u32 route_bw_mbps = 0;
 	bool route;
 	int ret = 0;
 
@@ -4259,7 +4555,8 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 		ret = tbv_qp_select_dest_rail_locked(tqp, dev, &attr->ah_attr,
 						     local, &route_rail,
 						     &route_counted,
-						     &route_dst, &route_via);
+						     &route_dst, &route_via,
+						     &route_bw_mbps);
 		if (ret) {
 			mutex_unlock(&dev->state->lock);
 			return ret;
@@ -4275,6 +4572,7 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	if (route && cur_state == IB_QPS_INIT && next_state == IB_QPS_RTR) {
 		WRITE_ONCE(tqp->route_dst, route_dst);
 		WRITE_ONCE(tqp->route_via, route_via);
+		tbv_qp_pace_init_locked(tqp, route_bw_mbps);
 	}
 	if (route_rail && cur_state == IB_QPS_INIT &&
 	    next_state == IB_QPS_RTR) {
@@ -4621,7 +4919,8 @@ static bool tbv_qp_resends_after_reset_locked(struct tbv_qp *tqp)
 {
 	lockdep_assert_held(&tqp->lock);
 
-	return !tqp->closing && tqp->state != IB_QPS_ERR &&
+	return !tqp->closing && tqp->state != IB_QPS_RESET &&
+	       tqp->state != IB_QPS_ERR &&
 	       tbv_qp_tx_timeout_jiffies_locked(tqp);
 }
 
@@ -4645,6 +4944,10 @@ static void tbv_qp_resend_read_locked(struct tbv_qp *tqp,
 		if (tqp->reads_inflight)
 			tqp->reads_inflight--;
 	}
+	read->pace_deferred = false;
+	read->sent_ns = 0;
+	tbv_pace_uncharge_locked(&tqp->pace_inflight, &read->pace_charged,
+				 read->nfrags);
 	read->queued_jiffies = jiffies;
 	/* A request still waiting for a TX frame starts its next wait now. */
 	read->busy_jiffies = 0;
@@ -4849,6 +5152,8 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			need_resched = true;
 			continue;
 		}
+		if (send->pace_deferred)
+			continue;
 		if (send->rnr_waiting) {
 			bool credit_wait =
 				tbv_send_rnr_waits_for_recv_credit(send);
@@ -4871,14 +5176,16 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			if (send->retryable &&
 			    (send->retrying || atomic_read(&send->tx_pending)) &&
 			    tbv_send_rnr_retry_allowed(send) &&
-			    !tqp->closing && tqp->state != IB_QPS_ERR) {
+			    !tqp->closing && tqp->state != IB_QPS_RESET &&
+			    tqp->state != IB_QPS_ERR) {
 				need_resched = true;
 				continue;
 			}
 			if (send->retryable && !send->retrying &&
 			    !atomic_read(&send->tx_pending) &&
 			    tbv_send_rnr_retry_allowed(send) &&
-			    !tqp->closing && tqp->state != IB_QPS_ERR) {
+			    !tqp->closing && tqp->state != IB_QPS_RESET &&
+			    tqp->state != IB_QPS_ERR) {
 				if (credit_ready)
 					tqp->remote_recv_credits--;
 				send->retrying = true;
@@ -4893,6 +5200,10 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 				send->completion_status = -EAGAIN;
 				send->retrying = false;
 				send->rnr_waiting = false;
+				send->pace_deferred = false;
+				tbv_pace_uncharge_locked(&tqp->pace_inflight,
+							 &send->pace_charged,
+							 send->nfrags);
 			}
 			if (tx_failed)
 				*tx_failed = true;
@@ -4926,6 +5237,10 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 				send->completion_status = -ETIMEDOUT;
 				send->retrying = false;
 				send->rnr_waiting = false;
+				send->pace_deferred = false;
+				tbv_pace_uncharge_locked(&tqp->pace_inflight,
+							 &send->pace_charged,
+							 send->nfrags);
 			}
 			if (tx_failed)
 				*tx_failed = true;
@@ -4945,7 +5260,14 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 		if (send->retryable && !send->retrying &&
 		    !atomic_read(&send->tx_pending) &&
 		    send->retries < max_retries &&
-		    !tqp->closing && tqp->state != IB_QPS_ERR) {
+		    !tqp->closing && tqp->state != IB_QPS_RESET &&
+		    tqp->state != IB_QPS_ERR) {
+			if (tqp->route_dst &&
+			    tbv_pace_backoff_locked(&tqp->pace_window,
+						    &tqp->pace_last_reduce_ns,
+						    tqp->pace_rtt_us))
+				atomic64_inc(
+					&tqp->owner->data_wr_pace_backoff_timeout);
 			send->retrying = true;
 			send->retry_reason = TBV_SEND_POST_RETRY_TIMEOUT;
 			tbv_send_ctx_get(send);
@@ -4959,6 +5281,10 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			send->completion_status = -ETIMEDOUT;
 			send->retrying = false;
 			send->rnr_waiting = false;
+			send->pace_deferred = false;
+			tbv_pace_uncharge_locked(&tqp->pace_inflight,
+						 &send->pace_charged,
+						 send->nfrags);
 		}
 		if (tx_failed)
 			*tx_failed = true;
@@ -4969,6 +5295,8 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			need_resched = true;
 			continue;
 		}
+		if (read->pace_deferred)
+			continue;
 		if (!tbv_qp_entry_expired(read->queued_jiffies, now, timeout))
 			continue;
 		/*
@@ -4997,6 +5325,12 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 		 */
 		if (!busy && attempts < tbv_qp_send_max_retries(tqp) &&
 		    tbv_qp_resends_after_reset_locked(tqp)) {
+			if (tqp->route_dst &&
+			    tbv_pace_backoff_locked(&tqp->pace_window,
+						    &tqp->pace_last_reduce_ns,
+						    tqp->pace_rtt_us))
+				atomic64_inc(
+					&tqp->owner->data_wr_pace_backoff_timeout);
 			if (read->dispatched && read->tx_pending) {
 				read->retries++;
 				read->queued_jiffies = now;
@@ -5014,6 +5348,9 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
 		}
+		read->pace_deferred = false;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &read->pace_charged,
+					 read->nfrags);
 		list_move_tail(&read->node, timed_out_reads);
 	}
 	need_resched |= !tqp->closing &&
@@ -5145,6 +5482,33 @@ static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	list_for_each_entry_safe(ctx, tmp, &tqp->pending_read_resps, node) {
+		if (ctx->pace_deferred) {
+			if (tqp->closing || tqp->state == IB_QPS_RESET ||
+			    tqp->state == IB_QPS_ERR) {
+				list_del_init(&ctx->node);
+				ctx->closing = true;
+				ctx->pace_deferred = false;
+				tbv_pace_uncharge_locked(
+					&tqp->read_resp_inflight,
+					&ctx->pace_charged, ctx->nfrags);
+				list_add_tail(&ctx->retry_node, drop);
+				continue;
+			}
+			if (!ctx->rerequested &&
+			    tbv_qp_entry_expired(ctx->held_jiffies, now,
+						 hold)) {
+				list_del_init(&ctx->node);
+				ctx->closing = true;
+				ctx->pace_deferred = false;
+				tbv_pace_uncharge_locked(
+					&tqp->read_resp_inflight,
+					&ctx->pace_charged, ctx->nfrags);
+				list_add_tail(&ctx->retry_node, expire);
+				continue;
+			}
+			need_resched = true;
+			continue;
+		}
 		if (!tbv_qp_entry_expired(ctx->queued_jiffies, now, timeout)) {
 			need_resched = true;
 			continue;
@@ -5153,9 +5517,14 @@ static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 			need_resched = true;
 			continue;
 		}
-		if (tqp->closing || tqp->state == IB_QPS_ERR) {
+		if (tqp->closing || tqp->state == IB_QPS_RESET ||
+		    tqp->state == IB_QPS_ERR) {
 			list_del_init(&ctx->node);
 			ctx->closing = true;
+			ctx->pace_deferred = false;
+			tbv_pace_uncharge_locked(&tqp->read_resp_inflight,
+						 &ctx->pace_charged,
+						 ctx->nfrags);
 			list_add_tail(&ctx->retry_node, drop);
 			continue;
 		}
@@ -5163,6 +5532,10 @@ static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 		    tbv_qp_entry_expired(ctx->held_jiffies, now, hold)) {
 			list_del_init(&ctx->node);
 			ctx->closing = true;
+			ctx->pace_deferred = false;
+			tbv_pace_uncharge_locked(&tqp->read_resp_inflight,
+						 &ctx->pace_charged,
+						 ctx->nfrags);
 			list_add_tail(&ctx->retry_node, expire);
 			continue;
 		}
@@ -5172,7 +5545,14 @@ static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 			continue;
 		}
 
+		if (tqp->route_dst && ctx->response_sent &&
+		    tbv_pace_backoff_locked(&tqp->read_resp_window,
+					    &tqp->read_resp_last_reduce_ns,
+					    tqp->pace_rtt_us))
+			atomic64_inc(
+				&tqp->owner->data_wr_pace_backoff_timeout);
 		ctx->retrying = true;
+		ctx->sent_ns = 0;
 		ctx->queued_jiffies = now;
 		tbv_read_resp_ctx_get(ctx);
 		list_add_tail(&ctx->retry_node, retry);
@@ -5275,8 +5655,10 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 			atomic64_inc(&tqp->owner->data_wr_retry_enqueue_error);
 
 		spin_lock_irqsave(&tqp->lock, flags);
-		pending = send->pending && !send->completed &&
-			  !tqp->closing && tqp->state != IB_QPS_ERR;
+		pending = send->pending && !send->ready && !send->completed &&
+			  !send->rnr_waiting && !tqp->closing &&
+			  tqp->state != IB_QPS_RESET &&
+			  tqp->state != IB_QPS_ERR;
 		if (pending && !ret) {
 			if (reason == TBV_SEND_POST_RETRY_RNR) {
 				if (send->rnr_retries < U8_MAX)
@@ -5284,6 +5666,11 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 			} else if (send->retries < U8_MAX) {
 				send->retries++;
 			}
+			if (tqp->route_dst)
+				tbv_pace_charge_locked(&tqp->pace_inflight,
+						       &send->pace_charged,
+						       send->nfrags,
+						       &send->sent_ns);
 			tbv_send_mark_queued(send, jiffies);
 			tbv_qp_schedule_timeout_locked(tqp);
 			need_resched = true;
@@ -5305,6 +5692,10 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 				send->completion_status = -ETIMEDOUT;
 				send->retrying = false;
 				send->rnr_waiting = false;
+				send->pace_deferred = false;
+				tbv_pace_uncharge_locked(&tqp->pace_inflight,
+							 &send->pace_charged,
+							 send->nfrags);
 			}
 			tbv_qp_drain_ready_sends_locked(tqp,
 							&completed_sends);
@@ -5436,6 +5827,8 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 
 	need_resched |= tbv_qp_timeout_reap_rx(tqp, now, rx_timeout);
 	need_resched |= tbv_qp_timeout_redispatch_reads(tqp);
+	if (READ_ONCE(tqp->route_dst))
+		tbv_qp_dispatch_deferred_read_resps(tqp);
 	if (need_resched)
 		tbv_qp_schedule_timeout(tqp);
 }
@@ -6551,12 +6944,22 @@ static bool tbv_qp_held_send_before_locked(struct tbv_qp *tqp, u32 psn)
 static bool tbv_qp_hold_send_locked(struct tbv_qp *tqp,
 				    struct tbv_send_ctx *send)
 {
+	bool pace_blocked;
+
 	lockdep_assert_held(&tqp->lock);
-	if (!send->pending || tqp->closing || tqp->state == IB_QPS_ERR)
+	if (!send->pending || tqp->closing || tqp->state == IB_QPS_RESET ||
+	    tqp->state == IB_QPS_ERR)
 		return false;
+	pace_blocked = tqp->route_dst &&
+		       !tbv_qp_pace_can_admit_locked(tqp->pace_inflight,
+						      tqp->pace_window,
+						      send->nfrags);
 	if (!tqp->held_releasing && list_empty(&tqp->held_sends) &&
-	    !tbv_qp_read_waits_before_locked(tqp, send->psn))
+	    !tbv_qp_read_waits_before_locked(tqp, send->psn) &&
+	    !pace_blocked)
 		return false;
+	if (pace_blocked)
+		send->pace_deferred = true;
 	list_add_tail(&send->hold_node, &tqp->held_sends);
 	return true;
 }
@@ -6569,8 +6972,12 @@ static bool tbv_qp_held_send_ready_locked(struct tbv_qp *tqp)
 	lockdep_assert_held(&tqp->lock);
 	send = list_first_entry_or_null(&tqp->held_sends, struct tbv_send_ctx,
 					hold_node);
-	return send && !tqp->closing && tqp->state != IB_QPS_ERR &&
-	       !tbv_qp_read_waits_before_locked(tqp, send->psn);
+	return send && !tqp->closing && tqp->state != IB_QPS_RESET &&
+	       tqp->state != IB_QPS_ERR &&
+	       !tbv_qp_read_waits_before_locked(tqp, send->psn) &&
+	       (!tqp->route_dst ||
+		tbv_qp_pace_can_admit_locked(tqp->pace_inflight,
+					       tqp->pace_window, send->nfrags));
 }
 
 /* Lets timeout_work post the held sends no waiting READ is ahead of. */
@@ -6601,11 +7008,14 @@ static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
 	struct tbv_send_ctx *send;
 	unsigned long flags;
 	unsigned long limit;
+	u32 expired_gen = 0;
 	bool expired;
 	bool busy;
 	int ret;
 
 	for (;;) {
+		bool completed_failed;
+
 		busy = false;
 		expired = false;
 		spin_lock_irqsave(&tqp->lock, flags);
@@ -6620,6 +7030,12 @@ static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
 			list_del_init(&send->hold_node);
 			if (!send->pending || send->ready)
 				continue;
+			send->pace_deferred = false;
+			if (tqp->route_dst)
+				tbv_pace_charge_locked(&tqp->pace_inflight,
+						       &send->pace_charged,
+						       send->nfrags,
+						       &send->sent_ns);
 			tbv_send_ctx_get(send);
 			spin_unlock_irqrestore(&tqp->lock, flags);
 			if (tbv_dev_force_tx_busy())
@@ -6632,7 +7048,8 @@ static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
 				send->busy_jiffies = 0;
 			if (ret == -ENOMEM && send->pending && !send->ready &&
 			    !atomic_read(&send->tx_pending) &&
-			    !tqp->closing && tqp->state != IB_QPS_ERR) {
+			    !tqp->closing && tqp->state != IB_QPS_RESET &&
+			    tqp->state != IB_QPS_ERR) {
 				if (!send->busy_jiffies)
 					send->busy_jiffies = jiffies ?: 1;
 				limit = tbv_qp_rx_timeout_jiffies_locked(tqp,
@@ -6643,10 +7060,22 @@ static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
 					send->completion_status = -ETIMEDOUT;
 					send->retrying = false;
 					send->rnr_waiting = false;
+					send->pace_deferred = false;
+					tbv_pace_uncharge_locked(
+						&tqp->pace_inflight,
+						&send->pace_charged,
+						send->nfrags);
 					tbv_qp_drain_ready_sends_locked(tqp,
 									&failed);
 					expired = true;
+					expired_gen = tqp->reset_gen;
 				} else {
+					tbv_pace_uncharge_locked(
+						&tqp->pace_inflight,
+						&send->pace_charged,
+						send->nfrags);
+					if (tqp->route_dst)
+						send->pace_deferred = true;
 					list_add(&send->hold_node,
 						 &tqp->held_sends);
 					tbv_qp_schedule_timeout_delay_locked(
@@ -6656,7 +7085,7 @@ static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
 			} else if (ret && send->pending && !send->ready &&
 				   !atomic_read(&send->tx_pending) &&
 				   !send->queued_jiffies) {
-				send->queued_jiffies = jiffies;
+				send->queued_jiffies = jiffies ?: 1;
 				tbv_qp_schedule_timeout_locked(tqp);
 			}
 			spin_unlock_irqrestore(&tqp->lock, flags);
@@ -6671,6 +7100,7 @@ static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
 		}
 		tqp->held_releasing = false;
 		spin_unlock_irqrestore(&tqp->lock, flags);
+		completed_failed = !list_empty(&failed);
 		while (!list_empty(&failed)) {
 			send = list_first_entry(&failed, struct tbv_send_ctx,
 						node);
@@ -6680,8 +7110,16 @@ static void tbv_qp_release_held_sends(struct tbv_qp *tqp)
 			tbv_send_complete(send, send->completion_status);
 			tbv_send_ctx_put(send);
 		}
-		/* The failed send moves the QP to ERR (tbv_qp_sq_release()). */
-		if (busy || expired)
+		if (expired && !completed_failed)
+			tbv_qp_mark_error_gen(tqp, expired_gen);
+		/*
+		 * A busy send went back at the head of held_sends and
+		 * scheduled a tick retry; a completed failure moves the QP to
+		 * ERR (tbv_qp_sq_release()). If an earlier un-ACKed send
+		 * prevented failed from draining, mark ERR above and still let
+		 * pending READs progress if the QP was reset meanwhile.
+		 */
+		if (busy || (expired && completed_failed))
 			return;
 		/*
 		 * The first held send, if any, waits for a READ that has not
@@ -6718,10 +7156,15 @@ static bool tbv_qp_requeue_busy_read(struct tbv_qp *tqp,
 
 	spin_lock_irqsave(&tqp->lock, flags);
 	if (read->dispatched && !read->ready && !list_empty(&read->node) &&
-	    !tqp->closing && tqp->state != IB_QPS_ERR) {
+	    !tqp->closing && tqp->state != IB_QPS_RESET &&
+	    tqp->state != IB_QPS_ERR) {
 		read->dispatched = false;
 		if (tqp->reads_inflight)
 			tqp->reads_inflight--;
+		read->pace_deferred = false;
+		read->sent_ns = 0;
+		tbv_pace_uncharge_locked(&tqp->pace_inflight, &read->pace_charged,
+					 read->nfrags);
 		if (!read->busy_jiffies)
 			read->busy_jiffies = jiffies ?: 1;
 		read->queued_jiffies = read->busy_jiffies;
@@ -6748,12 +7191,13 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 		struct tbv_read_ctx *pos;
 		struct tbv_path *path;
 		unsigned long flags;
+		bool pace_deferred = false;
 		int len;
 		int ret;
 
 		spin_lock_irqsave(&tqp->lock, flags);
-		if (!tqp->closing && tqp->state != IB_QPS_ERR &&
-		    tqp->reads_inflight < limit) {
+		if (!tqp->closing && tqp->state != IB_QPS_RESET &&
+		    tqp->state != IB_QPS_ERR && tqp->reads_inflight < limit) {
 			list_for_each_entry(pos, &tqp->pending_reads, node) {
 				if (pos->ready)
 					continue;
@@ -6771,8 +7215,22 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 				if (tbv_qp_held_send_before_locked(tqp,
 								   pos->psn))
 					break;
+				if (tqp->route_dst &&
+				    !tbv_qp_pace_can_admit_locked(
+					    tqp->pace_inflight,
+					    tqp->pace_window, pos->nfrags)) {
+					pos->pace_deferred = true;
+					pace_deferred = true;
+					break;
+				}
+				pos->pace_deferred = false;
 				pos->dispatched = true;
 				tqp->reads_inflight++;
+				if (tqp->route_dst)
+					tbv_pace_charge_locked(
+						&tqp->pace_inflight,
+						&pos->pace_charged,
+						pos->nfrags, &pos->sent_ns);
 				/* Armed again as the request leaves. */
 				if (pos->busy_jiffies)
 					pos->queued_jiffies = 0;
@@ -6782,6 +7240,8 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 			}
 		}
 		spin_unlock_irqrestore(&tqp->lock, flags);
+		if (pace_deferred)
+			atomic64_inc(&tqp->owner->data_wr_pace_deferred);
 		if (!read)
 			break;
 
@@ -6853,6 +7313,11 @@ err_send:
 			read->dispatched = false;
 			if (tqp->reads_inflight)
 				tqp->reads_inflight--;
+			read->pace_deferred = false;
+			read->sent_ns = 0;
+			tbv_pace_uncharge_locked(&tqp->pace_inflight,
+						 &read->pace_charged,
+						 read->nfrags);
 			/* Not a wait for a frame: the timeout runs from now. */
 			read->busy_jiffies = 0;
 			read->queued_jiffies = jiffies;
@@ -6932,6 +7397,7 @@ static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	ctx->rkey = rwr->rkey;
 	ctx->signaled = !!(wr->send_flags & IB_SEND_SIGNALED);
 	ctx->total_len = total_len;
+	ctx->nfrags = tbv_msg_nfrags(total_len);
 	ctx->nsegs = nsegs;
 	memcpy(ctx->segs, segs, sizeof(ctx->segs));
 	memset(segs, 0, sizeof(segs));
@@ -7261,6 +7727,7 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	u32 credit_gen = 0;
 	bool recv_credit_required;
 	bool held;
+	bool pace_deferred;
 	bool is_send = wr->opcode == IB_WR_SEND ||
 		       wr->opcode == IB_WR_SEND_WITH_IMM;
 	bool send_with_imm = wr->opcode == IB_WR_SEND_WITH_IMM;
@@ -7367,6 +7834,7 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	INIT_LIST_HEAD(&ctx->hold_node);
 	atomic_set(&ctx->tx_pending, 0);
 	ctx->total_len = total_len;
+	ctx->nfrags = tbv_msg_nfrags(total_len);
 	ctx->nsegs = nsegs;
 	memcpy(ctx->segs, segs, sizeof(ctx->segs));
 	memset(segs, 0, sizeof(segs));
@@ -7405,6 +7873,10 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	spin_lock_irqsave(&tqp->lock, flags);
 	ret = tbv_qp_queue_send_locked(tqp, ctx);
 	held = !ret && tbv_qp_hold_send_locked(tqp, ctx);
+	if (!ret && !held && tqp->route_dst)
+		tbv_pace_charge_locked(&tqp->pace_inflight, &ctx->pace_charged,
+				       ctx->nfrags, &ctx->sent_ns);
+	pace_deferred = !ret && held && ctx->pace_deferred;
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	if (ret) {
 		/* Not queued: the post's own reference goes, then the rest. */
@@ -7412,7 +7884,10 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		goto err_put_ctx;
 	}
 	if (held) {
-		atomic64_inc(&tqp->owner->data_wr_held_for_read);
+		if (pace_deferred)
+			atomic64_inc(&tqp->owner->data_wr_pace_deferred);
+		else
+			atomic64_inc(&tqp->owner->data_wr_held_for_read);
 		atomic64_inc(&tqp->owner->data_tx_accepted);
 		tbv_send_ctx_put(ctx);
 		return 0;
@@ -10038,6 +10513,7 @@ tbv_read_resp_ctx_alloc(struct tbv_qp *tqp, struct tbv_mr *mr,
 	refcount_set(&ctx->refs, 1);
 	ctx->req = *req;
 	ctx->data_len = req->imm_data;
+	ctx->nfrags = tbv_msg_nfrags(ctx->data_len);
 	if (ctx->data_len) {
 		ctx->data = vmalloc(ctx->data_len);
 		if (!ctx->data) {
@@ -10102,6 +10578,65 @@ static int tbv_send_read_response_ctx(struct tbv_read_resp_ctx *ctx)
 	return 0;
 }
 
+static void tbv_qp_dispatch_deferred_read_resps(struct tbv_qp *tqp)
+{
+	for (;;) {
+		struct tbv_read_resp_ctx *ctx = NULL;
+		struct tbv_read_resp_ctx *pos;
+		unsigned long flags;
+		u32 gen = 0;
+		int ret;
+
+		spin_lock_irqsave(&tqp->lock, flags);
+		if (!tqp->closing && tqp->state != IB_QPS_RESET &&
+		    tqp->state != IB_QPS_ERR && tqp->route_dst) {
+			list_for_each_entry(pos, &tqp->pending_read_resps, node) {
+				if (!pos->pace_deferred || pos->closing)
+					continue;
+				if (!tbv_qp_pace_can_admit_locked(
+					    tqp->read_resp_inflight,
+					    tqp->read_resp_window, pos->nfrags))
+					break;
+				pos->pace_deferred = false;
+				tbv_pace_charge_locked(
+					&tqp->read_resp_inflight,
+					&pos->pace_charged, pos->nfrags,
+					&pos->sent_ns);
+				tbv_read_resp_ctx_get(pos);
+				gen = tqp->reset_gen;
+				ctx = pos;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		if (!ctx)
+			break;
+
+		ret = tbv_send_read_response_ctx(ctx);
+		if (!ret) {
+			tbv_qp_note_read_resp_sent(tqp, ctx);
+		} else if (ret == -ENOMEM) {
+			atomic64_inc(&tqp->owner->data_rx_read_req_resp_busy);
+			tbv_qp_arm_read_resp_timeout(tqp, ctx);
+		} else {
+			struct tbv_read_resp_ctx *taken;
+
+			atomic64_inc(&tqp->owner->data_rx_read_req_resp_error);
+			taken = tbv_qp_take_read_resp(tqp, ctx->req.psn, gen);
+			if (taken)
+				tbv_read_resp_ctx_put(taken);
+			if (gen == tbv_qp_reset_gen(tqp))
+				tbv_send_read_status_on_path(
+					tqp, ctx->rx_path, ctx->req.src_qp,
+					ctx->req.dest_qp, ctx->req.psn,
+					ctx->req.imm_data, ret);
+		}
+		tbv_read_resp_ctx_put(ctx);
+		if (ret == -ENOMEM)
+			break;
+	}
+}
+
 static void tbv_read_req_workfn(struct work_struct *work)
 {
 	struct tbv_read_req_work *req_work =
@@ -10158,6 +10693,7 @@ static void tbv_read_req_workfn(struct work_struct *work)
 		{
 			struct tbv_read_resp_ctx *resp;
 			struct tbv_read_resp_ctx *taken;
+			bool send_now = false;
 			int snapshot_status = 0;
 
 			resp = tbv_read_resp_ctx_alloc(tqp, mr, rx_path, req,
@@ -10171,27 +10707,33 @@ static void tbv_read_req_workfn(struct work_struct *work)
 				goto out_send_status;
 			}
 
-		if (!tbv_qp_queue_read_resp(tqp, resp, req_work->gen)) {
+		if (!tbv_qp_queue_read_resp(tqp, resp, req_work->gen,
+					    &send_now)) {
 			tbv_read_resp_ctx_put(resp);
 			goto out_put_mr;
 		}
-		ret = tbv_send_read_response_ctx(resp);
-		if (!ret)
-			tbv_qp_note_read_resp_sent(tqp, resp);
-		if (ret) {
-			if (ret == -ENOMEM) {
-				/*
-				 * Transient responder TX pressure: keep the
-				 * response queued and let the retry timer send it.
-				 */
-				atomic64_inc(&state->data_rx_read_req_resp_busy);
-				tbv_qp_arm_read_resp_timeout(tqp, resp);
-				ret = 0;
-			} else {
-				taken = tbv_qp_take_read_resp(tqp, req->psn,
-							      req_work->gen);
-				if (taken)
-					tbv_read_resp_ctx_put(taken);
+		if (send_now) {
+			ret = tbv_send_read_response_ctx(resp);
+			if (!ret)
+				tbv_qp_note_read_resp_sent(tqp, resp);
+			if (ret) {
+				if (ret == -ENOMEM) {
+					/*
+					 * Transient responder TX pressure: keep the
+					 * response queued and let the retry timer send it.
+					 */
+					atomic64_inc(&state->data_rx_read_req_resp_busy);
+					tbv_qp_arm_read_resp_timeout(tqp, resp);
+					ret = 0;
+				} else {
+					taken = tbv_qp_take_read_resp(tqp, req->psn,
+								      req_work->gen);
+					if (taken) {
+						tbv_read_resp_ctx_put(taken);
+						if (READ_ONCE(tqp->route_dst))
+							tbv_qp_dispatch_deferred_read_resps(tqp);
+					}
+				}
 			}
 		}
 		tbv_read_resp_ctx_put(resp);
@@ -10401,6 +10943,8 @@ complete_ack:
 	tbv_qp_complete_read_ordered(tqp, read, ret);
 	mutex_unlock(&read->data_lock);
 	tbv_read_ctx_put(read);
+	if (READ_ONCE(tqp->route_dst))
+		tbv_qp_release_held_sends(tqp);
 	tbv_qp_dispatch_pending_reads(tqp, NULL);
 }
 
@@ -10659,6 +11203,10 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		mutex_unlock(&tqp->ack_lock);
 		if (completed_error && completed_ack)
 			tbv_qp_mark_error_gen(tqp, gen);
+		if (saw_ack && READ_ONCE(tqp->route_dst)) {
+			tbv_qp_release_held_sends(tqp);
+			tbv_qp_dispatch_pending_reads(tqp, NULL);
+		}
 		tbv_qp_put(tqp);
 		return;
 	}
@@ -10672,8 +11220,20 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 			tbv_qp_retry_read_resp(tqp, hdr->psn, rx_gen);
 		} else {
 			ctx = tbv_qp_take_read_resp(tqp, hdr->psn, rx_gen);
-			if (ctx)
+			if (ctx) {
+				if (hdr->imm_data == TBV_NATIVE_READ_ACK_OK &&
+				    !ctx->retries && ctx->sent_ns) {
+					unsigned long flags;
+
+					spin_lock_irqsave(&tqp->lock, flags);
+					tbv_pace_update_rtt_locked(
+						tqp, ctx->sent_ns);
+					spin_unlock_irqrestore(&tqp->lock, flags);
+				}
 				tbv_read_resp_ctx_put(ctx);
+				if (READ_ONCE(tqp->route_dst))
+					tbv_qp_dispatch_deferred_read_resps(tqp);
+			}
 		}
 		tbv_qp_put(tqp);
 		return;

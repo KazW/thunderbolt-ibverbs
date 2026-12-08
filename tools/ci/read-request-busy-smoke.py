@@ -6,6 +6,9 @@ from smoke_support import ROOT, functions, run_c
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 body = functions(ibdev, ('tbv_psn_delta', 'tbv_qp_read_limit',
                          'tbv_qp_entry_expired',
+                         'tbv_qp_pace_can_admit_locked',
+                         'tbv_pace_charge_locked',
+                         'tbv_pace_uncharge_locked',
                          'tbv_qp_read_waits_before_locked',
                          'tbv_qp_held_send_before_locked',
                          'tbv_qp_hold_send_locked',
@@ -18,11 +21,15 @@ shim = r'''
 #include <assert.h>
 #include <stdio.h>
 #include "proto/native_data.h"
+typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef int32_t s32;
 typedef uint8_t u8;
 #define TBV_PSN_MASK 0x00ffffffu
 #define lockdep_assert_held(l) ((void)(l))
+#define WARN_ON_ONCE(c) (c)
+static u64 ktime_get_ns(void) { return 1000000ULL; }
 #define TBV_IBDEV_MAX_QP_RD_ATOM 16
 #define min_t(t,a,b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
@@ -31,7 +38,7 @@ typedef uint8_t u8;
 #define spin_unlock_irqrestore(l,f) ((void)(l), (void)(f))
 #define mutex_lock(l) ((void)(l))
 #define mutex_unlock(l) ((void)(l))
-enum { IB_QPS_RTS = 3, IB_QPS_ERR = 6 };
+enum { IB_QPS_RESET = 0, IB_QPS_RTS = 3, IB_QPS_ERR = 6 };
 struct list_head { struct list_head *next, *prev; };
 static void INIT_LIST_HEAD(struct list_head *h) { h->next = h->prev = h; }
 static bool list_empty(const struct list_head *h) { return h->next == h; }
@@ -55,12 +62,16 @@ struct tbv_state {
 	long data_wr_no_path, data_wr_path_send, data_wr_path_send_error,
 	     data_read_req_send_busy, data_wr_reset_resend,
 	     data_wr_held_for_read, data_wr_held_send_busy,
+	     data_wr_pace_deferred,
 	     data_wr_retry_exhausted, data_wr_timeout;
 };
 struct tbv_qp {
 	int lock;
 	bool closing;
 	int state;
+	u16 route_dst;
+	u32 pace_window;
+	u32 pace_inflight;
 	u32 reads_inflight;
 	bool reads_redispatch;
 	struct list_head pending_reads;
@@ -71,6 +82,7 @@ struct tbv_qp {
 	struct tbv_state *owner;
 	struct { u32 dest_qp_num, max_rd_atomic; } attr;
 	struct { u32 qp_num; } base;
+	u32 reset_gen;
 	unsigned long scheduled_delay;
 	int schedules;
 };
@@ -79,16 +91,18 @@ struct tbv_read_ctx {
 	struct tbv_qp *tqp;
 	unsigned long queued_jiffies, busy_jiffies;
 	unsigned long long remote_addr;
-	u32 rkey, psn, total_len;
-	bool dispatched, ready;
+	u32 rkey, psn, total_len, nfrags;
+	u64 sent_ns;
+	bool dispatched, ready, pace_deferred, pace_charged;
 	u8 tx_pending, retries, reset_retries;
 	int refs, completions, status;
 };
 struct tbv_send_ctx {
 	struct list_head node;
 	struct list_head hold_node;
-	u32 psn;
-	bool pending, ready, retrying, rnr_waiting;
+	u32 psn, nfrags;
+	u64 sent_ns;
+	bool pending, ready, retrying, rnr_waiting, pace_deferred, pace_charged;
 	int tx_pending, completion_status, completions;
 	unsigned long queued_jiffies, busy_jiffies;
 	int refs;
@@ -117,6 +131,8 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *q,
 }
 static bool tbv_send_complete(struct tbv_send_ctx *s, int status)
 { s->completions++; s->completion_status = status; return true; }
+static bool tbv_qp_mark_error_gen(struct tbv_qp *q, u32 gen)
+{ (void)gen; q->state = IB_QPS_ERR; return true; }
 enum tbv_send_post_reason { TBV_SEND_POST_INITIAL };
 struct tbv_path { int unused; };
 static struct tbv_path the_path;

@@ -9,6 +9,7 @@ body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_reset_gen',
                          'tbv_qp_mark_error', 'tbv_qp_error_work',
                          'tbv_qp_queue_error_gen', 'tbv_qp_sq_add_locked',
                          'tbv_qp_queue_read', 'tbv_qp_sq_discard_locked',
+                         'tbv_qp_pace_init_locked',
                          'tbv_qp_reset_locked', 'tbv_rx_reorder_free_msg',
                          'tbv_qp_flush_reorder', 'tbv_qp_flush_active_rx',
                          'tbv_qp_flush_recv_wqes', 'tbv_qp_flush_error',
@@ -28,6 +29,8 @@ typedef uint64_t u64;
 #define TBV_PSN_MASK 0x00ffffffu
 #define TBV_ACK_HISTORY_SIZE 8
 #define TBV_REACK_SLOTS 4
+#define TBV_PACE_INIT_WINDOW 256u
+#define TBV_PACE_MAX_WINDOW 1024u
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(l) ((void)(l))
@@ -129,7 +132,15 @@ struct tbv_qp {
 	u32 reset_gen;
 	u32 error_gen;
 	struct list_head sq_order;
+	struct list_head pending_sends;
 	struct list_head pending_reads;
+	struct list_head pending_read_resps;
+	u16 route_dst, route_via;
+	u32 route_bw_mbps;
+	u32 pace_window, pace_max_window, pace_inflight, pace_acked_frames;
+	u64 pace_rtt_us, pace_last_reduce_ns;
+	u32 read_resp_window, read_resp_inflight, read_resp_acked_frames;
+	u64 read_resp_last_reduce_ns;
 	bool sq_flushing;
 	u32 send_psn;
 	struct tbv_recv_wqe *recvq;
@@ -157,8 +168,11 @@ struct tbv_qp {
 	int flushes_sq;
 	void (*during_flush_sq)(struct tbv_qp *tqp);
 };
+struct tbv_send_ctx { struct list_head node; bool pace_deferred, pace_charged; };
 struct tbv_read_ctx { struct list_head node; struct tbv_sq_entry sqe; int refs;
-		      u32 psn; unsigned long queued_jiffies; };
+		      u32 psn; unsigned long queued_jiffies;
+		      bool pace_deferred, pace_charged; };
+struct tbv_read_resp_ctx { struct list_head node; bool pace_deferred, pace_charged; };
 static void tbv_read_ctx_get(struct tbv_read_ctx *r) { r->refs++; }
 static bool tbv_qp_get_live(struct tbv_qp *tqp)
 {
@@ -215,7 +229,9 @@ static void setup(void)
 			      .recvq = rq, .recvq_size = 8 };
 	memset(rq, 0, sizeof(rq));
 	INIT_LIST_HEAD(&qp.sq_order);
+	INIT_LIST_HEAD(&qp.pending_sends);
 	INIT_LIST_HEAD(&qp.pending_reads);
+	INIT_LIST_HEAD(&qp.pending_read_resps);
 	INIT_LIST_HEAD(&qp.rx_reorder);
 	for (int i = 0; i < 4; i++) {
 		reads[i] = (struct tbv_read_ctx){ .refs = 1 };

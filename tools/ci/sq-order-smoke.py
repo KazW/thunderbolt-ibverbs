@@ -10,6 +10,7 @@ body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_release_sendq_counted_locked',
                          'tbv_qp_sq_add_locked', 'tbv_qp_sq_release',
                          'tbv_qp_sq_finish', 'tbv_qp_sq_cancel_locked',
                          'tbv_qp_sq_discard_locked', 'tbv_qp_can_unpost_locked',
+                         'tbv_pace_uncharge_locked',
                          'tbv_qp_unpost_read', 'tbv_qp_flush_reads'))
 shim = r'''
 #include <assert.h>
@@ -73,6 +74,7 @@ struct tbv_qp {
 	u32 send_psn;
 	struct list_head pending_reads;
 	u32 reads_inflight;
+	u32 pace_inflight;
 	struct list_head sq_order;
 	bool sq_releasing;
 	bool sq_flushing;
@@ -86,9 +88,12 @@ struct tbv_read_ctx {
 	struct tbv_sq_entry sqe;
 	int refs;
 	u32 psn;
+	u32 nfrags;
 	bool sq_counted;
 	bool ready;
 	bool dispatched;
+	bool pace_deferred;
+	bool pace_charged;
 };
 static void tbv_send_ctx_put(struct tbv_send_ctx *s) { assert(s->refs-- > 0); }
 static void tbv_read_ctx_put(struct tbv_read_ctx *r) { assert(r->refs-- > 0); }

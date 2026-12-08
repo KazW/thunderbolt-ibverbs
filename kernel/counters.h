@@ -40,6 +40,8 @@
 	C(data_read_req_send_busy) \
 	C(data_wr_held_for_read) \
 	C(data_wr_held_send_busy) \
+	C(data_wr_pace_deferred) \
+	C(data_wr_pace_backoff_timeout) \
 	C(data_wr_retransmit) \
 	C(data_wr_rnr_retransmit) \
 	C(data_wr_retry_enqueue_error) \
@@ -111,6 +113,7 @@
 	C(data_read_req_busy_expired) \
 	C(data_rx_read_req_duplicate) \
 	C(data_read_resp_retransmit) \
+	C(data_read_resp_pace_deferred) \
 	C(data_read_resp_drop) \
 	C(data_rx_read_resp_duplicate) \
 	C(data_rx_read_resp_gap) \

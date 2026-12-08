@@ -790,7 +790,7 @@ tbv_route_neighbour_locked(struct tbv_route_state *rs, u16 node_id)
 }
 
 int tbv_route_next_hop_locked(struct tbv_state *state, u16 dst, u8 via[16],
-			      u16 *via_node)
+			      u16 *via_node, u32 *bw_mbps)
 {
 	struct tbv_route_state *rs = state->route;
 	const struct tbv_fib *fib;
@@ -805,11 +805,13 @@ int tbv_route_next_hop_locked(struct tbv_state *state, u16 dst, u8 via[16],
 		return -EHOSTUNREACH;
 	memcpy(via, fe->via, 16);
 	*via_node = fe->via_node;
+	if (bw_mbps)
+		*bw_mbps = fe->bw_mbps;
 	return 0;
 }
 
 int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
-			    u16 *via_node)
+			    u16 *via_node, u32 *bw_mbps)
 {
 	struct tbv_route_state *rs = state->route;
 	const struct tbv_fib_entry *fe;
@@ -829,6 +831,8 @@ int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
 		}
 		memcpy(via, fe->host, 16);
 		*via_node = fe->node_id;
+		if (bw_mbps)
+			*bw_mbps = fe->bw_mbps;
 		return 0;
 	}
 	return -ENOENT;

@@ -12,6 +12,8 @@ body = split + "\n" + functions(ibdev, (
     'tbv_qp_reset_gen',
     'tbv_rx_lock_gen', 'tbv_qp_try_consume_remote_recv_credit',
     'tbv_qp_consume_remote_recv_credit', 'tbv_qp_return_remote_recv_credit',
+    'tbv_qp_pace_init_locked', 'tbv_qp_pace_can_admit_locked',
+    'tbv_pace_charge_locked', 'tbv_pace_uncharge_locked',
     'tbv_qp_queue_read_resp', 'tbv_qp_find_read_get',
     'tbv_qp_take_read_resp', 'tbv_qp_retry_read_resp',
     'tbv_read_req_workfn', 'tbv_qp_reset_locked', 'tbv_modify_qp'))
@@ -49,8 +51,12 @@ typedef uint64_t u64;
 #define IB_QP_MAX_DEST_RD_ATOMIC (1 << 18)
 #define IB_QP_DEST_QPN (1 << 20)
 #define TBV_IBDEV_MAX_READ_CTX 16
+#define TBV_PACE_INIT_WINDOW 256u
+#define TBV_PACE_MAX_WINDOW 1024u
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define WARN_ON_ONCE(c) (c)
+static u64 ktime_get_ns(void) { return 1000000ULL; }
 #define lockdep_assert_held(l) ((void)(l))
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
 #define spin_lock_irqsave(l,f) ((f) = 0, (void)(l))
@@ -111,6 +117,7 @@ struct tbv_state {
 	atomic64_t data_rx_read_req_alloc_error;
 	atomic64_t data_rx_read_req_resp_busy;
 	atomic64_t data_rx_read_req_resp_error;
+	atomic64_t data_read_resp_pace_deferred;
 };
 struct tbv_ibdev { struct { int unused; } base; struct tbv_state *state; };
 struct tbv_path { int refs; };
@@ -150,6 +157,12 @@ struct tbv_qp {
 	u32 recvq_size, recv_head, recv_tail, recv_count;
 	u64 recv_popped;
 	u16 route_dst, route_via;
+	u32 route_bw_mbps;
+	u32 pace_window, pace_max_window, pace_inflight, pace_acked_frames;
+	u64 pace_rtt_us, pace_last_reduce_ns;
+	u32 read_resp_window, read_resp_inflight, read_resp_acked_frames;
+	u64 read_resp_last_reduce_ns;
+	struct list_head pending_sends;
 	struct list_head pending_reads;
 	struct list_head pending_read_resps;
 	int refs;
@@ -157,15 +170,21 @@ struct tbv_qp {
 	int resets;
 	int adverts;
 };
-struct tbv_read_ctx { struct list_head node; refcount_t refs; u32 psn; };
+struct tbv_send_ctx { struct list_head node; bool pace_deferred, pace_charged; };
+struct tbv_read_ctx { struct list_head node; refcount_t refs; u32 psn;
+		      bool pace_deferred, pace_charged; };
 struct tbv_read_resp_ctx {
 	struct list_head node;
 	refcount_t refs;
 	struct tbv_native_data_header req;
+	u32 nfrags;
+	u64 sent_ns;
 	unsigned long queued_jiffies;
 	unsigned long held_jiffies;
 	bool closing;
 	bool rerequested;
+	bool pace_deferred;
+	bool pace_charged;
 };
 struct tbv_read_req_work {
 	struct work_struct work;
@@ -183,7 +202,9 @@ static void tbv_qp_sq_discard_locked(struct tbv_qp *tqp) { (void)tqp; }
 static unsigned long tbv_qp_tx_timeout_jiffies_locked(const struct tbv_qp *tqp)
 { (void)tqp; return 10; }
 static unsigned long tbv_read_resp_retry_jiffies(unsigned long t) { return t; }
+static void tbv_qp_schedule_timeout_locked(struct tbv_qp *tqp) { (void)tqp; }
 static void tbv_qp_schedule_timeout_now_locked(struct tbv_qp *tqp) { (void)tqp; }
+static void tbv_qp_dispatch_deferred_read_resps(struct tbv_qp *tqp) { (void)tqp; }
 static void tbv_read_resp_ctx_get(struct tbv_read_resp_ctx *c) { c->refs.refs++; }
 static void tbv_read_resp_ctx_put(struct tbv_read_resp_ctx *c)
 { c->refs.refs--; resp_puts++; }
@@ -219,8 +240,8 @@ static bool tbv_qp_prepare_dest(struct tbv_ibdev *d, void *ah)
 { (void)d; (void)ah; return false; }
 static int tbv_qp_select_dest_rail_locked(struct tbv_qp *q, struct tbv_ibdev *d, void *ah,
 					  bool local, struct tbv_rail **r, bool *c,
-					  u16 *dst, u16 *via)
-{ (void)q; (void)d; (void)ah; (void)local; (void)r; (void)c; (void)dst; (void)via; return 0; }
+					  u16 *dst, u16 *via, u32 *bw_mbps)
+{ (void)q; (void)d; (void)ah; (void)local; (void)r; (void)c; (void)dst; (void)via; (void)bw_mbps; return 0; }
 static int tbv_validate_modify_qp_locked(struct tbv_qp *q, struct ib_qp_attr *a,
 					 int mask, enum ib_qp_state *cur,
 					 enum ib_qp_state *next)
@@ -248,6 +269,7 @@ static void test_rdma_read_reset_gen(void)
 	struct tbv_read_resp_ctx new_resp = { .refs = { 1 }, .req.psn = 42 };
 	struct tbv_read_req_work *work;
 
+	INIT_LIST_HEAD(&qp.pending_sends);
 	INIT_LIST_HEAD(&qp.pending_reads);
 	INIT_LIST_HEAD(&qp.pending_read_resps);
 	INIT_LIST_HEAD(&new_read.node);
@@ -272,13 +294,13 @@ static void test_rdma_read_reset_gen(void)
 	assert(list_empty(&qp.pending_read_resps) && new_resp.closing);
 
 	/* tbv_qp_queue_read_resp rejects stale gen and ERR/RESET/closing. */
-	assert(!tbv_qp_queue_read_resp(&qp, &new_resp, 3));
+	assert(!tbv_qp_queue_read_resp(&qp, &new_resp, 3, NULL));
 	assert(list_empty(&qp.pending_read_resps));
 	qp.state = IB_QPS_ERR;
-	assert(!tbv_qp_queue_read_resp(&qp, &new_resp, 4));
+	assert(!tbv_qp_queue_read_resp(&qp, &new_resp, 4, NULL));
 	qp.state = IB_QPS_RTS;
 	new_resp.closing = false;
-	assert(tbv_qp_queue_read_resp(&qp, &new_resp, 4));
+	assert(tbv_qp_queue_read_resp(&qp, &new_resp, 4, NULL));
 	assert(!list_empty(&qp.pending_read_resps) && new_resp.refs.refs == 2);
 
 	/* Stale tbv_read_req_workfn drops without reading MR, queueing, or replying. */
