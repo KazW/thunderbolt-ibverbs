@@ -24,7 +24,7 @@ void tbv_control_destroy(struct tbv_peer *peer);
 void tbv_control_get(struct tbv_control *ctrl);
 void tbv_control_put(struct tbv_control *ctrl);
 void tbv_control_handle_done(struct tbv_state *state, struct tb_xdomain *source,
-			     const struct tbv_dmabuf_wire *m);
+			     const struct tbv_dmabuf_wire *m, u64 route);
 int tbv_control_xdomain_exchange(struct tbv_peer *peer,
 				 const struct tbv_dmabuf_wire *m, u32 timeout_ms);
 struct tbv_ctrl_pending *tbv_control_open(struct tbv_peer *peer,

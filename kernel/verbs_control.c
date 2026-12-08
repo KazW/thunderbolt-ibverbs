@@ -153,17 +153,19 @@ static void tbv_ctrl_reply(struct tbv_control *ctrl, const struct tbv_dmabuf_wir
 }
 
 void tbv_control_handle_done(struct tbv_state *state, struct tb_xdomain *source,
-			     const struct tbv_dmabuf_wire *m)
+			     const struct tbv_dmabuf_wire *m, u64 route)
 {
 	struct tbv_peer *peer, *found = NULL;
 	struct tbv_control *ctrl;
 
 	/* A reply keeps the PREPARE's source orientation: this host/domain
-	 * originated the request. On legacy kernels the domain identifies
-	 * the physical link even when routes on two controllers are equal. */
+	 * originated the request. On legacy kernels (domain, route) identifies
+	 * the physical link even when routes on two controllers or domains on
+	 * two cables are equal. */
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
-		if ((source && source != peer->xd) ||
+		if (!peer->xd ||
+		    (source ? source != peer->xd : peer->xd->route != route) ||
 		    !tbv_control_xdomain_required(peer) || !peer->remote_host_known ||
 		    !peer->xd->local_uuid ||
 		    memcmp(m->src_host, state->native_host_id, 16) ||

@@ -2203,7 +2203,8 @@ int tbv_dmabuf_control_request(struct tbv_peer *peer, struct tbv_control *ctrl,
 /* COMMIT/RELEASE arrive at the data receiver, oriented like a PREPARE. */
 static void tbv_dmabuf_credit_notified(struct tbv_state *state,
 				       struct tb_xdomain *source,
-				       const struct tbv_dmabuf_wire *m)
+				       const struct tbv_dmabuf_wire *m,
+				       u64 route)
 {
 	struct tbv_peer *peer, *found = NULL;
 
@@ -2211,7 +2212,8 @@ static void tbv_dmabuf_credit_notified(struct tbv_state *state,
 		return;
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
-		if ((source && peer->xd != source) ||
+		if (!peer->xd ||
+		    (source ? peer->xd != source : peer->xd->route != route) ||
 		    !peer->remote_host_known || !peer->xd->remote_uuid ||
 		    memcmp(peer->remote_host_id, m->src_host, 16) ||
 		    memcmp(peer->xd->remote_uuid, m->src_domain, 16))
@@ -2237,6 +2239,7 @@ int tbv_dmabuf_handle_packet(struct tbv_state *state,
 	u8 response[TBV_DMABUF_WIRE_SIZE];
 	struct tbv_control *ctrl = NULL;
 	u64 perf_start = tbv_perf_clock();
+	u64 route;
 	int ret;
 
 	/* Consume DONE before core matching, including malformed, late, or
@@ -2244,12 +2247,13 @@ int tbv_dmabuf_handle_packet(struct tbv_state *state,
 	if (tbv_dmabuf_wire_notification(buf, size)) {
 		if (!dmabuf_verbs || tbv_dmabuf_wire_parse(buf, size, &m))
 			return 1;
+		route = tbv_native_wire_xdomain_route(buf);
 		if (m.op == (TBV_DMABUF_COMPLETE | TBV_DMABUF_REPLY) ||
 		    m.op == (TBV_DMABUF_CREDIT | TBV_DMABUF_REPLY))
-			tbv_control_handle_done(state, source, &m);
+			tbv_control_handle_done(state, source, &m, route);
 		else if (m.op == (TBV_DMABUF_COMMIT | TBV_DMABUF_REPLY) ||
 			 m.op == (TBV_DMABUF_RELEASE | TBV_DMABUF_REPLY))
-			tbv_dmabuf_credit_notified(state, source, &m);
+			tbv_dmabuf_credit_notified(state, source, &m, route);
 		else
 			tbv_dmabuf_credit_count(CREDIT_MISMATCH);
 		return 1;
@@ -2269,9 +2273,11 @@ int tbv_dmabuf_handle_packet(struct tbv_state *state,
 			 m.token, m.dst_host, state->native_host_id);
 		return 1;
 	}
+	route = tbv_native_wire_xdomain_route(buf);
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
-		if ((source && peer->xd != source) ||
+		if (!peer->xd ||
+		    (source ? peer->xd != source : peer->xd->route != route) ||
 		    !peer->remote_host_known || !peer->xd->remote_uuid ||
 		    memcmp(peer->remote_host_id, m.src_host, 16) ||
 		    memcmp(peer->xd->remote_uuid, m.src_domain, 16))

@@ -203,6 +203,14 @@ static inline void tbv_native_wire_put_xdomain_header(tbv_wire_u8 *p,
 	tbv_wire_put_le32(p + 28, type);
 }
 
+static inline tbv_wire_u64 tbv_native_wire_xdomain_route(const void *buf)
+{
+	const tbv_wire_u8 *p = buf;
+
+	return (((tbv_wire_u64)tbv_wire_get_le32(p) << 32) |
+		tbv_wire_get_le32(p + 4)) & ~(1ull << 63);
+}
+
 static inline int
 tbv_native_wire_build_hello(void *buf, size_t size,
 			    const struct tbv_native_wire_hello *hello,
@@ -281,9 +289,7 @@ tbv_native_wire_parse_hello(const void *buf, size_t size,
 	length_sn = tbv_wire_get_le32(p + 8);
 	if (info) {
 		info->xdomain_sequence = (length_sn >> 27) & 0x3u;
-		info->route = ((tbv_wire_u64)tbv_wire_get_le32(p) << 32) |
-			      tbv_wire_get_le32(p + 4);
-		info->route &= ~(1ull << 63);
+		info->route = tbv_native_wire_xdomain_route(p);
 	}
 
 	p += TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE;
@@ -432,9 +438,7 @@ tbv_native_wire_parse_host_info(const void *buf, size_t size,
 		tbv_wire_u32 length_sn = tbv_wire_get_le32(p + 8);
 
 		info->xdomain_sequence = (length_sn >> 27) & 0x3u;
-		info->route = ((tbv_wire_u64)tbv_wire_get_le32(p) << 32) |
-			      tbv_wire_get_le32(p + 4);
-		info->route &= ~(1ull << 63);
+		info->route = tbv_native_wire_xdomain_route(p);
 	}
 
 	p += TBV_NATIVE_WIRE_XDOMAIN_HDR_SIZE;

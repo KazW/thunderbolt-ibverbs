@@ -117,13 +117,15 @@ static void tbv_native_control_fill_hello(const struct tbv_state *state,
 }
 
 /*
- * The link a message came over, from the sender's domain UUID it names:
- * that is the remote UUID of our XDomain on the same link. Only compared
+ * The link a message came over, from the sender's domain UUID and XDomain
+ * route: two cables to the same host share remote_uuid when both reach the same
+ * remote router, while their XDomain routes still differ. Only compared
  * against peer->xd, never dereferenced by callers.
  */
 static struct tb_xdomain *
 tbv_native_control_find_source(struct tbv_state *state,
-			       const struct tbv_native_wire_hello *remote)
+			       const struct tbv_native_wire_hello *remote,
+			       u64 route)
 {
 	struct tb_xdomain *found = NULL;
 	struct tbv_peer *peer;
@@ -132,7 +134,8 @@ tbv_native_control_find_source(struct tbv_state *state,
 	list_for_each_entry(peer, &state->peers, node) {
 		if (!peer->xd || !peer->xd->remote_uuid)
 			continue;
-		if (memcmp(peer->xd->remote_uuid, remote->src_domain,
+		if (peer->xd->route != route ||
+		    memcmp(peer->xd->remote_uuid, remote->src_domain,
 			   sizeof(remote->src_domain)))
 			continue;
 		found = peer->xd;
@@ -632,12 +635,12 @@ tbv_native_control_apply_host_info(struct tbv_state *state,
 /*
  * The peer of the link a HOST_INFO message came over: the source XDomain
  * when the handler knows it, else the link whose remote end names
- * @src_domain. Caller holds state->lock.
+ * @src_domain and matches @route. Caller holds state->lock.
  */
 static struct tbv_peer *
 tbv_native_control_host_info_peer_locked(struct tbv_state *state,
 					 struct tb_xdomain *source_xd,
-					 const u8 *src_domain)
+					 const u8 *src_domain, u64 route)
 {
 	struct tbv_peer *peer;
 
@@ -650,6 +653,7 @@ tbv_native_control_host_info_peer_locked(struct tbv_state *state,
 			if (peer->xd == source_xd)
 				return peer;
 		} else if (peer->xd->remote_uuid &&
+			   peer->xd->route == route &&
 			   !memcmp(peer->xd->remote_uuid, src_domain, 16)) {
 			return peer;
 		}
@@ -679,7 +683,8 @@ static int tbv_native_control_handle_host_info(struct tbv_state *state,
 
 	mutex_lock(&state->lock);
 	peer = tbv_native_control_host_info_peer_locked(state, source_xd,
-							remote.src_domain);
+							remote.src_domain,
+							info.route);
 	if (!peer) {
 		mutex_unlock(&state->lock);
 		return 1;
@@ -1245,11 +1250,19 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 
 	/*
 	 * A source-blind handler does not say which link a message came over;
-	 * two links to one host can use the same route. The sender names its
-	 * domain, which tells the link apart.
+	 * two links to one host can use the same route, or share remote_uuid
+	 * with different routes. Both tell the link apart.
 	 */
-	if (!source_xd)
-		source_xd = tbv_native_control_find_source(state, &remote);
+	if (!source_xd) {
+		source_xd = tbv_native_control_find_source(state, &remote,
+							   info.route);
+		if (!source_xd) {
+			if (info.op == TBV_NATIVE_WIRE_OP_HELLO_ACK ||
+			    info.op == TBV_NATIVE_WIRE_OP_READY_ACK)
+				return 0;
+			return 1;
+		}
+	}
 
 	if (info.op == TBV_NATIVE_WIRE_OP_HELLO_ACK) {
 		ret = tbv_native_control_apply_ack(state, source_xd, &info,
