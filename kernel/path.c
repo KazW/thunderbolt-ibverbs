@@ -3432,12 +3432,16 @@ out_arm:
  */
 int tbv_path_relay_send(struct tbv_path *path, const void *data, u32 len,
 			u32 max, tbv_path_tx_done_fn done,
-			tbv_path_tx_done_batch_fn done_batch)
+			tbv_path_tx_done_batch_fn done_batch,
+			bool *congested_marked)
 {
 	struct tbv_data_frame *f;
 	unsigned long flags;
+	bool marked = false;
 	LIST_HEAD(frames);
 
+	if (congested_marked)
+		*congested_marked = false;
 	if (!len || len > TBV_DATA_FRAME_SIZE)
 		return -EINVAL;
 
@@ -3466,6 +3470,12 @@ int tbv_path_relay_send(struct tbv_path *path, const void *data, u32 len,
 	f->queued = false;
 	f->inflight = false;
 	memcpy(f->buf, data, len);
+	if (len >= TBV_NATIVE_DATA_HDR_SIZE &&
+	    (u32)atomic_read(&path->relay_queued) > max / 2) {
+		((u8 *)f->buf)[TBV_NATIVE_DATA_FLAGS_OFFSET] |=
+			TBV_NATIVE_DATA_F_CONGESTED;
+		marked = true;
+	}
 	f->len = len;
 	f->done = done;
 	f->done_batch = done_batch;
@@ -3477,6 +3487,8 @@ int tbv_path_relay_send(struct tbv_path *path, const void *data, u32 len,
 		atomic_dec(&path->relay_queued);
 		return -ENOTCONN;
 	}
+	if (congested_marked)
+		*congested_marked = marked;
 	return 0;
 }
 

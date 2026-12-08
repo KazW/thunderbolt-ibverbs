@@ -5,6 +5,7 @@ import re
 from smoke_support import ROOT, functions, run_c
 
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
+path_src = (ROOT / 'kernel/path.c').read_text()
 defines = '\n'.join(
     re.search(rf'^#define\s+{name}\s+\S+', ibdev, re.M).group(0)
     for name in (
@@ -25,6 +26,7 @@ body = functions(ibdev, (
     'tbv_pace_uncharge_locked',
     'tbv_pace_update_rtt_locked',
     'tbv_pace_backoff_locked',
+    'tbv_pace_aimd_locked',
     'tbv_qp_read_limit',
     'tbv_qp_entry_expired',
     'tbv_qp_read_waits_before_locked',
@@ -40,6 +42,7 @@ body = functions(ibdev, (
     'tbv_qp_unqueue_read',
     'tbv_qp_drain_ready_sends_locked',
     'tbv_qp_complete_send_ordered',
+    'tbv_qp_complete_read_ordered',
     'tbv_qp_note_rnr_ack',
     'tbv_qp_queue_read_resp',
     'tbv_qp_take_read_resp',
@@ -49,7 +52,7 @@ body = functions(ibdev, (
     'tbv_qp_timeout_reap_tx',
     'tbv_qp_timeout_reap_read_resps',
     'tbv_qp_reset_locked',
-))
+)) + '\n' + functions(path_src, ('tbv_path_relay_send',))
 
 shim = rf'''
 #include <assert.h>
@@ -73,6 +76,10 @@ typedef uint64_t u64;
 #define TBV_IBDEV_MAX_QP_RD_ATOM 16
 #define TBV_READ_RESP_MAX_RETRIES 3
 #define TBV_SEND_TX_STUCK_MIN_MS 5000
+#define TBV_DATA_FRAME_SIZE 4096u
+#define TBV_PATH_TUNNEL_ENABLED 2
+#define TBV_DATA_PDF_FRAME_START 1
+#define TBV_DATA_PDF_FRAME_END 2
 {defines}
 
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1u) / (d))
@@ -98,6 +105,8 @@ typedef uint64_t u64;
 typedef struct {{ int counter; }} atomic_t;
 typedef struct {{ long counter; }} atomic64_t;
 static int atomic_read(const atomic_t *v) {{ return v->counter; }}
+static void atomic_inc(atomic_t *v) {{ v->counter++; }}
+static void atomic_dec(atomic_t *v) {{ v->counter--; }}
 static void atomic_sub(int i, atomic_t *v) {{ v->counter -= i; }}
 static void atomic64_inc(atomic64_t *v) {{ v->counter++; }}
 
@@ -164,6 +173,7 @@ struct tbv_state {{
 	atomic64_t data_wr_held_send_busy;
 	atomic64_t data_wr_pace_deferred;
 	atomic64_t data_wr_pace_backoff_timeout;
+	atomic64_t data_wr_pace_backoff_ecn;
 	atomic64_t data_read_resp_pace_deferred;
 	atomic64_t data_wr_retry_exhausted;
 	atomic64_t data_wr_timeout;
@@ -235,8 +245,10 @@ struct tbv_read_ctx {{
 	unsigned long queued_jiffies, busy_jiffies;
 	u64 remote_addr, sent_ns;
 	u32 rkey, psn, total_len, nfrags;
-	bool dispatched, ready, sq_counted, pace_deferred, pace_charged;
+	bool dispatched, ready, sq_counted, pace_deferred, pace_charged,
+	     congested;
 	u8 tx_pending, retries, busy_expiries;
+	int completion_status;
 	int refs, completions, status;
 }};
 
@@ -254,7 +266,39 @@ struct tbv_read_resp_ctx {{
 	int refs;
 }};
 
-struct tbv_path {{ int unused; }};
+typedef void (*tbv_path_tx_done_fn)(void *ctx, int status);
+typedef void (*tbv_path_tx_done_batch_fn)(void *ctx, u32 frames, int status);
+struct tbv_data_frame {{
+	struct list_head node;
+	void *packet;
+	u32 start_credit_group_frames;
+	u8 sof, eof;
+	bool queued, inflight;
+	u8 buf[TBV_DATA_FRAME_SIZE];
+	u32 len;
+	tbv_path_tx_done_fn done;
+	tbv_path_tx_done_batch_fn done_batch;
+	void *done_ctx, *owner_ctx;
+}};
+struct tbv_path {{
+	int tx_lock, state;
+	u32 tx_frame_count, tx_free_count, tx_claimed;
+	atomic_t relay_queued;
+	struct list_head tx_free;
+}};
+static u32 tbv_path_tx_control_frame_reserve(const struct tbv_path *p)
+{{ (void)p; return 0; }}
+static struct tbv_data_frame *mock_enqueued_frame;
+static int mock_enqueue_ret;
+static int tbv_path_enqueue_tx_frames(struct tbv_path *p, struct list_head *l,
+				      u32 count, unsigned int flags)
+{{
+	(void)p; (void)count; (void)flags;
+	if (mock_enqueue_ret)
+		return mock_enqueue_ret;
+	mock_enqueued_frame = list_first_entry(l, struct tbv_data_frame, node);
+	return 0;
+}}
 static struct tbv_path the_path;
 static int mock_send_post_ret;
 static int mock_read_send_ret;
@@ -495,7 +539,7 @@ static void test_send_deferral_and_ack_release(void)
 
 	/* ACK s1 after 100us -> uncharges, updates RTT/BDP max, releases s2+s3. */
 	mock_ktime_ns += 100000ULL;
-	assert(tbv_qp_complete_send_ordered(&q, 100, 0, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, 100, 0, false, &complete, NULL));
 	assert(q.pace_inflight == 0 && !s1.pace_charged);
 	assert(q.pace_rtt_us == 100);
 	/* BDP(40000 Mbps, 100 us) = 40000*100/32768 + 64 = 122 + 64 = 186 */
@@ -544,7 +588,7 @@ static void test_psn_order_sends_and_reads(void)
 	assert(tbv_qp_hold_send_locked(&q, &s2));
 
 	/* Complete s1, then release: r1 (101) MUST go before s2 (102). */
-	assert(tbv_qp_complete_send_ordered(&q, 100, 0, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, 100, 0, false, &complete, NULL));
 	tbv_qp_release_held_sends(&q);
 	assert(posted_count == 2 && posted_psns[0] == 101 && posted_psns[1] == 102);
 	assert(r1.dispatched && !r1.pace_deferred && r1.pace_charged);
@@ -965,6 +1009,176 @@ static void test_reset_state_blocks_tx_and_reap(void)
 	       q.read_resp_inflight == 0);
 }
 
+static void test_ecn_backoff_and_aimd_recovery(void)
+{
+	struct tbv_state st;
+	struct tbv_qp q;
+	struct tbv_send_ctx s;
+	struct tbv_read_ctx r;
+	LIST_HEAD(complete);
+	unsigned long flags;
+	u32 psn = 200;
+
+	init_qp(&q, &st, 0x10, 0);
+	q.pace_rtt_us = 2000; /* min_gap_ns = 2ms */
+	q.pace_max_window = 32;
+	q.pace_window = 64;
+	q.pace_acked_frames = 50;
+	mock_ktime_ns = 6000000000ULL;
+
+	/* F_CONGESTED halves window once per RTT, resets acked_frames, counts ECN. */
+	init_send(&q, &s, psn++, 4 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(q.pace_window == 32);
+	assert(q.pace_acked_frames == 0);
+	assert(st.data_wr_pace_backoff_ecn.counter == 1);
+
+	/* Second F_CONGESTED within 1 RTT (< 2ms) does not halve again or add +1. */
+	mock_ktime_ns += 500000ULL;
+	init_send(&q, &s, psn++, 40 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(q.pace_window == 32);
+	assert(q.pace_acked_frames == 0);
+	assert(st.data_wr_pace_backoff_ecn.counter == 1);
+
+	/* Advance past RTT -> halves 32 -> 16 (TBV_PACE_MIN_WINDOW). */
+	mock_ktime_ns += 3000000ULL;
+	init_send(&q, &s, psn++, TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(q.pace_window == TBV_PACE_MIN_WINDOW);
+	assert(st.data_wr_pace_backoff_ecn.counter == 2);
+
+	/* Already at MIN_WINDOW: does not go lower or increment ECN counter. */
+	mock_ktime_ns += 3000000ULL;
+	init_send(&q, &s, psn++, TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(q.pace_window == TBV_PACE_MIN_WINDOW);
+	assert(st.data_wr_pace_backoff_ecn.counter == 2);
+
+	/* Retried non-congested completion does NOT trigger additive increase. */
+	init_send(&q, &s, psn++, 16 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	s.retries = 1;
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(q.pace_window == TBV_PACE_MIN_WINDOW);
+	assert(q.pace_acked_frames == 0);
+
+	/* Clean completions recover +1/window all the way back to pace_max_window (32). */
+	init_send(&q, &s, psn++, 8 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(q.pace_window == 16 && q.pace_acked_frames == 8);
+	init_send(&q, &s, psn++, 8 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(q.pace_window == 17 && q.pace_acked_frames == 0);
+
+	while (q.pace_window < q.pace_max_window) {
+		init_send(&q, &s, psn++, TBV_NATIVE_DATA_MAX_PAYLOAD);
+		assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false,
+						    &complete, NULL));
+	}
+	assert(q.pace_window == 32);
+
+	/* Further clean completions stay capped at pace_max_window. */
+	init_send(&q, &s, psn++, 64 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(q.pace_window == 32);
+
+	/* RDMA_READ_RESP completion: congested halves, clean recovers. */
+	mock_ktime_ns += 3000000ULL;
+	init_read(&q, &r, psn++, 4 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	r.congested = true;
+	assert(tbv_qp_complete_read_ordered(&q, &r, 0));
+	assert(q.pace_window == 16 && q.pace_acked_frames == 0);
+	assert(st.data_wr_pace_backoff_ecn.counter == 3);
+
+	init_read(&q, &r, psn++, 16 * TBV_NATIVE_DATA_MAX_PAYLOAD);
+	assert(tbv_qp_complete_read_ordered(&q, &r, 0));
+	assert(q.pace_window == 17 && q.pace_acked_frames == 0);
+
+	/* Responder read_resp_window AIMD: ECN halving and cap at pace_max_window. */
+	q.read_resp_window = 40;
+	q.read_resp_acked_frames = 10;
+	spin_lock_irqsave(&q.lock, flags);
+	mock_ktime_ns += 3000000ULL;
+	tbv_pace_aimd_locked(&q, &q.read_resp_window,
+			     &q.read_resp_acked_frames,
+			     &q.read_resp_last_reduce_ns, q.pace_max_window,
+			     4, true, true);
+	assert(q.read_resp_window == 20 && q.read_resp_acked_frames == 0);
+	assert(st.data_wr_pace_backoff_ecn.counter == 4);
+
+	while (q.read_resp_window < q.pace_max_window)
+		tbv_pace_aimd_locked(&q, &q.read_resp_window,
+				     &q.read_resp_acked_frames,
+				     &q.read_resp_last_reduce_ns,
+				     q.pace_max_window, 4, false, true);
+	tbv_pace_aimd_locked(&q, &q.read_resp_window,
+			     &q.read_resp_acked_frames,
+			     &q.read_resp_last_reduce_ns, q.pace_max_window,
+			     40, false, true);
+	assert(q.read_resp_window == q.pace_max_window);
+	spin_unlock_irqrestore(&q.lock, flags);
+}
+
+static void test_relay_congested_marking(void)
+{
+	struct tbv_path p;
+	struct tbv_data_frame f0, f1;
+	struct tbv_native_data_header hdr = {
+		.opcode = TBV_NATIVE_DATA_OP_RDMA_WRITE,
+		.flags = TBV_NATIVE_DATA_F_LAST,
+		.dest_qp = 10,
+		.src_qp = 20,
+		.psn = 1,
+		.length = 64,
+		.imm_data = 64,
+		.routed = 1,
+		.hop_limit = 7,
+		.route_dst = 0x11,
+		.route_src = 0x22,
+	};
+	struct tbv_native_data_header parsed;
+	u8 in_buf[TBV_NATIVE_DATA_HDR_SIZE + 64];
+	bool marked = false;
+
+	memset(in_buf, 0, sizeof(in_buf));
+	assert(tbv_native_data_build_header(in_buf, sizeof(in_buf), &hdr) ==
+	       (int)TBV_NATIVE_DATA_HDR_SIZE);
+
+	memset(&p, 0, sizeof(p));
+	p.state = TBV_PATH_TUNNEL_ENABLED;
+	p.tx_frame_count = 1024;
+	p.tx_free_count = 2;
+	INIT_LIST_HEAD(&p.tx_free);
+	INIT_LIST_HEAD(&f0.node);
+	INIT_LIST_HEAD(&f1.node);
+	list_add_tail(&f0.node, &p.tx_free);
+	list_add_tail(&f1.node, &p.tx_free);
+
+	mock_enqueue_ret = 0;
+
+	/* At 255 -> 256 queued (== max / 2): NOT marked. */
+	p.relay_queued.counter = 255;
+	mock_enqueued_frame = NULL;
+	assert(tbv_path_relay_send(&p, in_buf, sizeof(in_buf), 512, NULL, NULL,
+				   &marked) == 0);
+	assert(!marked && mock_enqueued_frame == &f0);
+	assert(!(f0.buf[TBV_NATIVE_DATA_FLAGS_OFFSET] &
+		 TBV_NATIVE_DATA_F_CONGESTED));
+
+	/* At 256 -> 257 queued (> max / 2): marked on TX frame only, not in_buf. */
+	mock_enqueued_frame = NULL;
+	assert(tbv_path_relay_send(&p, in_buf, sizeof(in_buf), 512, NULL, NULL,
+				   &marked) == 0);
+	assert(marked && mock_enqueued_frame == &f1);
+	assert(f1.buf[TBV_NATIVE_DATA_FLAGS_OFFSET] &
+	       TBV_NATIVE_DATA_F_CONGESTED);
+	assert(!(in_buf[TBV_NATIVE_DATA_FLAGS_OFFSET] &
+		 TBV_NATIVE_DATA_F_CONGESTED));
+	assert(!tbv_native_data_parse_header(f1.buf, f1.len, &parsed));
+	assert(parsed.flags ==
+	       (TBV_NATIVE_DATA_F_LAST | TBV_NATIVE_DATA_F_CONGESTED));
+}
+
 int main(void)
 {
 	test_admit_and_large_msg();
@@ -977,8 +1191,10 @@ int main(void)
 	test_read_resp_fifo_and_hold_expiry();
 	test_unqueue_read_redispatch();
 	test_reset_state_blocks_tx_and_reap();
+	test_ecn_backoff_and_aimd_recovery();
+	test_relay_congested_marking();
 	assert(warn_count == 0);
-	puts("routed pacing: PASS (window admit, large-msg no-deadlock, PSN order, RNR/unpost/flush/reset, RTT/BDP, once-per-RTT backoff)");
+	puts("routed pacing: PASS (window admit, large-msg no-deadlock, PSN order, RNR/unpost/flush/reset, RTT/BDP, once-per-RTT backoff, ECN AIMD, relay marking)");
 	return 0;
 }
 '''

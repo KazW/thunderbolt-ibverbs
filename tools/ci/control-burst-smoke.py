@@ -54,15 +54,23 @@ struct tbv_path {
 };
 struct tbv_path;
 static int acks, ack_psn[64], ack_ret;
-static bool tbv_qp_ack_history_lookup_locked(struct tbv_qp *q, u32 psn, int *st)
-{ (void)q; (void)psn; *st = 0; return true; }
+static bool ack_congested[64];
+static bool tbv_qp_ack_history_lookup_locked(struct tbv_qp *q, u32 psn, int *st,
+					     bool *congested)
+{
+	(void)q; (void)psn; *st = 0;
+	if (congested)
+		*congested = false;
+	return true;
+}
 static int tbv_send_ack_on_path(struct tbv_qp *q, struct tbv_path *p, u32 d,
-				u32 s, u32 psn, int st)
+				u32 s, u32 psn, int st, bool congested)
 {
 	(void)q; (void)p; (void)d; (void)s; (void)st;
 	if (ack_ret)
 		return ack_ret;
 	assert(acks < 64);
+	ack_congested[acks] = congested;
 	ack_psn[acks++] = psn;
 	return 0;
 }
@@ -91,27 +99,27 @@ int main(void)
 	 */
 	for (i = 0; i < 256; i++) {
 		assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 90,
-						     i == 255));
+						     i == 255, false));
 		now_ns += 1000;
 	}
 	assert(acks == 2 && ack_psn[0] == 90 && ack_psn[1] == 90);
 	assert(st.data_rx_duplicate_ack_skipped == 254);
 	/* The last fragment again within the gap: nothing more. */
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 90, true));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 90, true, false));
 	assert(acks == 2);
 	/* Still arriving after the gap: one more. */
 	now_ns += 300000;
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 90, false));
-	assert(acks == 3);
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 90, false, true));
+	assert(acks == 3 && ack_congested[2]);
 	/* The next message sent again gets its own ACK at once. */
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 91, false));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 91, false, false));
 	assert(acks == 4 && ack_psn[3] == 91);
 	/* The sender's next attempt (an ACK timeout later) gets an ACK. */
 	now_ns += 1000000;
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 91, false));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 91, false, false));
 	assert(acks == 5);
 	/* Not a duplicate: not handled here. */
-	assert(!tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 100, false));
+	assert(!tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 100, false, false));
 	assert(acks == 5);
 
 	/*
@@ -123,7 +131,7 @@ int main(void)
 	acks = 0;
 	for (i = 0; i < 64; i++) {
 		assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2,
-						     60 + i % 4, i >= 60));
+						     60 + i % 4, i >= 60, false));
 		now_ns += 1000;
 	}
 	assert(acks == 8);
@@ -136,7 +144,7 @@ int main(void)
 	acks = 0;
 	for (i = 0; i < 16; i++) {
 		assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 70,
-						     i == 0));
+						     i == 0, false));
 		now_ns += 1000;
 	}
 	assert(acks == 2);
@@ -148,17 +156,17 @@ int main(void)
 	now_ns += 1000000;
 	acks = 0;
 	ack_ret = -ENOMEM;
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, false));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, false, false));
 	ack_ret = 0;
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, false));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, false, false));
 	assert(acks == 1);
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, false));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, false, false));
 	assert(acks == 1);
 	/* The F_LAST ACK failing is tried again by the next F_LAST copy. */
 	ack_ret = -ENOMEM;
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, true));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, true, false));
 	ack_ret = 0;
-	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, true));
+	assert(tbv_rx_reack_duplicate_locked(&st, &q, NULL, 1, 2, 50, true, false));
 	assert(acks == 2);
 
 	/* Numbered frames return their credit and those lost before them. */

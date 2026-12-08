@@ -737,7 +737,8 @@ void tbv_path_add_remote_rx_credits(struct tbv_path *path, u32 credits);
 void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits);
 int tbv_path_relay_send(struct tbv_path *path, const void *data, u32 len,
 			u32 max, tbv_path_tx_done_fn done,
-			tbv_path_tx_done_batch_fn done_batch);
+			tbv_path_tx_done_batch_fn done_batch,
+			bool *congested_marked);
 u32 tbv_path_cancel_queued_done_fn(struct tbv_path *path,
 				   tbv_path_tx_done_fn done);
 int tbv_path_claim_tx_frames(struct tbv_path *path, u32 frames,

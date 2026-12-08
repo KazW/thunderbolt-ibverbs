@@ -42,6 +42,7 @@
 	C(data_wr_held_send_busy) \
 	C(data_wr_pace_deferred) \
 	C(data_wr_pace_backoff_timeout) \
+	C(data_wr_pace_backoff_ecn) \
 	C(data_wr_retransmit) \
 	C(data_wr_rnr_retransmit) \
 	C(data_wr_retry_enqueue_error) \

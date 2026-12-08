@@ -259,6 +259,7 @@ struct tbv_rx_message {
 	bool active;
 	bool with_imm;
 	bool solicited;
+	bool congested;
 };
 
 struct tbv_rx_write {
@@ -273,6 +274,7 @@ struct tbv_rx_write {
 	bool active;
 	bool with_imm;
 	bool solicited;
+	bool congested;
 };
 
 struct tbv_rx_reorder_frag {
@@ -313,6 +315,7 @@ struct tbv_rx_reorder_msg {
 	bool complete;
 	bool with_imm;
 	bool solicited;
+	bool congested;
 	/* BLOCK_WRITE: fragments of a retransmission seen since completion. */
 	u32 retry_frags;
 	/*
@@ -333,6 +336,7 @@ struct tbv_ack_history_entry {
 	u32 psn;
 	int status;
 	bool valid;
+	bool congested;
 };
 
 enum tbv_send_post_reason {
@@ -625,6 +629,7 @@ struct tbv_read_ctx {
 	bool retry_sent;
 	bool pace_deferred;
 	bool pace_charged;
+	bool congested;
 	/*
 	 * Request frames handed to a path whose TX completion has not run
 	 * yet; a timed-out request is sent again only once this is zero, so
@@ -674,6 +679,7 @@ struct tbv_read_resp_ctx {
 	bool closing;
 	bool pace_deferred;
 	bool pace_charged;
+	bool congested;
 	/*
 	 * The requester sent the request again (its timeout expired with
 	 * the response not complete): the next resend answers it and does
@@ -759,10 +765,12 @@ static int tbv_send_ack(struct tbv_qp *tqp, u32 dest_qp, u32 src_qp,
 			u32 psn, int status);
 static int tbv_send_ack_on_path(struct tbv_qp *tqp,
 				struct tbv_path *rx_path, u32 dest_qp,
-				u32 src_qp, u32 psn, int status);
+				u32 src_qp, u32 psn, int status,
+				bool congested);
 static int tbv_send_read_ack_on_path(struct tbv_qp *tqp,
 				     struct tbv_path *rx_path, u32 dest_qp,
-				     u32 src_qp, u32 psn, int status);
+				     u32 src_qp, u32 psn, int status,
+				     bool congested);
 static int tbv_send_read_status_on_path(struct tbv_qp *tqp,
 					struct tbv_path *rx_path,
 					u32 dest_qp, u32 src_qp, u32 psn,
@@ -1416,7 +1424,7 @@ static bool tbv_send_rnr_waits_for_recv_credit(const struct tbv_send_ctx *send)
 }
 
 static void tbv_qp_ack_history_store_locked(struct tbv_qp *tqp, u32 psn,
-					    int status)
+					    int status, bool congested)
 {
 	struct tbv_ack_history_entry *entry;
 
@@ -1425,11 +1433,12 @@ static void tbv_qp_ack_history_store_locked(struct tbv_qp *tqp, u32 psn,
 	entry = &tqp->ack_history[psn % TBV_ACK_HISTORY_SIZE];
 	entry->psn = psn & TBV_PSN_MASK;
 	entry->status = status;
+	entry->congested = congested;
 	entry->valid = true;
 }
 
 static bool tbv_qp_ack_history_lookup_locked(struct tbv_qp *tqp, u32 psn,
-					     int *status)
+					     int *status, bool *congested)
 {
 	const struct tbv_ack_history_entry *entry;
 
@@ -1440,6 +1449,8 @@ static bool tbv_qp_ack_history_lookup_locked(struct tbv_qp *tqp, u32 psn,
 		return false;
 	if (status)
 		*status = entry->status;
+	if (congested)
+		*congested = entry->congested;
 	return true;
 }
 
@@ -1469,9 +1480,10 @@ static bool tbv_rx_reack_duplicate_locked(struct tbv_state *state,
 					  struct tbv_qp *tqp,
 					  struct tbv_path *rx_path,
 					  u32 dest_qp, u32 src_qp,
-					  u32 psn, bool last)
+					  u32 psn, bool last, bool congested)
 {
 	int status = 0;
+	bool hist_congested = false;
 	bool fresh;
 	u64 now;
 	typeof(&tqp->reack[0]) slot;
@@ -1491,8 +1503,10 @@ static bool tbv_rx_reack_duplicate_locked(struct tbv_state *state,
 		return true;
 	}
 
-	if (tbv_qp_ack_history_lookup_locked(tqp, psn, &status)) {
+	if (tbv_qp_ack_history_lookup_locked(tqp, psn, &status,
+					     &hist_congested)) {
 		atomic64_inc(&state->data_rx_duplicate_ack);
+		congested |= hist_congested;
 	} else {
 		/*
 		 * rx_expected_psn only advances after this QP has consumed the
@@ -1502,7 +1516,8 @@ static bool tbv_rx_reack_duplicate_locked(struct tbv_state *state,
 		atomic64_inc(&state->data_rx_ack_history_miss);
 		status = TBV_NATIVE_SEND_ACK_OK;
 	}
-	if (tbv_send_ack_on_path(tqp, rx_path, dest_qp, src_qp, psn, status))
+	if (tbv_send_ack_on_path(tqp, rx_path, dest_qp, src_qp, psn, status,
+				 congested))
 		return true;
 	if (fresh) {
 		slot->ns = now ?: 1;
@@ -1833,6 +1848,8 @@ static void tbv_pace_update_rtt_locked(struct tbv_qp *tqp, u64 sent_ns)
 							   tqp->pace_rtt_us);
 	if (tqp->pace_window > tqp->pace_max_window)
 		tqp->pace_window = tqp->pace_max_window;
+	if (tqp->read_resp_window > tqp->pace_max_window)
+		tqp->read_resp_window = tqp->pace_max_window;
 }
 
 static bool tbv_pace_backoff_locked(u32 *window, u64 *last_reduce_ns,
@@ -1851,6 +1868,37 @@ static bool tbv_pace_backoff_locked(u32 *window, u64 *last_reduce_ns,
 	*window = next_window;
 	*last_reduce_ns = now_ns;
 	return true;
+}
+
+static void tbv_pace_aimd_locked(struct tbv_qp *tqp, u32 *window,
+				 u32 *acked_frames, u64 *last_reduce_ns,
+				 u32 max_window, u32 nfrags, bool congested,
+				 bool clean)
+{
+	u32 cap = max_window ? max_window : TBV_PACE_MAX_WINDOW;
+
+	lockdep_assert_held(&tqp->lock);
+	if (!tqp->route_dst)
+		return;
+	if (!*window)
+		*window = TBV_PACE_MIN_WINDOW;
+	if (congested) {
+		*acked_frames = 0;
+		if (tbv_pace_backoff_locked(window, last_reduce_ns,
+					    tqp->pace_rtt_us))
+			atomic64_inc(&tqp->owner->data_wr_pace_backoff_ecn);
+		return;
+	}
+	if (!clean)
+		return;
+	*acked_frames += nfrags;
+	while (*acked_frames >= *window) {
+		*acked_frames -= *window;
+		if (*window < cap)
+			(*window)++;
+	}
+	if (*window > cap)
+		*window = cap;
 }
 
 static void tbv_qp_reset_locked(struct tbv_qp *tqp)
@@ -2139,7 +2187,8 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 }
 
 static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
-					 int status, struct list_head *complete,
+					 int status, bool congested,
+					 struct list_head *complete,
 					 struct tbv_send_ctx **matched_out)
 {
 	struct tbv_send_ctx *send;
@@ -2158,9 +2207,20 @@ static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 		if (matched_out && refcount_inc_not_zero(&send->refs))
 			*matched_out = send;
 		if (!send->ready) {
-			if (!status && tqp->route_dst && send->sent_ns &&
-			    !send->retries && !send->rnr_retries)
-				tbv_pace_update_rtt_locked(tqp, send->sent_ns);
+			if (!status && tqp->route_dst) {
+				bool clean = !send->retries &&
+					     !send->rnr_retries;
+
+				if (send->sent_ns && clean)
+					tbv_pace_update_rtt_locked(
+						tqp, send->sent_ns);
+				tbv_pace_aimd_locked(
+					tqp, &tqp->pace_window,
+					&tqp->pace_acked_frames,
+					&tqp->pace_last_reduce_ns,
+					tqp->pace_max_window,
+					send->nfrags, congested, clean);
+			}
 			send->ready = true;
 			send->completion_status = status;
 			send->retrying = false;
@@ -2281,9 +2341,20 @@ static bool tbv_qp_complete_read_ordered(struct tbv_qp *tqp,
 		if (pos != read)
 			continue;
 		if (!read->ready) {
-			if (!status && tqp->route_dst && read->sent_ns &&
-			    !read->retries && !read->busy_expiries)
-				tbv_pace_update_rtt_locked(tqp, read->sent_ns);
+			if (!status && tqp->route_dst) {
+				bool clean = !read->retries &&
+					     !read->busy_expiries;
+
+				if (read->sent_ns && clean)
+					tbv_pace_update_rtt_locked(
+						tqp, read->sent_ns);
+				tbv_pace_aimd_locked(
+					tqp, &tqp->pace_window,
+					&tqp->pace_acked_frames,
+					&tqp->pace_last_reduce_ns,
+					tqp->pace_max_window,
+					read->nfrags, read->congested, clean);
+			}
 			read->ready = true;
 			read->completion_status = status;
 			read->pace_deferred = false;
@@ -5084,7 +5155,7 @@ static void tbv_send_tx_done(void *ctx, int status)
 		LIST_HEAD(complete);
 		struct tbv_send_ctx *pos;
 
-		if (tbv_qp_complete_send_ordered(tqp, send->psn, status,
+		if (tbv_qp_complete_send_ordered(tqp, send->psn, status, false,
 						 &complete, NULL)) {
 			while (!list_empty(&complete)) {
 				pos = list_first_entry(&complete,
@@ -5265,9 +5336,11 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			if (tqp->route_dst &&
 			    tbv_pace_backoff_locked(&tqp->pace_window,
 						    &tqp->pace_last_reduce_ns,
-						    tqp->pace_rtt_us))
+						    tqp->pace_rtt_us)) {
+				tqp->pace_acked_frames = 0;
 				atomic64_inc(
 					&tqp->owner->data_wr_pace_backoff_timeout);
+			}
 			send->retrying = true;
 			send->retry_reason = TBV_SEND_POST_RETRY_TIMEOUT;
 			tbv_send_ctx_get(send);
@@ -5328,9 +5401,11 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			if (tqp->route_dst &&
 			    tbv_pace_backoff_locked(&tqp->pace_window,
 						    &tqp->pace_last_reduce_ns,
-						    tqp->pace_rtt_us))
+						    tqp->pace_rtt_us)) {
+				tqp->pace_acked_frames = 0;
 				atomic64_inc(
 					&tqp->owner->data_wr_pace_backoff_timeout);
+			}
 			if (read->dispatched && read->tx_pending) {
 				read->retries++;
 				read->queued_jiffies = now;
@@ -5548,9 +5623,11 @@ static bool tbv_qp_timeout_reap_read_resps(struct tbv_qp *tqp,
 		if (tqp->route_dst && ctx->response_sent &&
 		    tbv_pace_backoff_locked(&tqp->read_resp_window,
 					    &tqp->read_resp_last_reduce_ns,
-					    tqp->pace_rtt_us))
+					    tqp->pace_rtt_us)) {
+			tqp->read_resp_acked_frames = 0;
 			atomic64_inc(
 				&tqp->owner->data_wr_pace_backoff_timeout);
+		}
 		ctx->retrying = true;
 		ctx->sent_ns = 0;
 		ctx->queued_jiffies = now;
@@ -6422,6 +6499,8 @@ static int tbv_read_resp_build_chunk(struct tbv_read_resp_ctx *ctx,
 
 		resp.opcode = TBV_NATIVE_DATA_OP_RDMA_READ_RESP;
 		resp.flags = last ? TBV_NATIVE_DATA_F_LAST : 0;
+		if (ctx->congested)
+			resp.flags |= TBV_NATIVE_DATA_F_CONGESTED;
 		resp.dest_qp = req->src_qp;
 		resp.src_qp = req->dest_qp;
 		resp.psn = req->psn;
@@ -7628,7 +7707,7 @@ static void tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
 	LIST_HEAD(complete);
 	struct tbv_send_ctx *pos;
 
-	if (!tbv_qp_complete_send_ordered(send->tqp, send->psn, status,
+	if (!tbv_qp_complete_send_ordered(send->tqp, send->psn, status, false,
 					  &complete, NULL))
 		return;
 	while (!list_empty(&complete)) {
@@ -8217,7 +8296,8 @@ static int tbv_send_control_frame_on_path(struct tbv_qp *tqp,
 
 static int tbv_send_ack_on_path(struct tbv_qp *tqp,
 				struct tbv_path *rx_path, u32 dest_qp,
-				u32 src_qp, u32 psn, int status)
+				u32 src_qp, u32 psn, int status,
+				bool congested)
 {
 	struct tbv_native_data_header hdr = {};
 	u8 frame[TBV_NATIVE_DATA_HDR_SIZE];
@@ -8225,6 +8305,8 @@ static int tbv_send_ack_on_path(struct tbv_qp *tqp,
 	int ret;
 
 	hdr.opcode = TBV_NATIVE_DATA_OP_SEND_ACK;
+	if (congested)
+		hdr.flags |= TBV_NATIVE_DATA_F_CONGESTED;
 	hdr.dest_qp = dest_qp;
 	hdr.src_qp = src_qp;
 	hdr.psn = psn;
@@ -8258,7 +8340,8 @@ static int tbv_send_ack_on_path(struct tbv_qp *tqp,
 static int tbv_send_ack(struct tbv_qp *tqp, u32 dest_qp, u32 src_qp,
 			u32 psn, int status)
 {
-	return tbv_send_ack_on_path(tqp, NULL, dest_qp, src_qp, psn, status);
+	return tbv_send_ack_on_path(tqp, NULL, dest_qp, src_qp, psn, status,
+				    false);
 }
 
 static void tbv_count_tx_read_ack(struct tbv_state *state, int status)
@@ -8293,7 +8376,8 @@ static void tbv_count_rx_read_ack(struct tbv_state *state, u32 status)
 
 static int tbv_send_read_ack_on_path(struct tbv_qp *tqp,
 				     struct tbv_path *rx_path, u32 dest_qp,
-				     u32 src_qp, u32 psn, int status)
+				     u32 src_qp, u32 psn, int status,
+				     bool congested)
 {
 	struct tbv_native_data_header hdr = {};
 	u8 frame[TBV_NATIVE_DATA_HDR_SIZE];
@@ -8301,6 +8385,8 @@ static int tbv_send_read_ack_on_path(struct tbv_qp *tqp,
 	int ret;
 
 	hdr.opcode = TBV_NATIVE_DATA_OP_RDMA_READ_ACK;
+	if (congested)
+		hdr.flags |= TBV_NATIVE_DATA_F_CONGESTED;
 	hdr.dest_qp = dest_qp;
 	hdr.src_qp = src_qp;
 	hdr.psn = psn;
@@ -8844,7 +8930,8 @@ static void tbv_rx_send_error_ack(struct tbv_state *state, struct tbv_qp *tqp,
 			    hdr->remote_addr, hdr->length, hdr->flags,
 			    tqp->rx_expected_psn);
 	tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp, psn,
-			     TBV_NATIVE_SEND_ACK_ERROR);
+			     TBV_NATIVE_SEND_ACK_ERROR,
+			     !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED));
 }
 
 static void tbv_rx_finish_send(struct tbv_state *state, struct tbv_qp *tqp,
@@ -8858,6 +8945,7 @@ static void tbv_rx_finish_send(struct tbv_state *state, struct tbv_qp *tqp,
 	u32 psn = msg->psn;
 	int ack_status = msg->status == IB_WC_SUCCESS ?
 			 TBV_NATIVE_SEND_ACK_OK : TBV_NATIVE_SEND_ACK_ERROR;
+	bool congested = msg->congested;
 	bool cq_error = false;
 
 	tbv_wc_set_recv_wr(&wc, &msg->wqe);
@@ -8886,9 +8974,9 @@ static void tbv_rx_finish_send(struct tbv_state *state, struct tbv_qp *tqp,
 
 	memset(msg, 0, sizeof(*msg));
 	tqp->rx_expected_psn = tbv_psn_next(psn);
-	tbv_qp_ack_history_store_locked(tqp, psn, ack_status);
+	tbv_qp_ack_history_store_locked(tqp, psn, ack_status, congested);
 	tbv_send_ack_on_path(tqp, rx_path, src_qp, tqp->base.qp_num, psn,
-			     ack_status);
+			     ack_status, congested);
 }
 
 static void tbv_rx_note_active_path(struct tbv_rx_message *msg,
@@ -9092,6 +9180,7 @@ static bool tbv_rx_deliver_reorder_msg_locked(struct tbv_state *state,
 	u32 delivered = 0;
 	int ack_status = 0;
 	int status;
+	bool congested = msg->congested;
 	bool cq_error = false;
 
 	lockdep_assert_held(&tqp->rx_lock);
@@ -9100,7 +9189,7 @@ static bool tbv_rx_deliver_reorder_msg_locked(struct tbv_state *state,
 		atomic64_inc(&state->data_rx_rnr);
 		tbv_send_ack_on_path(tqp, rx_path, msg->src_qp,
 				     tqp->base.qp_num, msg->psn,
-				     TBV_NATIVE_SEND_ACK_RNR);
+				     TBV_NATIVE_SEND_ACK_RNR, congested);
 		return false;
 	}
 
@@ -9141,9 +9230,9 @@ static bool tbv_rx_deliver_reorder_msg_locked(struct tbv_state *state,
 					 msg->received, delivered, 0, 0);
 
 	tqp->rx_expected_psn = tbv_psn_next(msg->psn);
-	tbv_qp_ack_history_store_locked(tqp, msg->psn, ack_status);
+	tbv_qp_ack_history_store_locked(tqp, msg->psn, ack_status, congested);
 	tbv_send_ack_on_path(tqp, rx_path, msg->src_qp, tqp->base.qp_num,
-			     msg->psn, ack_status);
+			     msg->psn, ack_status, congested);
 	atomic64_inc(&state->data_rx_reorder_delivered);
 	tbv_rx_reorder_free_msg(msg);
 	return true;
@@ -9160,6 +9249,7 @@ static bool tbv_rx_deliver_reorder_write_locked(struct tbv_state *state,
 	struct ib_wc wc = {};
 	enum ib_wc_status status = IB_WC_SUCCESS;
 	int ack_status = TBV_NATIVE_SEND_ACK_OK;
+	bool congested = msg->congested;
 	bool cq_error = false;
 	int ret = 0;
 
@@ -9169,7 +9259,7 @@ static bool tbv_rx_deliver_reorder_write_locked(struct tbv_state *state,
 		atomic64_inc(&state->data_rx_rnr);
 		tbv_send_ack_on_path(tqp, rx_path, msg->src_qp,
 				     tqp->base.qp_num, msg->psn,
-				     TBV_NATIVE_SEND_ACK_RNR);
+				     TBV_NATIVE_SEND_ACK_RNR, congested);
 		return false;
 	}
 
@@ -9238,9 +9328,9 @@ static bool tbv_rx_deliver_reorder_write_locked(struct tbv_state *state,
 		ack_status = TBV_NATIVE_SEND_ACK_ERROR;
 
 	tqp->rx_expected_psn = tbv_psn_next(msg->psn);
-	tbv_qp_ack_history_store_locked(tqp, msg->psn, ack_status);
+	tbv_qp_ack_history_store_locked(tqp, msg->psn, ack_status, congested);
 	tbv_send_ack_on_path(tqp, rx_path, msg->src_qp, tqp->base.qp_num,
-			     msg->psn, ack_status);
+			     msg->psn, ack_status, congested);
 	atomic64_inc(&state->data_rx_reorder_delivered);
 	tbv_rx_reorder_free_msg(msg);
 	return ret != -EAGAIN;
@@ -9259,6 +9349,7 @@ static bool tbv_rx_deliver_block_write_locked(struct tbv_state *state,
 	int ack_status = TBV_NATIVE_SEND_ACK_OK;
 	u32 src_qp = msg->src_qp;
 	u32 psn = msg->psn;
+	bool congested = msg->congested;
 
 	lockdep_assert_held(&tqp->rx_lock);
 
@@ -9273,7 +9364,8 @@ static bool tbv_rx_deliver_block_write_locked(struct tbv_state *state,
 			msg->retry_frags = 0;
 			tbv_send_ack_on_path(tqp, rx_path, src_qp,
 					     tqp->base.qp_num, psn,
-					     TBV_NATIVE_SEND_ACK_RNR);
+					     TBV_NATIVE_SEND_ACK_RNR,
+					     congested);
 			return false;
 		}
 
@@ -9294,9 +9386,9 @@ static bool tbv_rx_deliver_block_write_locked(struct tbv_state *state,
 	tbv_rx_reorder_unlink_msg_locked(tqp, msg);
 	tbv_rx_reorder_free_msg(msg);
 	tqp->rx_expected_psn = tbv_psn_next(psn);
-	tbv_qp_ack_history_store_locked(tqp, psn, ack_status);
+	tbv_qp_ack_history_store_locked(tqp, psn, ack_status, congested);
 	tbv_send_ack_on_path(tqp, rx_path, src_qp, tqp->base.qp_num, psn,
-			     ack_status);
+			     ack_status, congested);
 	atomic64_inc(&state->data_rx_block_write);
 	return true;
 }
@@ -9320,7 +9412,8 @@ static void tbv_rx_prune_stale_reorder_locked(struct tbv_state *state,
 			tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 						      msg->src_qp,
 						      tqp->base.qp_num,
-						      msg->psn, true);
+						      msg->psn, true,
+						      msg->congested);
 		tbv_rx_reorder_unlink_msg_locked(tqp, msg);
 		tbv_rx_reorder_free_msg(msg);
 	}
@@ -9336,6 +9429,8 @@ static bool tbv_rx_deliver_reorder_read_req_locked(
 
 	hdr.opcode = TBV_NATIVE_DATA_OP_RDMA_READ_REQ;
 	hdr.flags = TBV_NATIVE_DATA_F_LAST;
+	if (msg->congested)
+		hdr.flags |= TBV_NATIVE_DATA_F_CONGESTED;
 	hdr.dest_qp = tqp->base.qp_num;
 	hdr.src_qp = msg->src_qp;
 	hdr.psn = msg->psn;
@@ -9388,7 +9483,8 @@ static void tbv_rx_drain_reorder_locked(struct tbv_state *state,
 static bool tbv_rx_consume_ordered_psn_ack_locked(struct tbv_state *state,
 						  struct tbv_qp *tqp,
 						  struct tbv_path *rx_path,
-						  u32 psn, int ack_status)
+						  u32 psn, int ack_status,
+						  bool congested)
 {
 	lockdep_assert_held(&tqp->rx_lock);
 
@@ -9396,7 +9492,7 @@ static bool tbv_rx_consume_ordered_psn_ack_locked(struct tbv_state *state,
 		return false;
 
 	tqp->rx_expected_psn = tbv_psn_next(psn);
-	tbv_qp_ack_history_store_locked(tqp, psn, ack_status);
+	tbv_qp_ack_history_store_locked(tqp, psn, ack_status, congested);
 	tbv_rx_drain_reorder_locked(state, tqp, rx_path);
 	return true;
 }
@@ -9506,6 +9602,7 @@ static void tbv_rx_buffer_read_req_locked(
 		msg->complete = true;
 		msg->frag_count = 1;
 		msg->frags_received = 1;
+		msg->congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
 		msg->reset_gen = rx_gen;
 		tbv_rx_reorder_link_msg_locked(tqp, msg);
 		atomic64_inc(&state->data_rx_reorder_buffered);
@@ -9525,6 +9622,8 @@ static void tbv_rx_buffer_read_req_locked(
 		return;
 	}
 
+	if (hdr->flags & TBV_NATIVE_DATA_F_CONGESTED)
+		msg->congested = true;
 	if (msg->complete)
 		tbv_rx_drain_reorder_locked(state, tqp, rx_path);
 }
@@ -9540,6 +9639,7 @@ static void tbv_rx_buffer_fragment_locked(struct tbv_state *state,
 
 	s32 delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM;
+	bool congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
 	u32 imm_data = with_imm ? hdr->rkey : 0;
 	u32 frag_idx;
 	u32 frag_count;
@@ -9551,7 +9651,8 @@ static void tbv_rx_buffer_fragment_locked(struct tbv_state *state,
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 					      hdr->src_qp, hdr->dest_qp,
 					      psn,
-					      hdr->flags & TBV_NATIVE_DATA_F_LAST);
+					      hdr->flags & TBV_NATIVE_DATA_F_LAST,
+					      congested);
 		return;
 	}
 	if (delta >= TBV_RX_REORDER_MAX_MESSAGES) {
@@ -9593,6 +9694,7 @@ static void tbv_rx_buffer_fragment_locked(struct tbv_state *state,
 		msg->imm_data = imm_data;
 		msg->frag_count = frag_count;
 		msg->solicited = hdr->flags & TBV_NATIVE_DATA_F_SOLICITED;
+		msg->congested = congested;
 		tbv_rx_reorder_link_msg_locked(tqp, msg);
 		atomic64_inc(&state->data_rx_reorder_buffered);
 		tbv_qp_schedule_timeout(tqp);
@@ -9615,9 +9717,13 @@ static void tbv_rx_buffer_fragment_locked(struct tbv_state *state,
 					      "reorder collision", true);
 			return;
 		}
+		if (congested)
+			msg->congested = true;
 		if (msg->complete)
 			tbv_rx_drain_reorder_locked(state, tqp, rx_path);
 		return;
+	} else if (congested) {
+		msg->congested = true;
 	}
 
 	ret = tbv_rx_reorder_store_fragment_locked(tqp, msg, offset, payload,
@@ -9648,6 +9754,7 @@ static void tbv_rx_buffer_write_fragment_locked(
 
 	s32 delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	u32 imm_data = with_imm ? hdr->imm_data : 0;
+	bool congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
 	u32 frag_idx;
 	u32 frag_count;
 	int ret;
@@ -9657,20 +9764,23 @@ static void tbv_rx_buffer_write_fragment_locked(
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 					      hdr->src_qp, hdr->dest_qp, psn,
-					      hdr->flags & TBV_NATIVE_DATA_F_LAST);
+					      hdr->flags & TBV_NATIVE_DATA_F_LAST,
+					      congested);
 		return;
 	}
 	if (delta >= TBV_RX_REORDER_MAX_MESSAGES) {
 		atomic64_inc(&state->data_rx_reorder_window);
 		tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp,
-				     psn, TBV_NATIVE_SEND_ACK_ERROR);
+				     psn, TBV_NATIVE_SEND_ACK_ERROR,
+				     congested);
 		return;
 	}
 	if (!tbv_rx_write_fragment_shape(total_len, offset, hdr->length, last,
 					 &frag_idx, &frag_count)) {
 		atomic64_inc(&state->data_rx_send_bad_fragment);
 		tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp,
-				     psn, TBV_NATIVE_SEND_ACK_ERROR);
+				     psn, TBV_NATIVE_SEND_ACK_ERROR,
+				     congested);
 		return;
 	}
 
@@ -9680,7 +9790,8 @@ static void tbv_rx_buffer_write_fragment_locked(
 			atomic64_inc(&state->data_rx_reorder_window);
 			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
 					     hdr->dest_qp, psn,
-					     TBV_NATIVE_SEND_ACK_ERROR);
+					     TBV_NATIVE_SEND_ACK_ERROR,
+					     congested);
 			return;
 		}
 
@@ -9688,7 +9799,8 @@ static void tbv_rx_buffer_write_fragment_locked(
 		if (!msg) {
 			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
 					     hdr->dest_qp, psn,
-					     TBV_NATIVE_SEND_ACK_ERROR);
+					     TBV_NATIVE_SEND_ACK_ERROR,
+					     congested);
 			return;
 		}
 
@@ -9704,6 +9816,7 @@ static void tbv_rx_buffer_write_fragment_locked(
 		msg->frag_count = frag_count;
 		msg->with_imm = with_imm;
 		msg->solicited = hdr->flags & TBV_NATIVE_DATA_F_SOLICITED;
+		msg->congested = congested;
 		tbv_rx_reorder_link_msg_locked(tqp, msg);
 		atomic64_inc(&state->data_rx_reorder_buffered);
 		tbv_qp_schedule_timeout(tqp);
@@ -9717,7 +9830,8 @@ static void tbv_rx_buffer_write_fragment_locked(
 		   msg->frag_count != frag_count) {
 		tbv_rx_drop_reorder_msg_locked(state, tqp, msg);
 		tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp,
-				     psn, TBV_NATIVE_SEND_ACK_ERROR);
+				     psn, TBV_NATIVE_SEND_ACK_ERROR,
+				     congested);
 		return;
 	} else if (test_bit(frag_idx, msg->frag_seen)) {
 		if (!tbv_rx_reorder_fragment_matches_locked(msg, offset,
@@ -9726,12 +9840,17 @@ static void tbv_rx_buffer_write_fragment_locked(
 			tbv_rx_drop_reorder_msg_locked(state, tqp, msg);
 			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
 					     hdr->dest_qp, psn,
-					     TBV_NATIVE_SEND_ACK_ERROR);
+					     TBV_NATIVE_SEND_ACK_ERROR,
+					     congested);
 			return;
 		}
+		if (congested)
+			msg->congested = true;
 		if (msg->complete)
 			tbv_rx_drain_reorder_locked(state, tqp, rx_path);
 		return;
+	} else if (congested) {
+		msg->congested = true;
 	}
 
 	ret = tbv_rx_reorder_store_fragment_locked(tqp, msg, offset, payload,
@@ -9741,7 +9860,8 @@ static void tbv_rx_buffer_write_fragment_locked(
 			atomic64_inc(&state->data_rx_reorder_window);
 		tbv_rx_drop_reorder_msg_locked(state, tqp, msg);
 		tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp,
-				     psn, TBV_NATIVE_SEND_ACK_ERROR);
+				     psn, TBV_NATIVE_SEND_ACK_ERROR,
+				     congested);
 		return;
 	}
 	set_bit(frag_idx, msg->frag_seen);
@@ -9768,6 +9888,7 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	u32 copy_len;
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM;
+	bool congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
 	u32 imm_data = with_imm ? hdr->rkey : 0;
 	const void *copy_payload = payload;
 
@@ -9778,7 +9899,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	    total_len > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
 	    (!last && !hdr->length) ||
 	    (hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_SOLICITED)) ||
+			    TBV_NATIVE_DATA_F_SOLICITED |
+			    TBV_NATIVE_DATA_F_CONGESTED)) ||
 	    (!with_imm && hdr->rkey) ||
 	    last != (frag_end64 == total_len)) {
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
@@ -9820,7 +9942,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 			tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 						      hdr->src_qp,
 						      hdr->dest_qp, psn,
-						      hdr->flags & TBV_NATIVE_DATA_F_LAST);
+						      hdr->flags & TBV_NATIVE_DATA_F_LAST,
+						      congested);
 			mutex_unlock(&tqp->rx_lock);
 			return;
 		}
@@ -9847,6 +9970,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 						      true);
 				return;
 			}
+			if (congested)
+				msg->congested = true;
 		} else {
 			if (!tbv_qp_pop_recv(tqp, &msg->wqe)) {
 				atomic64_inc(&state->data_rx_rnr);
@@ -9856,7 +9981,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 				tbv_send_ack_on_path(tqp, rx_path,
 						     hdr->src_qp,
 						     hdr->dest_qp, psn,
-						     TBV_NATIVE_SEND_ACK_RNR);
+						     TBV_NATIVE_SEND_ACK_RNR,
+						     congested);
 				mutex_unlock(&tqp->rx_lock);
 				return;
 			}
@@ -9872,6 +9998,7 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 					      IB_WC_LOC_LEN_ERR :
 					      IB_WC_SUCCESS;
 			msg->solicited = hdr->flags & TBV_NATIVE_DATA_F_SOLICITED;
+			msg->congested = congested;
 			msg->frag_count = frag_count;
 			bitmap_zero(msg->frag_seen, TBV_RX_REORDER_MAX_FRAGS);
 			tbv_qp_schedule_timeout(tqp);
@@ -9911,7 +10038,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 							      hdr->src_qp,
 							      hdr->dest_qp,
 							      psn,
-							      hdr->flags & TBV_NATIVE_DATA_F_LAST);
+							      hdr->flags & TBV_NATIVE_DATA_F_LAST,
+							      congested);
 				mutex_unlock(&tqp->rx_lock);
 				return;
 			}
@@ -9931,6 +10059,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 			    offset < msg->received) {
 				u32 duplicate = msg->received - offset;
 
+				if (congested)
+					msg->congested = true;
 				if (duplicate >= hdr->length) {
 					mutex_unlock(&tqp->rx_lock);
 					return;
@@ -9944,6 +10074,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 				   msg->with_imm == with_imm &&
 				   msg->imm_data == imm_data &&
 				   offset > msg->received) {
+				if (congested)
+					msg->congested = true;
 				mutex_unlock(&tqp->rx_lock);
 				return;
 			} else {
@@ -9955,6 +10087,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 						      true);
 				return;
 			}
+		} else if (congested) {
+			msg->congested = true;
 		}
 	} else if (tbv_rx_reorder_find(tqp, psn) ||
 		   psn != tqp->rx_expected_psn) {
@@ -9977,7 +10111,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 					       hdr->frag_offset);
 			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
 					     hdr->dest_qp, psn,
-					     TBV_NATIVE_SEND_ACK_RNR);
+					     TBV_NATIVE_SEND_ACK_RNR,
+					     congested);
 			mutex_unlock(&tqp->rx_lock);
 			return;
 		}
@@ -9993,6 +10128,7 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 				      IB_WC_LOC_LEN_ERR :
 				      IB_WC_SUCCESS;
 		msg->solicited = hdr->flags & TBV_NATIVE_DATA_F_SOLICITED;
+		msg->congested = congested;
 		tbv_qp_schedule_timeout(tqp);
 	}
 
@@ -10020,6 +10156,7 @@ static int tbv_rx_finish_write_locked(struct tbv_state *state,
 	u32 psn;
 	int ack_status = status == IB_WC_SUCCESS ? TBV_NATIVE_SEND_ACK_OK :
 						 TBV_NATIVE_SEND_ACK_ERROR;
+	bool congested;
 	bool cq_error = false;
 
 	lockdep_assert_held(&tqp->rx_lock);
@@ -10029,6 +10166,7 @@ static int tbv_rx_finish_write_locked(struct tbv_state *state,
 
 	src_qp = wrx->src_qp;
 	psn = wrx->psn;
+	congested = wrx->congested;
 	if (wrx->with_imm) {
 		struct tbv_cq *recv_cq = container_of(tqp->base.recv_cq,
 						      struct tbv_cq, base);
@@ -10055,13 +10193,13 @@ static int tbv_rx_finish_write_locked(struct tbv_state *state,
 
 	memset(wrx, 0, sizeof(*wrx));
 	if (!tbv_rx_consume_ordered_psn_ack_locked(state, tqp, rx_path, psn,
-						   ack_status)) {
+						   ack_status, congested)) {
 		tbv_send_ack_on_path(tqp, rx_path, src_qp, tqp->base.qp_num, psn,
-				     TBV_NATIVE_SEND_ACK_ERROR);
+				     TBV_NATIVE_SEND_ACK_ERROR, congested);
 		return -EINVAL;
 	}
 	tbv_send_ack_on_path(tqp, rx_path, src_qp, tqp->base.qp_num, psn,
-			     ack_status);
+			     ack_status, congested);
 	return cq_error ? -ENOSPC : 0;
 }
 
@@ -10091,6 +10229,7 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 {
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
+	bool congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
 	u32 psn = hdr->psn & TBV_PSN_MASK;
 	struct tbv_rx_reorder_msg *msg;
 	struct tbv_mr *mr;
@@ -10116,7 +10255,8 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 	total_len = with_imm && last ? (u32)frag_end : hdr->imm_data;
 	if ((hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
 			    TBV_NATIVE_DATA_F_SOLICITED |
-			    TBV_NATIVE_DATA_F_BLOCK)) ||
+			    TBV_NATIVE_DATA_F_BLOCK |
+			    TBV_NATIVE_DATA_F_CONGESTED)) ||
 	    total_len > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
 	    frag_end > total_len || last != (frag_end == total_len) ||
 	    !tbv_rx_fragment_shape(total_len, hdr->frag_offset, hdr->length,
@@ -10130,7 +10270,8 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
 					      hdr->dest_qp, psn,
-					      hdr->flags & TBV_NATIVE_DATA_F_LAST);
+					      hdr->flags & TBV_NATIVE_DATA_F_LAST,
+					      congested);
 		goto out_unlock;
 	}
 	if (delta >= TBV_RX_REORDER_MAX_MESSAGES) {
@@ -10157,6 +10298,7 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 		msg->rkey = hdr->rkey;
 		msg->frag_count = frag_count;
 		msg->with_imm = with_imm;
+		msg->congested = congested;
 		msg->gen = ++tqp->rx_block_gen;
 		tbv_rx_reorder_link_msg_locked(tqp, msg);
 		tbv_qp_schedule_timeout(tqp);
@@ -10169,6 +10311,8 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 		    msg->imm_data != hdr->imm_data)) {
 		tbv_rx_drop_reorder_msg_locked(state, tqp, msg);
 		goto error_ack;
+	} else if (congested) {
+		msg->congested = true;
 	}
 
 	if (test_bit(frag_idx, msg->frag_seen)) {
@@ -10239,7 +10383,7 @@ out_unlock:
 
 error_ack:
 	tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp, psn,
-			     TBV_NATIVE_SEND_ACK_ERROR);
+			     TBV_NATIVE_SEND_ACK_ERROR, congested);
 	mutex_unlock(&tqp->rx_lock);
 	return;
 
@@ -10248,7 +10392,7 @@ bad_header:
 			       "write", hdr,
 			       TBV_NATIVE_DATA_HDR_SIZE + hdr->length, 0);
 	tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp, hdr->psn,
-			     TBV_NATIVE_SEND_ACK_ERROR);
+			     TBV_NATIVE_SEND_ACK_ERROR, congested);
 }
 
 static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
@@ -10262,6 +10406,7 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	struct tbv_mr *mr;
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
+	bool congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
 	u32 offset = hdr->frag_offset;
 	u32 copy_offset = offset;
 	u32 total_len = with_imm ? 0 : hdr->imm_data;
@@ -10278,7 +10423,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	}
 
 	if ((hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_SOLICITED)) ||
+			    TBV_NATIVE_DATA_F_SOLICITED |
+			    TBV_NATIVE_DATA_F_CONGESTED)) ||
 	    check_add_overflow((u64)hdr->frag_offset, (u64)hdr->length,
 			       &frag_end) ||
 	    frag_end > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
@@ -10294,7 +10440,7 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 				       TBV_NATIVE_DATA_HDR_SIZE + hdr->length, 0);
 		tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
 				     hdr->dest_qp, hdr->psn,
-				     TBV_NATIVE_SEND_ACK_ERROR);
+				     TBV_NATIVE_SEND_ACK_ERROR, congested);
 		return;
 	}
 
@@ -10313,7 +10459,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 
 	if (tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
 					  hdr->dest_qp, psn,
-					  hdr->flags & TBV_NATIVE_DATA_F_LAST)) {
+					  hdr->flags & TBV_NATIVE_DATA_F_LAST,
+					  congested)) {
 		mutex_unlock(&tqp->rx_lock);
 		return;
 	}
@@ -10334,7 +10481,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 							      hdr->src_qp,
 							      hdr->dest_qp,
 							      psn,
-							      hdr->flags & TBV_NATIVE_DATA_F_LAST);
+							      hdr->flags & TBV_NATIVE_DATA_F_LAST,
+							      congested);
 				mutex_unlock(&tqp->rx_lock);
 				return;
 			}
@@ -10357,6 +10505,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 			return;
 		}
 
+		if (congested)
+			wrx->congested = true;
 		if (offset < wrx->received) {
 			u32 duplicate = wrx->received - offset;
 
@@ -10406,7 +10556,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 			mutex_unlock(&tqp->rx_lock);
 			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
 					     hdr->dest_qp, hdr->psn,
-					     TBV_NATIVE_SEND_ACK_ERROR);
+					     TBV_NATIVE_SEND_ACK_ERROR,
+					     congested);
 			return;
 		}
 		if (with_imm && !tbv_qp_pop_recv(tqp, &wrx->imm_wqe)) {
@@ -10416,7 +10567,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 					       hdr->frag_offset);
 			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
 					     hdr->dest_qp, psn,
-					     TBV_NATIVE_SEND_ACK_RNR);
+					     TBV_NATIVE_SEND_ACK_RNR,
+					     congested);
 			mutex_unlock(&tqp->rx_lock);
 			return;
 		}
@@ -10430,6 +10582,7 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 		wrx->imm_data = hdr->imm_data;
 		wrx->with_imm = with_imm;
 		wrx->solicited = hdr->flags & TBV_NATIVE_DATA_F_SOLICITED;
+		wrx->congested = congested;
 		tbv_qp_schedule_timeout(tqp);
 	}
 
@@ -10512,6 +10665,7 @@ tbv_read_resp_ctx_alloc(struct tbv_qp *tqp, struct tbv_mr *mr,
 	ctx->rx_path = tbv_path_get_for_response(rx_path);
 	refcount_set(&ctx->refs, 1);
 	ctx->req = *req;
+	ctx->congested = !!(req->flags & TBV_NATIVE_DATA_F_CONGESTED);
 	ctx->data_len = req->imm_data;
 	ctx->nfrags = tbv_msg_nfrags(ctx->data_len);
 	if (ctx->data_len) {
@@ -10806,7 +10960,8 @@ static void tbv_rx_handle_rdma_read_req(struct tbv_state *state,
 	bool queue = false;
 
 	if (hdr->length || !(hdr->flags & TBV_NATIVE_DATA_F_LAST) ||
-	    (hdr->flags & ~TBV_NATIVE_DATA_F_LAST)) {
+	    (hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
+			    TBV_NATIVE_DATA_F_CONGESTED))) {
 		tbv_rx_bad_header_note(state, rx_path,
 				       &state->data_rx_bad_header_read_req,
 				       "read_req", hdr,
@@ -10852,6 +11007,7 @@ static void tbv_rx_handle_rdma_read_resp(struct tbv_state *state,
 	u32 frag_count;
 	u32 taken;
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
+	bool congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
 	int ret = 0;
 
 	read = tbv_qp_find_read_get(tqp, hdr->psn, rx_gen);
@@ -10863,7 +11019,7 @@ static void tbv_rx_handle_rdma_read_resp(struct tbv_state *state,
 		atomic64_inc(&state->data_rx_read_resp_duplicate);
 		tbv_send_read_ack_on_path(tqp, rx_path, hdr->src_qp,
 					  hdr->dest_qp, hdr->psn,
-					  TBV_NATIVE_READ_ACK_OK);
+					  TBV_NATIVE_READ_ACK_OK, congested);
 		return;
 	}
 
@@ -10878,13 +11034,17 @@ static void tbv_rx_handle_rdma_read_resp(struct tbv_state *state,
 	    check_add_overflow(hdr->frag_offset, hdr->length,
 			       &next_received) ||
 	    next_received > read->total_len ||
-	    (hdr->flags & ~(TBV_NATIVE_DATA_F_LAST | TBV_NATIVE_DATA_F_SOLICITED)) ||
+	    (hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
+			    TBV_NATIVE_DATA_F_SOLICITED |
+			    TBV_NATIVE_DATA_F_CONGESTED)) ||
 	    !tbv_rx_fragment_shape(read->total_len, hdr->frag_offset,
 				   hdr->length, last, &frag_idx, &frag_count)) {
 		atomic64_inc(&state->data_rx_read_resp_bad_header);
 		ret = -EINVAL;
 		goto complete_ack;
 	}
+	if (congested)
+		read->congested = true;
 	action = tbv_read_resp_classify(read->received, read->retry_sent,
 					hdr->frag_offset);
 	if (action == TBV_READ_RESP_DUPLICATE) {
@@ -10905,7 +11065,8 @@ static void tbv_rx_handle_rdma_read_resp(struct tbv_state *state,
 			read->retry_sent = true;
 			tbv_send_read_ack_on_path(tqp, rx_path, hdr->src_qp,
 						  hdr->dest_qp, hdr->psn,
-						  TBV_NATIVE_READ_ACK_RETRY);
+						  TBV_NATIVE_READ_ACK_RETRY,
+						  read->congested);
 		}
 		mutex_unlock(&read->data_lock);
 		tbv_read_ctx_put(read);
@@ -10939,7 +11100,8 @@ static void tbv_rx_handle_rdma_read_resp(struct tbv_state *state,
 complete_ack:
 	tbv_send_read_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp,
 				  hdr->psn, ret ? TBV_NATIVE_READ_ACK_ERROR :
-						 TBV_NATIVE_READ_ACK_OK);
+						 TBV_NATIVE_READ_ACK_OK,
+				  read->congested);
 	tbv_qp_complete_read_ordered(tqp, read, ret);
 	mutex_unlock(&read->data_lock);
 	tbv_read_ctx_put(read);
@@ -11153,7 +11315,9 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		case TBV_NATIVE_SEND_ACK_OK:
 			status = 0;
 			saw_ack = tbv_qp_complete_send_ordered(
-				tqp, hdr->psn, status, &acked, &matched_send);
+				tqp, hdr->psn, status,
+				!!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED),
+				&acked, &matched_send);
 			break;
 		case TBV_NATIVE_SEND_ACK_RNR:
 			status = -EAGAIN;
@@ -11164,7 +11328,8 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		case TBV_NATIVE_SEND_ACK_ERROR:
 			status = -EIO;
 			saw_ack = tbv_qp_complete_send_ordered(
-				tqp, hdr->psn, status, &acked, &matched_send);
+				tqp, hdr->psn, status, false, &acked,
+				&matched_send);
 			break;
 		default:
 			mutex_unlock(&tqp->ack_lock);
@@ -11222,12 +11387,23 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 			ctx = tbv_qp_take_read_resp(tqp, hdr->psn, rx_gen);
 			if (ctx) {
 				if (hdr->imm_data == TBV_NATIVE_READ_ACK_OK &&
-				    !ctx->retries && ctx->sent_ns) {
+				    READ_ONCE(tqp->route_dst)) {
 					unsigned long flags;
+					bool congested = !!(hdr->flags &
+						TBV_NATIVE_DATA_F_CONGESTED);
 
 					spin_lock_irqsave(&tqp->lock, flags);
-					tbv_pace_update_rtt_locked(
-						tqp, ctx->sent_ns);
+					if (!ctx->retries && ctx->sent_ns)
+						tbv_pace_update_rtt_locked(
+							tqp, ctx->sent_ns);
+					tbv_pace_aimd_locked(
+						tqp, &tqp->read_resp_window,
+						&tqp->read_resp_acked_frames,
+						&tqp->read_resp_last_reduce_ns,
+						tqp->pace_max_window,
+						ctx->nfrags, congested,
+						!ctx->retries &&
+						!ctx->rerequested);
 					spin_unlock_irqrestore(&tqp->lock, flags);
 				}
 				tbv_read_resp_ctx_put(ctx);
@@ -11368,8 +11544,8 @@ static int tbv_dmabuf_send_finish(void *context, int status)
 	mutex_lock(&tqp->ack_lock);
 	stale = gen != tbv_qp_reset_gen(tqp);
 	if (!stale)
-		tbv_qp_complete_send_ordered(tqp, send->psn, status, &complete,
-					     NULL);
+		tbv_qp_complete_send_ordered(tqp, send->psn, status, false,
+					     &complete, NULL);
 	while (!list_empty(&complete)) {
 		struct tbv_send_ctx *pos = list_first_entry(&complete,
 							 struct tbv_send_ctx, node);
@@ -11508,7 +11684,8 @@ static int tbv_dmabuf_recv_finish(void *context, int status)
 	}
 	tqp->rx_expected_psn = tbv_psn_next(ctx->hdr.psn);
 	tbv_qp_ack_history_store_locked(tqp, ctx->hdr.psn,
-		status ? TBV_NATIVE_SEND_ACK_ERROR : TBV_NATIVE_SEND_ACK_OK);
+		status ? TBV_NATIVE_SEND_ACK_ERROR : TBV_NATIVE_SEND_ACK_OK,
+		!!(ctx->hdr.flags & TBV_NATIVE_DATA_F_CONGESTED));
 	mutex_unlock(&tqp->rx_lock);
 	if (status)
 		tbv_qp_queue_error_gen(tqp, gen);
@@ -11556,7 +11733,8 @@ int tbv_ibdev_dmabuf_begin(struct tbv_state *state, struct tbv_rail *rail,
 		return -EACCES;
 	}
 	if (hdr->psn != tqp->rx_expected_psn) {
-		ret = tbv_qp_ack_history_lookup_locked(tqp, hdr->psn, &old_status) ?
+		ret = tbv_qp_ack_history_lookup_locked(tqp, hdr->psn,
+						       &old_status, NULL) ?
 			(old_status == TBV_NATIVE_SEND_ACK_OK ? TBV_DMABUF_DONE : -EIO) :
 			TBV_DMABUF_BUSY;
 		goto fail;

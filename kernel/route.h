@@ -121,6 +121,7 @@ struct tbv_route_state {
 	atomic64_t relay_rx;
 	atomic64_t relay_fwd_data;
 	atomic64_t relay_fwd_control;
+	atomic64_t relay_congested_marked;
 	atomic64_t relay_drop_ttl;
 	atomic64_t relay_drop_noroute;
 	atomic64_t relay_drop_nopath;

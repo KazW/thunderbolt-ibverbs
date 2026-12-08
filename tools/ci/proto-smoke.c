@@ -300,6 +300,62 @@ static int check_rail_down(const struct tbv_native_wire_hello *hello)
 	return 0;
 }
 
+static int test_routed_congested_flag(void)
+{
+	struct tbv_native_data_header hdr = {
+		.opcode = TBV_NATIVE_DATA_OP_RDMA_WRITE,
+		.flags = TBV_NATIVE_DATA_F_LAST | TBV_NATIVE_DATA_F_CONGESTED,
+		.dest_qp = 0x101,
+		.src_qp = 0x202,
+		.psn = 77,
+		.length = 512,
+		.imm_data = 512,
+		.remote_addr = 0xdeadbeef0000ull,
+		.rkey = 0x42,
+		.frag_offset = 0,
+		.routed = 1,
+		.hop_limit = TBV_NATIVE_DATA_ROUTE_HOP_LIMIT,
+		.route_dst = 0x1234,
+		.route_src = 0x5678,
+	};
+	struct tbv_native_data_header parsed;
+	unsigned char buf[TBV_NATIVE_DATA_HDR_SIZE];
+
+	if (tbv_native_data_build_header(buf, sizeof(buf), &hdr) !=
+	    (int)sizeof(buf))
+		return 1;
+	if (!(buf[TBV_NATIVE_DATA_FLAGS_OFFSET] & TBV_NATIVE_DATA_F_CONGESTED))
+		return 2;
+	memset(&parsed, 0, sizeof(parsed));
+	if (tbv_native_data_parse_header(buf, sizeof(buf), &parsed))
+		return 3;
+	if (!data_header_equal(&hdr, &parsed) ||
+	    !parsed.routed || parsed.hop_limit != hdr.hop_limit ||
+	    parsed.route_dst != hdr.route_dst ||
+	    parsed.route_src != hdr.route_src ||
+	    parsed.flags != (TBV_NATIVE_DATA_F_LAST |
+			     TBV_NATIVE_DATA_F_CONGESTED))
+		return 4;
+
+	/* Relay marks TBV_NATIVE_DATA_F_CONGESTED directly in the header byte. */
+	hdr.flags = TBV_NATIVE_DATA_F_LAST | TBV_NATIVE_DATA_F_SOLICITED;
+	if (tbv_native_data_build_header(buf, sizeof(buf), &hdr) !=
+	    (int)sizeof(buf))
+		return 5;
+	buf[TBV_NATIVE_DATA_FLAGS_OFFSET] |= TBV_NATIVE_DATA_F_CONGESTED;
+	memset(&parsed, 0, sizeof(parsed));
+	if (tbv_native_data_parse_header(buf, sizeof(buf), &parsed))
+		return 6;
+	if (parsed.flags != (TBV_NATIVE_DATA_F_LAST |
+			     TBV_NATIVE_DATA_F_SOLICITED |
+			     TBV_NATIVE_DATA_F_CONGESTED) ||
+	    !parsed.routed || parsed.route_dst != 0x1234 ||
+	    parsed.route_src != 0x5678)
+		return 7;
+
+	return 0;
+}
+
 int main(void)
 {
 	unsigned char hello_buf[TBV_NATIVE_WIRE_HELLO_MSG_SIZE];
@@ -397,6 +453,8 @@ int main(void)
 		return 15;
 	if (test_max_message_size())
 		return 19;
+	if (test_routed_congested_flag())
+		return 20;
 
 	puts("protocol header smoke OK");
 	return 0;

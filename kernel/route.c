@@ -968,6 +968,7 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 	TBV_ROUTE_SHOW(relay_rx);
 	TBV_ROUTE_SHOW(relay_fwd_data);
 	TBV_ROUTE_SHOW(relay_fwd_control);
+	TBV_ROUTE_SHOW(relay_congested_marked);
 	TBV_ROUTE_SHOW(relay_drop_ttl);
 	TBV_ROUTE_SHOW(relay_drop_noroute);
 	TBV_ROUTE_SHOW(relay_drop_nopath);

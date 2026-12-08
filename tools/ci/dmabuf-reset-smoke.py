@@ -126,7 +126,7 @@ struct tbv_recv_wqe {
 	u32 lkey;
 	bool kernel_cqe;
 };
-struct tbv_ack_history_entry { u32 psn; int status; bool valid; };
+struct tbv_ack_history_entry { u32 psn; int status; bool valid; bool congested; };
 
 struct tbv_qp {
 	struct ib_qp base;
@@ -178,12 +178,14 @@ static void tbv_mr_put(struct tbv_mr *m) { if (m) assert(m->refs-- > 0); }
 static void tbv_send_ctx_put(struct tbv_send_ctx *s) { assert(s->refs-- > 0); }
 
 static void tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn, int status,
+					 bool congested,
 					 struct list_head *complete,
 					 struct tbv_send_ctx **matched)
 {
 	struct tbv_send_ctx *s = list_empty(&tqp->pending_sends) ? NULL :
 		list_first_entry(&tqp->pending_sends, struct tbv_send_ctx, node);
 
+	(void)congested;
 	if (matched)
 		*matched = NULL;
 	if (!s || s->psn != psn)

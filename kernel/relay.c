@@ -212,6 +212,7 @@ void tbv_relay_forward(struct tbv_state *state, struct tbv_path *in,
 	struct tbv_path *out;
 	const struct tbv_fib *fib;
 	u8 *p = buf;
+	bool congested_marked = false;
 	int ret;
 
 	if (!rs)
@@ -275,7 +276,8 @@ void tbv_relay_forward(struct tbv_state *state, struct tbv_path *in,
 	}
 	atomic_inc(&rs->relay_inflight);
 	ret = tbv_path_relay_send(out, buf, len, TBV_RELAY_QUEUE_MAX,
-				  tbv_relay_tx_done, tbv_relay_tx_done_batch);
+				  tbv_relay_tx_done, tbv_relay_tx_done_batch,
+				  &congested_marked);
 	rcu_read_unlock();
 	if (ret) {
 		atomic_dec(&rs->relay_inflight);
@@ -285,6 +287,8 @@ void tbv_relay_forward(struct tbv_state *state, struct tbv_path *in,
 			atomic64_inc(&rs->relay_drop_error);
 		return;
 	}
+	if (congested_marked)
+		atomic64_inc(&rs->relay_congested_marked);
 	atomic64_inc(&rs->relay_fwd_data);
 	tbv_relay_arm_watchdog(state);
 }

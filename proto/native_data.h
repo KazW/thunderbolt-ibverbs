@@ -68,6 +68,13 @@ enum tbv_native_data_flag {
 	 */
 	TBV_NATIVE_DATA_F_CREDIT_SYNC = 1u << 4,
 	TBV_NATIVE_DATA_F_CREDIT_REQUEST = 1u << 5,
+	/*
+	 * Explicit congestion notification: set by a relay forwarding a
+	 * routed data frame when its outgoing relay queue is more than half
+	 * full, and echoed by the receiver on SEND_ACK / RDMA_READ_ACK /
+	 * RDMA_READ_RESP.
+	 */
+	TBV_NATIVE_DATA_F_CONGESTED = 1u << 6,
 };
 
 enum tbv_native_read_ack_status {

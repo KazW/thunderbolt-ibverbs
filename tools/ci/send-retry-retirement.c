@@ -19,8 +19,8 @@ static int scenario,ordered_calls;
 static void tbv_send_retire_frames(struct tbv_send_ctx*s,u32 n,int status){(void)status;s->retired+=n;}
 static bool __attribute__((unused)) tbv_send_is_completed(struct tbv_send_ctx*s){return s->completed;}
 static void tbv_send_ctx_put(struct tbv_send_ctx*s){s->puts++;}
-static bool tbv_qp_complete_send_ordered(struct tbv_qp*q,u32 psn,int status,struct list_head*done,struct tbv_send_ctx**matched){
- (void)q;(void)psn;(void)matched;ordered_calls++;
+static bool tbv_qp_complete_send_ordered(struct tbv_qp*q,u32 psn,int status,bool congested,struct list_head*done,struct tbv_send_ctx**matched){
+ (void)q;(void)psn;(void)congested;(void)matched;ordered_calls++;
  if(scenario==1){active->completed=true;return false;} /* ACK retired it during lookup. */
  active->completion_status=status;list_add(&active->node,done);return true;
 }
