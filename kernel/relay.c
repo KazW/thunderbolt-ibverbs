@@ -90,26 +90,94 @@ static bool tbv_relay_path_usable(struct tbv_path *path)
 }
 
 /*
- * The outgoing path for frames that came in on @in: fixed per incoming
- * path, so frames keep the order they had on it, as on a direct link.
+ * Picks the outgoing path for a relayed frame. Reorder-tolerant data
+ * (block-striped WRITEs, and SEND/SEND_IMM when fragment striping is on)
+ * spreads across usable paths by least queued data load; order-sensitive
+ * data pins to one path per (dest_qp, src_qp, psn) flow so fragments
+ * keep their arrival order; control frames pick the usable path with
+ * the fewest queued control frames.
  */
 static struct tbv_path *tbv_relay_pick(const struct tbv_fib_entry *fe,
-				       struct tbv_path *in)
+				       const struct tbv_native_data_header *hdr,
+				       bool consumes, bool fragment_striping)
 {
 	u32 start;
 	u32 i;
+	bool reorder_tolerant;
 
 	if (!fe->npaths)
 		return NULL;
-	/* Links to one host have consecutive peer ids: spread them. */
-	start = in->rail ? in->rail->rail_id + in->rail->peer->peer_id : 0;
-	for (i = 0; i < fe->npaths; i++) {
-		struct tbv_path *out = fe->paths[(start + i) % fe->npaths];
 
-		if (tbv_relay_path_usable(out))
-			return out;
+	start = (hdr->dest_qp ^ hdr->src_qp ^ hdr->psn) % fe->npaths;
+
+	if (!consumes) {
+		struct tbv_path *best = NULL;
+		u32 best_queued = U32_MAX;
+
+		for (i = 0; i < fe->npaths; i++) {
+			struct tbv_path *out =
+				fe->paths[(start + i) % fe->npaths];
+			u32 queued;
+
+			if (!tbv_relay_path_usable(out))
+				continue;
+			queued = READ_ONCE(out->tx_control_queued);
+			if (!best || queued < best_queued) {
+				best = out;
+				best_queued = queued;
+				if (!queued)
+					break;
+			}
+		}
+		return best;
 	}
-	return NULL;
+
+	reorder_tolerant = (hdr->flags & TBV_NATIVE_DATA_F_BLOCK) ||
+			   ((hdr->opcode == TBV_NATIVE_DATA_OP_SEND ||
+			     hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM) &&
+			    fragment_striping);
+	if (!reorder_tolerant) {
+		for (i = 0; i < fe->npaths; i++) {
+			struct tbv_path *out =
+				fe->paths[(start + i) % fe->npaths];
+
+			if (tbv_relay_path_usable(out))
+				return out;
+		}
+		return NULL;
+	}
+
+	{
+		struct tbv_path *best = NULL;
+		struct tbv_path *fallback = NULL;
+		u32 best_load = U32_MAX;
+		u32 fallback_load = U32_MAX;
+
+		for (i = 0; i < fe->npaths; i++) {
+			struct tbv_path *out =
+				fe->paths[(start + i) % fe->npaths];
+			int rq;
+			u32 load;
+
+			if (!tbv_relay_path_usable(out))
+				continue;
+			rq = atomic_read(&out->relay_queued);
+			load = (u32)max(0, rq) +
+			       READ_ONCE(out->tx_data_queued);
+			if (rq < (int)TBV_RELAY_QUEUE_MAX) {
+				if (!best || load < best_load) {
+					best = out;
+					best_load = load;
+					if (!load)
+						break;
+				}
+			} else if (!fallback || load < fallback_load) {
+				fallback = out;
+				fallback_load = load;
+			}
+		}
+		return best ? best : fallback;
+	}
 }
 
 #ifdef TBV_DEV_PARAMS
@@ -173,7 +241,8 @@ void tbv_relay_forward(struct tbv_state *state, struct tbv_path *in,
 				     hdr->route_dst);
 		return;
 	}
-	out = tbv_relay_pick(fe, in);
+	out = tbv_relay_pick(fe, hdr, consumes,
+			     state->native_fragment_striping);
 	if (!out) {
 		rcu_read_unlock();
 		atomic64_inc(&rs->relay_drop_nopath);
