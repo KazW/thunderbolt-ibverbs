@@ -318,6 +318,8 @@ struct tbv_rx_reorder_msg {
 	u64 gen;
 	/* BLOCK_WRITE: the last fragment (and so the immediate) has arrived. */
 	bool last_seen;
+	/* The reset generation this entry was validated in. */
+	u32 reset_gen;
 };
 /* Allocated per message; larger entries leave the slab for order-2 pages. */
 static_assert(sizeof(struct tbv_rx_reorder_msg) <= SZ_8K,
@@ -661,6 +663,7 @@ struct tbv_read_req_work {
 	struct tbv_qp *tqp;
 	struct tbv_path *rx_path;
 	struct tbv_native_data_header hdr;
+	u32 gen;
 };
 
 struct tbv_send_page_stream {
@@ -739,7 +742,8 @@ static int tbv_send_read_status_on_path(struct tbv_qp *tqp,
 					u32 total_len, int status);
 static void tbv_rx_queue_rdma_read_req_work(
 	struct tbv_state *state, struct tbv_qp *tqp,
-	const struct tbv_native_data_header *hdr, struct tbv_path *rx_path);
+	const struct tbv_native_data_header *hdr, struct tbv_path *rx_path,
+	u32 rx_gen);
 static void tbv_qp_timeout_work(struct work_struct *work);
 static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 					 struct tbv_read_ctx *initial);
@@ -1765,17 +1769,23 @@ static int tbv_qp_queue_read(struct tbv_qp *tqp, struct tbv_read_ctx *read)
 	return ret;
 }
 
-static void tbv_qp_queue_read_resp(struct tbv_qp *tqp,
-				   struct tbv_read_resp_ctx *ctx)
+static bool tbv_qp_queue_read_resp(struct tbv_qp *tqp,
+				   struct tbv_read_resp_ctx *ctx, u32 gen)
 {
 	unsigned long flags;
+	bool queued = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	ctx->queued_jiffies = 0;
-	ctx->held_jiffies = jiffies ?: 1;
-	tbv_read_resp_ctx_get(ctx);
-	list_add_tail(&ctx->node, &tqp->pending_read_resps);
+	if (gen == tqp->reset_gen && !tqp->closing &&
+	    tqp->state != IB_QPS_RESET && tqp->state != IB_QPS_ERR) {
+		ctx->queued_jiffies = 0;
+		ctx->held_jiffies = jiffies ?: 1;
+		tbv_read_resp_ctx_get(ctx);
+		list_add_tail(&ctx->node, &tqp->pending_read_resps);
+		queued = true;
+	}
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	return queued;
 }
 
 /*
@@ -2131,12 +2141,17 @@ static bool tbv_qp_ack_is_late_duplicate(struct tbv_qp *tqp, u32 psn)
 	return late;
 }
 
-static struct tbv_read_ctx *tbv_qp_find_read_get(struct tbv_qp *tqp, u32 psn)
+static struct tbv_read_ctx *tbv_qp_find_read_get(struct tbv_qp *tqp, u32 psn,
+						 u32 gen)
 {
 	struct tbv_read_ctx *read, *found = NULL;
 	unsigned long flags;
 
 	spin_lock_irqsave(&tqp->lock, flags);
+	if (gen != tqp->reset_gen) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return NULL;
+	}
 	list_for_each_entry(read, &tqp->pending_reads, node) {
 		if (read->psn != psn)
 			continue;
@@ -2149,12 +2164,16 @@ static struct tbv_read_ctx *tbv_qp_find_read_get(struct tbv_qp *tqp, u32 psn)
 }
 
 static struct tbv_read_resp_ctx *tbv_qp_take_read_resp(struct tbv_qp *tqp,
-						       u32 psn)
+						       u32 psn, u32 gen)
 {
 	struct tbv_read_resp_ctx *ctx, *found = NULL;
 	unsigned long flags;
 
 	spin_lock_irqsave(&tqp->lock, flags);
+	if (gen != tqp->reset_gen) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return NULL;
+	}
 	list_for_each_entry(ctx, &tqp->pending_read_resps, node) {
 		if (ctx->req.psn != psn)
 			continue;
@@ -2175,7 +2194,7 @@ static struct tbv_read_resp_ctx *tbv_qp_take_read_resp(struct tbv_qp *tqp,
  * not held, the requester already acknowledged it and the request is a
  * stale copy: nothing to do.
  */
-static bool tbv_qp_retry_read_resp(struct tbv_qp *tqp, u32 psn)
+static bool tbv_qp_retry_read_resp(struct tbv_qp *tqp, u32 psn, u32 gen)
 {
 	struct tbv_read_resp_ctx *ctx;
 	unsigned long flags;
@@ -2183,6 +2202,10 @@ static bool tbv_qp_retry_read_resp(struct tbv_qp *tqp, u32 psn)
 	bool found = false;
 
 	spin_lock_irqsave(&tqp->lock, flags);
+	if (gen != tqp->reset_gen) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return false;
+	}
 	list_for_each_entry(ctx, &tqp->pending_read_resps, node) {
 		if (ctx->req.psn != psn)
 			continue;
@@ -8817,7 +8840,7 @@ static void tbv_rx_prune_stale_reorder_locked(struct tbv_state *state,
 			continue;
 
 		if (msg->kind == TBV_RX_REORDER_READ_REQ)
-			tbv_qp_retry_read_resp(tqp, msg->psn);
+			tbv_qp_retry_read_resp(tqp, msg->psn, msg->reset_gen);
 		else
 			tbv_rx_reack_duplicate_locked(state, tqp, rx_path,
 						      msg->src_qp,
@@ -8847,7 +8870,8 @@ static bool tbv_rx_deliver_reorder_read_req_locked(
 
 	tbv_rx_reorder_unlink_msg_locked(tqp, msg);
 	tqp->rx_expected_psn = tbv_psn_next(msg->psn);
-	tbv_rx_queue_rdma_read_req_work(state, tqp, &hdr, rx_path);
+	tbv_rx_queue_rdma_read_req_work(state, tqp, &hdr, rx_path,
+					msg->reset_gen);
 	atomic64_inc(&state->data_rx_reorder_delivered);
 	tbv_rx_reorder_free_msg(msg);
 	return true;
@@ -8956,7 +8980,7 @@ static void tbv_rx_clear_rnr_locked(struct tbv_qp *tqp, u32 src_qp, u32 psn)
 
 static void tbv_rx_buffer_read_req_locked(
 	struct tbv_state *state, struct tbv_qp *tqp, struct tbv_path *rx_path,
-	const struct tbv_native_data_header *hdr, u32 psn)
+	const struct tbv_native_data_header *hdr, u32 psn, u32 rx_gen)
 {
 	struct tbv_rx_reorder_msg *msg;
 
@@ -8966,7 +8990,7 @@ static void tbv_rx_buffer_read_req_locked(
 
 	if (delta < 0) {
 		atomic64_inc(&state->data_rx_read_req_duplicate);
-		tbv_qp_retry_read_resp(tqp, psn);
+		tbv_qp_retry_read_resp(tqp, psn, rx_gen);
 		return;
 	}
 	if (delta >= TBV_RX_REORDER_MAX_MESSAGES) {
@@ -9007,6 +9031,7 @@ static void tbv_rx_buffer_read_req_locked(
 		msg->complete = true;
 		msg->frag_count = 1;
 		msg->frags_received = 1;
+		msg->reset_gen = rx_gen;
 		tbv_rx_reorder_link_msg_locked(tqp, msg);
 		atomic64_inc(&state->data_rx_reorder_buffered);
 		tbv_qp_schedule_timeout(tqp);
@@ -10089,7 +10114,8 @@ static void tbv_read_req_workfn(struct work_struct *work)
 	u64 addr;
 	int ret = 0;
 
-	if (!READ_ONCE(state->verbs_registered))
+	if (!READ_ONCE(state->verbs_registered) ||
+	    req_work->gen != tbv_qp_reset_gen(tqp))
 		goto out_free;
 
 	if (!(tqp->attr.qp_access_flags & IB_ACCESS_REMOTE_READ)) {
@@ -10122,8 +10148,10 @@ static void tbv_read_req_workfn(struct work_struct *work)
 	}
 
 	if (!req->imm_data) {
-		tbv_send_read_status_on_path(tqp, rx_path, req->src_qp,
-					     req->dest_qp, req->psn, 0, 0);
+		if (req_work->gen == tbv_qp_reset_gen(tqp))
+			tbv_send_read_status_on_path(tqp, rx_path, req->src_qp,
+						     req->dest_qp, req->psn,
+						     0, 0);
 		goto out_put_mr;
 	}
 
@@ -10143,7 +10171,10 @@ static void tbv_read_req_workfn(struct work_struct *work)
 				goto out_send_status;
 			}
 
-		tbv_qp_queue_read_resp(tqp, resp);
+		if (!tbv_qp_queue_read_resp(tqp, resp, req_work->gen)) {
+			tbv_read_resp_ctx_put(resp);
+			goto out_put_mr;
+		}
 		ret = tbv_send_read_response_ctx(resp);
 		if (!ret)
 			tbv_qp_note_read_resp_sent(tqp, resp);
@@ -10157,7 +10188,8 @@ static void tbv_read_req_workfn(struct work_struct *work)
 				tbv_qp_arm_read_resp_timeout(tqp, resp);
 				ret = 0;
 			} else {
-				taken = tbv_qp_take_read_resp(tqp, req->psn);
+				taken = tbv_qp_take_read_resp(tqp, req->psn,
+							      req_work->gen);
 				if (taken)
 					tbv_read_resp_ctx_put(taken);
 			}
@@ -10170,9 +10202,10 @@ static void tbv_read_req_workfn(struct work_struct *work)
 		else
 			atomic64_inc(&state->data_rx_read_req_resp_error);
 out_send_status:
-		tbv_send_read_status_on_path(tqp, rx_path, req->src_qp,
-					     req->dest_qp, req->psn,
-					     req->imm_data, ret);
+		if (req_work->gen == tbv_qp_reset_gen(tqp))
+			tbv_send_read_status_on_path(tqp, rx_path, req->src_qp,
+						     req->dest_qp, req->psn,
+						     req->imm_data, ret);
 	}
 
 out_put_mr:
@@ -10182,9 +10215,10 @@ out_put_mr:
 out_put_mr_status:
 	tbv_mr_put(mr);
 out_put_qp_status:
-	tbv_send_read_status_on_path(tqp, rx_path, req->src_qp,
-				     req->dest_qp, req->psn, req->imm_data,
-				     ret);
+	if (req_work->gen == tbv_qp_reset_gen(tqp))
+		tbv_send_read_status_on_path(tqp, rx_path, req->src_qp,
+					     req->dest_qp, req->psn,
+					     req->imm_data, ret);
 out_free:
 	tbv_qp_put(tqp);
 	tbv_path_put_response(rx_path);
@@ -10193,15 +10227,17 @@ out_free:
 
 static void tbv_rx_queue_rdma_read_req_work(
 	struct tbv_state *state, struct tbv_qp *tqp,
-	const struct tbv_native_data_header *hdr, struct tbv_path *rx_path)
+	const struct tbv_native_data_header *hdr, struct tbv_path *rx_path,
+	u32 rx_gen)
 {
 	struct tbv_read_req_work *work;
 
 	work = kzalloc(sizeof(*work), GFP_ATOMIC);
 	if (!work) {
-		tbv_send_read_status_on_path(tqp, rx_path, hdr->src_qp,
-					     hdr->dest_qp, hdr->psn,
-					     hdr->imm_data, -ENOMEM);
+		if (rx_gen == tbv_qp_reset_gen(tqp))
+			tbv_send_read_status_on_path(tqp, rx_path, hdr->src_qp,
+						     hdr->dest_qp, hdr->psn,
+						     hdr->imm_data, -ENOMEM);
 		return;
 	}
 	if (!tbv_qp_get_live(tqp)) {
@@ -10213,6 +10249,7 @@ static void tbv_rx_queue_rdma_read_req_work(
 	work->tqp = tqp;
 	work->rx_path = tbv_path_get_for_response(rx_path);
 	work->hdr = *hdr;
+	work->gen = rx_gen;
 	queue_work(state->workqueue ? state->workqueue : system_unbound_wq,
 		   &work->work);
 }
@@ -10242,10 +10279,12 @@ static void tbv_rx_handle_rdma_read_req(struct tbv_state *state,
 		return;
 	delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	if (delta < 0) {
-		tbv_rx_buffer_read_req_locked(state, tqp, rx_path, hdr, psn);
+		tbv_rx_buffer_read_req_locked(state, tqp, rx_path, hdr, psn,
+					      rx_gen);
 	} else if (delta > 0 || tqp->rx_msg.active || tqp->rx_write.active ||
 		   tbv_rx_reorder_find(tqp, psn)) {
-		tbv_rx_buffer_read_req_locked(state, tqp, rx_path, hdr, psn);
+		tbv_rx_buffer_read_req_locked(state, tqp, rx_path, hdr, psn,
+					      rx_gen);
 	} else {
 		tqp->rx_expected_psn = tbv_psn_next(psn);
 		tbv_rx_drain_reorder_locked(state, tqp, rx_path);
@@ -10254,14 +10293,15 @@ static void tbv_rx_handle_rdma_read_req(struct tbv_state *state,
 	mutex_unlock(&tqp->rx_lock);
 
 	if (queue)
-		tbv_rx_queue_rdma_read_req_work(state, tqp, hdr, rx_path);
+		tbv_rx_queue_rdma_read_req_work(state, tqp, hdr, rx_path,
+						rx_gen);
 }
 
 static void tbv_rx_handle_rdma_read_resp(struct tbv_state *state,
 					 struct tbv_qp *tqp,
 					 const struct tbv_native_data_header *hdr,
 					 const void *payload,
-					 struct tbv_path *rx_path)
+					 struct tbv_path *rx_path, u32 rx_gen)
 {
 	struct tbv_read_ctx *read;
 	enum tbv_read_resp_action action;
@@ -10272,8 +10312,12 @@ static void tbv_rx_handle_rdma_read_resp(struct tbv_state *state,
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	int ret = 0;
 
-	read = tbv_qp_find_read_get(tqp, hdr->psn);
+	read = tbv_qp_find_read_get(tqp, hdr->psn, rx_gen);
 	if (!read) {
+		if (rx_gen != tbv_qp_reset_gen(tqp)) {
+			atomic64_inc(&state->data_rx_unconnected_qp);
+			return;
+		}
 		atomic64_inc(&state->data_rx_read_resp_duplicate);
 		tbv_send_read_ack_on_path(tqp, rx_path, hdr->src_qp,
 					  hdr->dest_qp, hdr->psn,
@@ -10625,9 +10669,9 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 		atomic64_inc(&state->data_rx_ack);
 		tbv_count_rx_read_ack(state, hdr->imm_data);
 		if (hdr->imm_data == TBV_NATIVE_READ_ACK_RETRY) {
-			tbv_qp_retry_read_resp(tqp, hdr->psn);
+			tbv_qp_retry_read_resp(tqp, hdr->psn, rx_gen);
 		} else {
-			ctx = tbv_qp_take_read_resp(tqp, hdr->psn);
+			ctx = tbv_qp_take_read_resp(tqp, hdr->psn, rx_gen);
 			if (ctx)
 				tbv_read_resp_ctx_put(ctx);
 		}
@@ -10642,7 +10686,8 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 	}
 
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_READ_RESP) {
-		tbv_rx_handle_rdma_read_resp(state, tqp, hdr, payload, rx_path);
+		tbv_rx_handle_rdma_read_resp(state, tqp, hdr, payload, rx_path,
+					     rx_gen);
 		tbv_qp_put(tqp);
 		return;
 	}
@@ -10710,8 +10755,11 @@ struct tbv_dmabuf_recv_ctx {
 static bool tbv_dmabuf_send_alive(void *context)
 {
 	struct tbv_send_ctx *send = context;
+	struct tbv_qp *tqp = send->tqp;
 
-	return tbv_qp_allows_post(send->tqp) && !tbv_send_is_completed(send);
+	return tbv_qp_allows_post(tqp) &&
+	       send->gen == tbv_qp_reset_gen(tqp) &&
+	       !tbv_send_is_completed(send);
 }
 
 static int tbv_dmabuf_send_copy(void *context, u32 offset, void *data,
@@ -10833,8 +10881,9 @@ static int tbv_dmabuf_post_send(struct tbv_send_ctx *ctx)
 static bool tbv_dmabuf_recv_alive(void *context)
 {
 	struct tbv_dmabuf_recv_ctx *ctx = context;
+	struct tbv_qp *tqp = ctx->tqp;
 
-	return tbv_qp_allows_post(ctx->tqp);
+	return tbv_qp_allows_post(tqp) && ctx->gen == tbv_qp_reset_gen(tqp);
 }
 
 static int tbv_dmabuf_recv_copy(void *context, u32 offset, void *data,
@@ -10859,6 +10908,8 @@ static int tbv_dmabuf_recv_finish(void *context, int status)
 
 	if (ctx->peeked && !ctx->has_recv) {
 		/* An unclaimed credit consumed no WQE and no PSN. */
+		if (gen != tbv_qp_reset_gen(tqp))
+			status = -ECANCELED;
 		tbv_mr_put(ctx->mr);
 		tbv_qp_put(tqp);
 		kfree(ctx);
@@ -10868,9 +10919,12 @@ static int tbv_dmabuf_recv_finish(void *context, int status)
 	if (gen != tbv_qp_reset_gen(tqp)) {
 		/*
 		 * A transfer that crossed a reset: its WQE went with the reset,
-		 * without a WC, and the PSN state is the re-used QP's.
+		 * without a WC, and the PSN state is the re-used QP's. Return
+		 * -ECANCELED so the dmabuf engine sends no DONE and advances no
+		 * credit.
 		 */
 		mutex_unlock(&tqp->rx_lock);
+		status = -ECANCELED;
 		goto out;
 	}
 	if (ctx->has_recv) {
