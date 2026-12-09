@@ -13373,7 +13373,9 @@ static struct tbv_ibdev *tbv_ibdev_find_kept_locked(struct tbv_state *state,
 /*
  * @rail, which carried @dev, goes away, and @dev is kept: no rail for it
  * now, and its GSI QP, bound to its rail alone, loses the binding (its
- * MADs fail until the device has a rail again). Its other QPs move to
+ * MADs go by destination over another link to their host meanwhile,
+ * tbv_select_gsi_path_locked(), and find no path without one). Its other
+ * QPs move to
  * another link or wait (tbv_ibdev_release_rail_qps(), next in the
  * removal). GSI QPs exist only without DMA-BUF verbs, whose posts are the
  * only other holders of post_lock: state->lock covers the GSI QP's rail.
