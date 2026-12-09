@@ -253,12 +253,15 @@ struct tbv_path {
 	 * (rx_watch_completed a period ago) not moved, means nothing takes
 	 * the ring's frames. rx_watch_alias: the tail and a completed frame
 	 * matched but frames were taken, so the tail went round the ring.
+	 * rx_watch_work_late: a stall, but the ring's work was still pending
+	 * (the interrupt ran, the work had not), so no re-arm.
 	 */
 	struct delayed_work rx_watch_work;
 	int rx_watch_tail;
 	bool rx_watch_seen;
 	u64 rx_watch_completed;
 	atomic64_t rx_watch_alias;
+	atomic64_t rx_watch_work_late;
 	/*
 	 * Ring interrupt accounting (debugfs). tx_irq_reaped: TX frames taken
 	 * in runs the TX ring's interrupt started; the TX poll's are

@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0
 """Run the production RX ring watch and the RX path sequence check: a tail
 that comes round the ring with frames still taken is no stall, a frozen ring
-queues the ring's work instead of polling beside it, and frames taken out of
-order return no credit twice and leave data_rx_lost as it was (it never
-goes down), and only frames counted lost count as
-reordered: anything else behind restarts the sequence."""
+queues the ring's work instead of polling beside it, a ring whose work is
+still pending is late work and not re-armed, frames taken out of order
+return no credit twice and leave data_rx_lost as it was (it never goes
+down), and only frames counted lost count as reordered: anything else
+behind restarts the sequence."""
 import re
 from smoke_support import ROOT, declaration, run_c
 
@@ -29,6 +30,8 @@ tbv_h = (ROOT / 'kernel/tbv.h').read_text()
 irq_line = re.search(r'"    rx_ring_irq [^"]*"[^;]*;', debugfs)
 assert irq_line and 'watch_alias=%lld' in irq_line[0], 'rx_ring_irq line lacks watch_alias'
 assert 'rail->path.rx_watch_alias' in irq_line[0], 'rx_ring_irq line does not print rx_watch_alias'
+assert 'work_late=%lld' in irq_line[0] and 'rail->path.rx_watch_work_late' in irq_line[0], \
+    'rx_ring_irq line lacks work_late'
 rx_line = re.search(r'"    data_rx_completed=[^"]*"[^;]*;', debugfs)
 assert rx_line and 'data_rx_reordered=%lld' in rx_line[0], 'data_rx line lacks data_rx_reordered'
 assert 'rail->path.data_rx_reordered' in rx_line[0]
@@ -96,6 +99,7 @@ static void warn_log(const char *fmt, ...)
 #define pr_warn_ratelimited(...) warn_log(__VA_ARGS__)
 
 struct work_struct { int pending; };
+#define work_pending(w) ((w)->pending)
 struct delayed_work { struct work_struct work; };
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 typedef int spinlock_t;
@@ -129,6 +133,7 @@ struct tbv_path {
 	bool rx_watch_seen;
 	u64 rx_watch_completed;
 	atomic64_t rx_watch_alias;
+	atomic64_t rx_watch_work_late;
 	atomic64_t rx_irq_rearmed;
 	atomic64_t rx_irq_rearm_why[3];
 	atomic64_t rx_poll_reaped;
@@ -311,16 +316,42 @@ int main(void)
 	assert(!p.rx_watch_seen);
 	tick();
 	assert(rearms == 1 && schedules == 1);
-	/* Still stuck (the work late): act again; the work is already queued. */
+	/*
+	 * Still stuck, but the work it queued is still pending: the work
+	 * is late, not the interrupt. Counted; no re-arm, no warning.
+	 */
 	tick();
-	assert(rearms == 2 && schedules == 2 && !polls);
-	assert(strstr(last_warn, "found already queued"));
+	assert(rearms == 1 && schedules == 1 && p.rx_irq_rearmed == 1);
+	assert(p.rx_watch_work_late == 1 && warns == 1 && !polls);
+	assert(!p.rx_watch_seen);
 	/* The work ran: the counter moved, the tail stays; an alias, no action. */
 	ring.work.pending = 0;
 	tick();
 	p.data_rx_completed += 3;
 	tick();
-	assert(rearms == 2 && schedules == 2 && p.rx_watch_alias == 1);
+	assert(rearms == 1 && schedules == 1 && p.rx_watch_alias == 1);
+	assert(p.rx_watch_work_late == 1);
+
+	/*
+	 * The interrupt ran and queued the work, which waits a whole
+	 * period for its CPU: never a re-arm or an interrupt warning.
+	 */
+	reset();
+	ring_at(5, true);
+	ring.work.pending = 1;
+	tick();
+	tick();
+	assert(!rearms && !schedules && !warns && !p.rx_irq_rearmed);
+	assert(p.rx_watch_work_late == 1 && !p.rx_watch_seen);
+	tick();
+	tick();
+	assert(!rearms && p.rx_watch_work_late == 2);
+	/* The work drops out of the queue but takes nothing: a real stall. */
+	ring.work.pending = 0;
+	tick();
+	tick();
+	assert(rearms == 1 && schedules == 1 && warns == 1);
+	assert(strstr(last_warn, "did not run"));
 
 	/* The ring stopped while the watch re-armed: no work queued on it. */
 	reset();
@@ -353,6 +384,14 @@ int main(void)
 	tick();
 	tick();
 	assert(rearms == 1 && progress_wakes == 1 && !schedules && !polls);
+	/* ... and the ring's work, not its consumer then, does not count. */
+	reset();
+	p.rx_progress_use = true;
+	ring.work.pending = 1;
+	ring_at(3, true);
+	tick();
+	tick();
+	assert(rearms == 1 && progress_wakes == 1 && !p.rx_watch_work_late);
 
 	/* Nothing completed at the tail: never a stall. */
 	reset();

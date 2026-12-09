@@ -1743,7 +1743,9 @@ static bool tbv_path_rx_watch_stalled(bool seen, int last_tail,
  * frames taken here beside a batch it is still handing out would reach
  * tbv_path_rx_note_seq() out of order. The next frame raises an interrupt
  * again. With native_rx_progress the worker takes the frames instead, for
- * the same reason.
+ * the same reason. If the ring's work is still pending, the interrupt did
+ * run and only the work is late: counted in rx_watch_work_late, with no
+ * re-arm and no warning.
  */
 static void tbv_path_rx_watch_work(struct work_struct *work)
 {
@@ -1752,6 +1754,7 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 	struct tb_ring *ring = READ_ONCE(path->rx_ring);
 	unsigned long flags;
 	bool queued = false;
+	bool stalled;
 	bool running;
 	bool done = false;
 	bool alias;
@@ -1769,9 +1772,19 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 	}
 	spin_unlock_irqrestore(&ring->lock, flags);
 
-	if (tbv_path_rx_watch_stalled(path->rx_watch_seen, path->rx_watch_tail,
-				      path->rx_watch_completed, done, tail,
-				      completed, &alias)) {
+	stalled = tbv_path_rx_watch_stalled(path->rx_watch_seen,
+					    path->rx_watch_tail,
+					    path->rx_watch_completed, done,
+					    tail, completed, &alias);
+	if (stalled && !path->rx_progress_use && work_pending(&ring->work)) {
+		/*
+		 * The interrupt ran and queued the ring's work, which has not
+		 * run yet (its CPU busy for a whole period): nothing to re-arm
+		 * and nothing to warn about.
+		 */
+		atomic64_inc(&path->rx_watch_work_late);
+		done = false;
+	} else if (stalled) {
 		/* A start_poll ring masks its own interrupt while polled. */
 		tbv_ring_count_rearm(path->rx_irq_rearm_why,
 				     tbv_ring_rearm_int(ring,
