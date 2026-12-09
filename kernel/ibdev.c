@@ -4357,7 +4357,11 @@ tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
  * A MAD goes to the host that owns its destination GID, as a data QP's
  * traffic does, over a bindable rail of the link chosen for that host; no
  * GIDs are refreshed here. When no host is known to own the GID it leaves on
- * the GSI QP's own rail. Returns a referenced path.
+ * the GSI QP's own rail. The GSI QP of a device kept without a link has no
+ * rail (tbv_ibdev_keep_locked()): its MADs go by destination alone, over
+ * any link to that host, so the connections it carries can still
+ * disconnect; with no host for the GID they find no path. Returns a
+ * referenced path.
  */
 static struct tbv_path *
 tbv_select_gsi_path_locked(struct tbv_qp *tqp, const union ib_gid *dgid,
@@ -4371,7 +4375,7 @@ tbv_select_gsi_path_locked(struct tbv_qp *tqp, const union ib_gid *dgid,
 
 	lockdep_assert_held(&tqp->owner->lock);
 
-	if (home && home->xd &&
+	if ((!home || home->xd) &&
 	    tbv_resolve_dest_host_locked(tqp->owner, dgid, local, home, host,
 					 &gid_missed)) {
 		peer = tbv_pick_peer_for_host_locked(tqp->owner, host, home,
@@ -13404,7 +13408,6 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 		 * for its NHI (tbv_ibdev_keeps_locked(); never once joins are
 		 * disabled).
 		 */
-		struct net_device *ndev = NULL;
 		bool gsi_counted = false;
 		bool gsi_unbound = false;
 		bool held = false;
@@ -13424,17 +13427,17 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 			pr_info("ib_device %s kept without a link: peer=%u rail=%u went away, its NHI stays\n",
 				dev->name, rail->peer->peer_id, rail->rail_id);
 			/*
-			 * Off the shared RoCE netdev, and its GIDs with it:
-			 * rdma_cm binds an address to the first device that
-			 * has the GID, whatever its port state, and this one
-			 * can carry no new connection. The registration
-			 * reference keeps the device through the event below.
+			 * It stays on the RoCE netdev with its GIDs, so each
+			 * keeps its index (a QP or rdma_cm ID pins its entry,
+			 * and a fixed index such as perftest -x or
+			 * NCCL_IB_GID_INDEX must name the same GID after the
+			 * link is back). A new connection on it fails at
+			 * create_qp (-ENOTCONN); its MADs leave on a link to
+			 * their host (tbv_select_gsi_path_locked()). The
+			 * registration reference keeps the device through the
+			 * event below.
 			 */
 			held = ib_device_try_get(&dev->base);
-			ndev = dev->netdev;
-			if (ndev)
-				dev_hold(ndev);
-			tbv_ibdev_detach_netdev(dev);
 		} else if (dev) {
 			tbv_ibdev_unlist_locked(state, dev);
 		}
@@ -13447,14 +13450,9 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 				tbv_rail_release_binding(rail, gsi_counted);
 			}
 			if (held) {
-				if (ndev)
-					roce_del_all_netdev_gids(&dev->base, 1,
-								 ndev);
 				tbv_ibdev_port_event(dev, IB_EVENT_PORT_ERR);
 				ib_device_put(&dev->base);
 			}
-			if (ndev)
-				dev_put(ndev);
 			return 0;
 		}
 		tbv_ibdev_unregister(dev);
@@ -13540,18 +13538,10 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 			dev->name, rail->peer->peer_id, rail->rail_id,
 			rail->peer->xd && rail->peer->xd->tb ?
 			rail->peer->xd->tb->index : -1);
-		/* Back on the RoCE netdev; its GIDs come back below. */
-		ret = dev->netdev ? 0 : tbv_ibdev_attach_netdev(dev);
-		if (ret)
-			pr_warn("ib_device %s: RoCE netdev %s not attached again: %d\n",
-				dev->name, tbv_ibdev_netdev_name() ?: "(none)",
-				ret);
+		/* Its netdev and GIDs never left (the down edge). */
 		held = ib_device_try_get(&dev->base);
 		mutex_unlock(&state->rail_register_lock);
-		/* RTNL inside: none of our locks held (the netdev notifier). */
 		if (held) {
-			if (!ret && tbv_ibdev_netdev_name())
-				rdma_roce_rescan_port(&dev->base, 1);
 			tbv_ibdev_port_event(dev, IB_EVENT_PORT_ACTIVE);
 			ib_device_put(&dev->base);
 		}
