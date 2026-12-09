@@ -4640,6 +4640,23 @@ static int tbv_query_port(struct ib_device *ibdev, u32 port_num,
 	return 0;
 }
 
+/*
+ * Tells the RDMA core and its clients (port state cache, rdma_cm, ULPs)
+ * that the port went DOWN (IB_EVENT_PORT_ERR) or ACTIVE: a device kept
+ * without a link, or one that took a link again.
+ */
+static void tbv_ibdev_port_event(struct tbv_ibdev *dev,
+				 enum ib_event_type type)
+{
+	struct ib_event event = {
+		.device = &dev->base,
+		.event = type,
+		.element.port_num = 1,
+	};
+
+	ib_dispatch_event(&event);
+}
+
 static int tbv_get_port_immutable(struct ib_device *ibdev, u32 port_num,
 				  struct ib_port_immutable *immutable)
 {
@@ -13305,8 +13322,10 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 		 * for its NHI (tbv_ibdev_keeps_locked(); never once joins are
 		 * disabled).
 		 */
+		struct net_device *ndev = NULL;
 		bool gsi_counted = false;
 		bool gsi_unbound = false;
+		bool held = false;
 		bool keep;
 
 		mutex_lock(&state->rail_register_lock);
@@ -13322,6 +13341,18 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 			 */
 			pr_info("ib_device %s kept without a link: peer=%u rail=%u went away, its NHI stays\n",
 				dev->name, rail->peer->peer_id, rail->rail_id);
+			/*
+			 * Off the shared RoCE netdev, and its GIDs with it:
+			 * rdma_cm binds an address to the first device that
+			 * has the GID, whatever its port state, and this one
+			 * can carry no new connection. The registration
+			 * reference keeps the device through the event below.
+			 */
+			held = ib_device_try_get(&dev->base);
+			ndev = dev->netdev;
+			if (ndev)
+				dev_hold(ndev);
+			tbv_ibdev_detach_netdev(dev);
 		} else if (dev) {
 			tbv_ibdev_unlist_locked(state, dev);
 		}
@@ -13333,6 +13364,15 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 				synchronize_rcu();
 				tbv_rail_release_binding(rail, gsi_counted);
 			}
+			if (held) {
+				if (ndev)
+					roce_del_all_netdev_gids(&dev->base, 1,
+								 ndev);
+				tbv_ibdev_port_event(dev, IB_EVENT_PORT_ERR);
+				ib_device_put(&dev->base);
+			}
+			if (ndev)
+				dev_put(ndev);
 			return 0;
 		}
 		tbv_ibdev_unregister(dev);
@@ -13410,13 +13450,29 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 						 rail->path.tx_ring),
 					 rail->native_lane, name) : NULL;
 	if (dev) {
+		bool held;
+
 		tbv_ibdev_adopt_locked(state, dev, rail);
 		rail->ibdev_register_deferred = false;
 		pr_info("ib_device %s has a link again: peer=%u rail=%u domain=%d\n",
 			dev->name, rail->peer->peer_id, rail->rail_id,
 			rail->peer->xd && rail->peer->xd->tb ?
 			rail->peer->xd->tb->index : -1);
+		/* Back on the RoCE netdev; its GIDs come back below. */
+		ret = dev->netdev ? 0 : tbv_ibdev_attach_netdev(dev);
+		if (ret)
+			pr_warn("ib_device %s: RoCE netdev %s not attached again: %d\n",
+				dev->name, tbv_ibdev_netdev_name() ?: "(none)",
+				ret);
+		held = ib_device_try_get(&dev->base);
 		mutex_unlock(&state->rail_register_lock);
+		/* RTNL inside: none of our locks held (the netdev notifier). */
+		if (held) {
+			if (!ret && tbv_ibdev_netdev_name())
+				rdma_roce_rescan_port(&dev->base, 1);
+			tbv_ibdev_port_event(dev, IB_EVENT_PORT_ACTIVE);
+			ib_device_put(&dev->base);
+		}
 		return 0;
 	}
 	dev = NULL;
