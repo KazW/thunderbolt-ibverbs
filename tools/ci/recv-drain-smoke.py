@@ -10,6 +10,7 @@ body = declaration(ibdev, r"^enum tbv_recv_pop \{[\s\S]*?^\};") + "\n" + \
                       'tbv_rx_fail_active_send', 'tbv_qp_flush_recv_wqes',
                       'tbv_qp_flush_recv_half', 'tbv_qp_flush_error',
                       'tbv_qp_recv_flush_work', 'tbv_qp_queue_recv_flush',
+                      'tbv_qp_queue_error_gen', 'tbv_qp_reset_finish',
                       'tbv_post_recv_impl'))
 shim = r'''
 #include <assert.h>
@@ -65,6 +66,14 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
 	w->pending = 1;
 	return true;
 }
+/* Nothing runs a work here but the test: a pending one is taken off. */
+static bool cancel_work_sync(struct work_struct *w)
+{
+	bool pending = w->pending;
+
+	w->pending = 0;
+	return pending;
+}
 struct tbv_cq { struct ib_cq base; struct ib_wc wc[64]; int count; };
 static int tbv_cq_push(struct tbv_cq *cq, const struct ib_wc *wc)
 {
@@ -89,11 +98,16 @@ struct tbv_qp {
 	int credit_wait;
 	int refs;
 	struct work_struct recv_flush_work;
+	struct work_struct error_work;
 	enum ib_qp_state state;
 	enum ib_qp_type type;
 	bool closing;
 	u32 reset_gen;
 	u32 recv_flush_gen;
+	u32 error_gen;
+	int ack_history[4];
+	int reack[4];
+	bool rx_rnr_active;
 	struct tbv_recv_wqe *recvq;
 	u32 recvq_size;
 	u32 recv_head;
@@ -136,6 +150,12 @@ static void tbv_qp_flush_sq(struct tbv_qp *tqp) { tqp->flushes_sq++; }
 static void tbv_qp_flush_reorder(struct tbv_qp *tqp)
 {
 	assert(tqp->rx_lock.held);
+}
+/* A reset drops the message RX was taking, without a WC. */
+static void tbv_qp_flush_active_rx(struct tbv_qp *tqp)
+{
+	assert(tqp->rx_lock.held);
+	memset(&tqp->rx_msg, 0, sizeof(tqp->rx_msg));
 }
 /* The active SEND's WC, as tbv_rx_finish_send() reports it. */
 static void tbv_rx_finish_send(struct tbv_state *state, struct tbv_qp *tqp,
@@ -360,6 +380,77 @@ static void test_post_in_err_reset(void)
 	assert(!qp.recv_count && !qp.recv_flush_work.pending && qp.refs == 1);
 }
 
+/*
+ * What tbv_qp_reset_locked() does under the lock: a new generation, the
+ * receive queue emptied without WCs.
+ */
+static void reset_locked(void)
+{
+	qp.reset_gen++;
+	state.verbs_recv_wqes.counter -= qp.recv_count;
+	qp.recv_head = qp.recv_tail = qp.recv_count = 0;
+	qp.state = IB_QPS_RESET;
+}
+
+/*
+ * Two modify_qp calls at once (a caller's error): A's reset has run
+ * tbv_qp_reset_locked() but not tbv_qp_reset_finish(), with a receive
+ * flush work of the old generation still queued, when B moves the QP on
+ * to ERR and ib_drain_rq() posts its marker, which shares that work. A's
+ * cancel then must not lose the marker: the work is queued again for the
+ * new generation and reports it. One of the old generation alone is
+ * canceled and not queued again (test_post_in_err_reset covers its run).
+ */
+static void test_reset_finish_requeue(void)
+{
+	static const u64 marker[] = { 99 };
+
+	setup();
+	qp.state = IB_QPS_ERR;
+	assert(!post_recv_verbs(1, true));
+	assert(qp.recv_flush_work.pending && qp.refs == 2);
+	reset_locked();
+	qp.state = IB_QPS_INIT;
+	qp.state = IB_QPS_ERR;
+	tbv_qp_flush_error(&qp, tbv_qp_reset_gen(&qp));
+	assert(!post_recv_verbs(99, true));
+	assert(qp.refs == 2);
+	tbv_qp_reset_finish(&qp);
+	assert(qp.refs == 2 && !qp.flush_mutex.held && !qp.rx_lock.held);
+	run_recv_flush_work();
+	assert_wcs(marker, 1);
+	assert(qp.refs == 1 && !qp.recv_count);
+
+	/* The old generation's alone: canceled, its reference dropped. */
+	setup();
+	qp.state = IB_QPS_ERR;
+	assert(!post_recv_verbs(1, true));
+	reset_locked();
+	tbv_qp_reset_finish(&qp);
+	assert(!qp.recv_flush_work.pending && qp.refs == 1 && !rcq.count);
+
+	/*
+	 * An error work of the old generation, shared by an error the new
+	 * one decided (B moved the QP on to RTS): queued again.
+	 */
+	setup();
+	tbv_qp_queue_error_gen(&qp, tbv_qp_reset_gen(&qp));
+	assert(qp.error_work.pending && qp.refs == 2);
+	reset_locked();
+	qp.state = IB_QPS_RTS;
+	tbv_qp_queue_error_gen(&qp, tbv_qp_reset_gen(&qp));
+	assert(qp.error_gen == qp.reset_gen && qp.refs == 2);
+	tbv_qp_reset_finish(&qp);
+	assert(qp.error_work.pending && qp.refs == 2);
+
+	/* The old generation's alone: canceled, its reference dropped. */
+	setup();
+	tbv_qp_queue_error_gen(&qp, tbv_qp_reset_gen(&qp));
+	reset_locked();
+	tbv_qp_reset_finish(&qp);
+	assert(!qp.error_work.pending && qp.refs == 1);
+}
+
 int main(void)
 {
 	test_pop_after_err();
@@ -368,6 +459,7 @@ int main(void)
 	test_post_in_err_order();
 	test_post_in_err_coalesce();
 	test_post_in_err_reset();
+	test_reset_finish_requeue();
 	puts("recv drain: PASS (no receive WQE is taken in ERR; a post in ERR sleeps on nothing; the flush reports the active receive, then the queue, in order)");
 	return 0;
 }

@@ -7,7 +7,8 @@ ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_reset_gen',
                          'tbv_qp_takes_posts_locked', 'tbv_qp_mark_error_gen',
                          'tbv_qp_mark_error', 'tbv_qp_error_work',
-                         'tbv_qp_queue_error_gen', 'tbv_qp_sq_add_locked',
+                         'tbv_qp_queue_error_gen', 'tbv_qp_queue_recv_flush',
+                         'tbv_qp_sq_add_locked',
                          'tbv_qp_queue_read', 'tbv_qp_sq_discard_locked',
                          'tbv_qp_pace_init_locked',
                          'tbv_qp_reset_locked', 'tbv_rx_reorder_free_msg',
@@ -133,6 +134,7 @@ struct tbv_qp {
 	bool closing;
 	u32 reset_gen;
 	u32 error_gen;
+	u32 recv_flush_gen;
 	struct list_head sq_order;
 	struct list_head pending_sends;
 	struct list_head pending_reads;

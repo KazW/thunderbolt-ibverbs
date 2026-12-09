@@ -9370,7 +9370,8 @@ static void tbv_qp_recv_flush_work(struct work_struct *work)
  * The rest of a move to RESET, after tbv_qp_reset_locked and outside
  * the lock. An error work or receive flush work queued before the reset
  * is cancelled, and a flush to ERR still running is waited for
- * (flush_mutex): none moves or flushes the QP once it may be used again.
+ * (flush_mutex): none moves or flushes the QP once it may be used again,
+ * for what was before the reset.
  * A DMA-BUF receive armed before the reset is canceled (its finish sees
  * the new generation and reports nothing). Then the send queue is
  * emptied without WCs (tbv_qp_sq_discard_locked), and RX drops, also
@@ -9380,10 +9381,13 @@ static void tbv_qp_recv_flush_work(struct work_struct *work)
  */
 static void tbv_qp_reset_finish(struct tbv_qp *tqp)
 {
-	if (cancel_work_sync(&tqp->error_work))
-		tbv_qp_put(tqp);
-	if (cancel_work_sync(&tqp->recv_flush_work))
-		tbv_qp_put(tqp);
+	bool error_canceled = cancel_work_sync(&tqp->error_work);
+	bool flush_canceled = cancel_work_sync(&tqp->recv_flush_work);
+	bool requeue_error;
+	bool requeue_flush;
+	unsigned long flags;
+	u32 gen;
+
 	wake_up_all(&tqp->credit_wait);
 	mutex_lock(&tqp->flush_mutex);
 	/* A DMA-BUF receive armed before the reset ends first (no WC). */
@@ -9398,6 +9402,29 @@ static void tbv_qp_reset_finish(struct tbv_qp *tqp)
 	tqp->rx_rnr_active = false;
 	mutex_unlock(&tqp->rx_lock);
 	mutex_unlock(&tqp->flush_mutex);
+
+	/*
+	 * A work canceled above may have been shared by the generation
+	 * after the reset: another modify_qp moved the QP on to ERR
+	 * meanwhile (a caller's error, two at once), and a receive posted
+	 * then, or an error decided then, found it still queued. Queued
+	 * again for that generation, it is not lost (ib_drain_rq()'s marker
+	 * would never complete).
+	 */
+	spin_lock_irqsave(&tqp->lock, flags);
+	gen = tqp->reset_gen;
+	requeue_error = error_canceled && tqp->error_gen == gen;
+	requeue_flush = flush_canceled && tqp->recv_flush_gen == gen &&
+			tqp->state == IB_QPS_ERR;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (requeue_error)
+		tbv_qp_queue_error_gen(tqp, gen);
+	if (requeue_flush)
+		tbv_qp_queue_recv_flush(tqp, gen);
+	if (error_canceled)
+		tbv_qp_put(tqp);
+	if (flush_canceled)
+		tbv_qp_put(tqp);
 }
 
 static bool tbv_rx_deliver_reorder_msg_locked(struct tbv_state *state,
