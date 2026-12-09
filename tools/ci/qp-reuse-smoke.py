@@ -239,6 +239,9 @@ static bool tbv_qp_routes_by_dest(struct tbv_qp *q, struct tbv_ibdev *d, void *a
 { (void)q; (void)d; (void)ah; return false; }
 static bool tbv_qp_prepare_dest(struct tbv_ibdev *d, void *ah)
 { (void)d; (void)ah; return false; }
+/* An unbound QP at RTR: device-keep-smoke.py runs the real one. */
+static bool tbv_qp_rtr_needs_dest(const struct tbv_qp *q, bool binds)
+{ (void)q; (void)binds; return false; }
 static int tbv_qp_select_dest_rail_locked(struct tbv_qp *q, struct tbv_ibdev *d, void *ah,
 					  bool local, struct tbv_rail **r, bool *c,
 					  u16 *dst, u16 *via, u32 *bw_mbps)
