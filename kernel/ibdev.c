@@ -910,14 +910,44 @@ out:
 	return tqp;
 }
 
+/*
+ * Drops a reference. The count drops and the waiters wake under
+ * refs_wait's lock: a destroy takes that lock once its wait is over
+ * (tbv_qp_destroy_quiesce), so it cannot return, and the RDMA core free
+ * the QP, while the put that let it through still wakes them.
+ */
 static void tbv_qp_put(struct tbv_qp *tqp)
 {
+	unsigned long flags;
+
 	if (!tqp)
 		return;
-	if (refcount_dec_and_test(&tqp->refs))
+	spin_lock_irqsave(&tqp->refs_wait.lock, flags);
+	if (refcount_dec_and_test(&tqp->refs)) {
+		spin_unlock_irqrestore(&tqp->refs_wait.lock, flags);
 		complete(&tqp->refs_zero);
-	else
-		wake_up_all(&tqp->refs_wait);
+		return;
+	}
+	wake_up_all_locked(&tqp->refs_wait);
+	spin_unlock_irqrestore(&tqp->refs_wait.lock, flags);
+}
+
+/*
+ * After a destroy's wait for the references: what dropped one has done
+ * with the QP before the destroy returns and the RDMA core frees it.
+ * A put wakes the wait under refs_wait's lock (tbv_qp_put), so taking
+ * that lock waits for one still waking it. The receive flush and error
+ * works drop their reference last thing; flush_work() waits for them to
+ * return. Neither is queued again: the QP is closing (tbv_qp_get_live).
+ */
+static void tbv_qp_destroy_quiesce(struct tbv_qp *tqp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&tqp->refs_wait.lock, flags);
+	spin_unlock_irqrestore(&tqp->refs_wait.lock, flags);
+	flush_work(&tqp->recv_flush_work);
+	flush_work(&tqp->error_work);
 }
 
 static bool tbv_qp_get_live(struct tbv_qp *tqp)
@@ -4516,6 +4546,7 @@ static int tbv_destroy_qp(struct ib_qp *qp, struct ib_udata *udata)
 	if (tqp->destroyed) {
 		/* tbv_qp_reap() finished an earlier destroy that timed out. */
 		spin_unlock_irqrestore(&tqp->lock, flags);
+		tbv_qp_destroy_quiesce(tqp);
 		return 0;
 	}
 	tqp->destroying = true;
@@ -4600,6 +4631,7 @@ static int tbv_destroy_qp(struct ib_qp *qp, struct ib_udata *udata)
 		return -ETIMEDOUT;
 	}
 
+	tbv_qp_destroy_quiesce(tqp);
 	tbv_qp_destroy_finish(tqp);
 	return 0;
 }
