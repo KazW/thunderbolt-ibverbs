@@ -118,7 +118,7 @@ ib_write_bw -d usb4_rdma0 -x 1 -s 4194304 --report_gbits <peer-ip>
 
 ## Module Parameters
 
-All Strix Halo optimizations are enabled by default. A standard build exposes four parameters:
+All Strix Halo optimizations are enabled by default. A standard build exposes five parameters:
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -126,6 +126,7 @@ All Strix Halo optimizations are enabled by default. A standard build exposes fo
 | `dmabuf_verbs` | `1` | `1` = DMA-BUF descriptor verbs mode (default, lowest CPU, GPU DMA-BUF MRs); `0` = native framed mode (lower small-message latency, supports RDMA READ). |
 | `lanes` | `"2"` | Lanes per cable (`2`, `1`, `auto`, or `MIN-MAX`). Two cables × two lanes = four rails. |
 | `native_domain_mask` | `~0u` | Bitmask of Thunderbolt domain indices to use (e.g. `1` or `2` to isolate a single cable). |
+| `device_keep` | `1` | An `ib_device` belongs to its NHI and lane: when its link goes away (unbind, cable pull) it stays registered with its port DOWN while the NHI is present, its QPs move to another link to their host or wait for one, and the next link on that NHI and lane takes it back. `0` = unregister it with its link, as before. |
 
 To switch to native framed mode for a session:
 
