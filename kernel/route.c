@@ -675,6 +675,7 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 			/* For rx_work or adv_work, even if @it is dropped. */
 			atomic_set(&rs->excl_changed, 1);
 		}
+		WRITE_ONCE(path->route_peer_node, it->adv.node);
 	}
 	it->exclusive = tbv_route_path_exclusive(path);
 	/* tbv_route_rail_heard_locked() sees the flag with route_heard. */
@@ -695,6 +696,27 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 	rs->rx_queued++;
 	spin_unlock_irqrestore(&rs->rx_lock, flags);
 	queue_work(state->workqueue, &rs->rx_work);
+}
+
+bool tbv_route_local_rx_allowed(struct tbv_state *state,
+				const struct tbv_path *path, u16 src)
+{
+	struct tbv_route_state *rs = state->route;
+	u16 peer;
+
+	if (!rs || !tbv_route_path_exclusive(path))
+		return true;
+	/*
+	 * From the neighbour at the link's far end, or from this host by
+	 * way of it (a loop), as the relay lets in (relay.c).
+	 */
+	peer = READ_ONCE(path->route_peer_node);
+	if ((peer && src == peer) || src == rs->node_id)
+		return true;
+	atomic64_inc(&rs->endpoint_drop_exclusive);
+	pr_debug_ratelimited("route: routed frame from node 0x%04x came in on an exclusive link from node 0x%04x; dropped\n",
+			     src, peer);
+	return false;
 }
 
 struct tbv_route_adv_out {
@@ -1587,6 +1609,7 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 	TBV_ROUTE_SHOW(relay_stall_cancel);
 	TBV_ROUTE_SHOW(endpoint_rx);
 	TBV_ROUTE_SHOW(endpoint_rx_bad_src);
+	TBV_ROUTE_SHOW(endpoint_drop_exclusive);
 	TBV_ROUTE_SHOW(qp_route_lost);
 #undef TBV_ROUTE_SHOW
 	return 0;
@@ -1732,6 +1755,8 @@ static int tbv_route_excl_show(struct seq_file *s, void *unused)
 		   atomic64_read(&rs->adv_rx_exclusive_filtered));
 	seq_printf(s, "relay_drop_exclusive: %lld\n",
 		   atomic64_read(&rs->relay_drop_exclusive));
+	seq_printf(s, "endpoint_drop_exclusive: %lld\n",
+		   atomic64_read(&rs->endpoint_drop_exclusive));
 	seq_printf(s, "excl_unmatched_warnings: %lld\n",
 		   atomic64_read(&rs->excl_unmatched_warnings));
 	return 0;

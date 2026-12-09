@@ -220,10 +220,14 @@ struct tbv_path {
 	 * refused for it. route_transit_heard: as route_heard, but kept across
 	 * resets: the neighbour stays a transit hop while one of its links
 	 * that is not exclusive was heard within the hold time.
+	 * route_peer_node: the neighbour's node id, from its own ROUTE frames
+	 * here (0: none yet); routed frames for this host that come in on an
+	 * exclusive rail are taken only from it (tbv_route_local_rx_allowed()).
 	 */
 	bool multihop;
 	bool route_exclusive;
 	bool route_exclusive_remote;
+	u16 route_peer_node;
 	unsigned long route_heard;
 	unsigned long route_transit_heard;
 	atomic64_t relay_exclusive_refused;

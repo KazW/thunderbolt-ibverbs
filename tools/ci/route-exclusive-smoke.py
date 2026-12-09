@@ -67,7 +67,8 @@ route_body = funcs(route_c, (
     'tbv_route_note_withdrawn_locked', 'tbv_route_fib_update_locked',
     'tbv_route_has_link_locked', 'tbv_route_expire_locked', 'tbv_route_apply_adv_locked',
     'tbv_route_schedule_adv', 'tbv_route_schedule_qp_check',
-    'tbv_route_rx_work', 'tbv_route_rx_adv', 'tbv_route_build_advs_locked',
+    'tbv_route_rx_work', 'tbv_route_rx_adv', 'tbv_route_local_rx_allowed',
+    'tbv_route_build_advs_locked',
     'tbv_route_adv_work', 'tbv_route_find_gid_locked',
     'tbv_route_neighbour_locked', 'tbv_route_next_hop_locked',
     'tbv_route_host_node_locked', 'tbv_route_rib_holds_locked',
@@ -83,6 +84,14 @@ route_body = funcs(route_c, (
 # The rail comes from production code too, so the hook that marks it is run.
 peer_body = funcs(rail_c, ('tbv_rail_key_cmp',)) + '\n\n' + \
     funcs(peer_c, ('tbv_peer_add_rail',))
+
+# What the C below cannot run, checked in the source: RX hands a routed
+# frame for this host to the verbs layer only past the exclusive check.
+path_c = (ROOT / 'kernel/path.c').read_text()
+assert path_c.count('tbv_ibdev_rx_frame(') == 1 and re.search(
+    r'if \(ret \|\| !hdr\.routed \|\|\s*tbv_route_local_rx_allowed\(state, path,\s*'
+    r'hdr\.route_src\)\)\s*tbv_ibdev_rx_frame\(', path_c), \
+    'path.c: local delivery of routed frames must pass tbv_route_local_rx_allowed()'
 relay_body = funcs(relay_c, (
     'tbv_relay_tx_done_batch', 'tbv_relay_tx_done', 'tbv_relay_path_usable',
     'tbv_relay_pick', 'tbv_relay_exclusive_allows',
@@ -282,6 +291,7 @@ struct tbv_path {
 	bool multihop;
 	bool route_exclusive;
 	bool route_exclusive_remote;
+	u16 route_peer_node;
 	unsigned long route_heard;
 	unsigned long route_transit_heard;
 	atomic64_t relay_exclusive_refused;
@@ -1621,6 +1631,53 @@ static void host_id(void)
 	done();
 }
 
+/*
+ * Routed frames for A that come in on the exclusive A - B link are taken
+ * only from B, or from A itself (a loop through B); from C, which only a
+ * neighbour that ignores the setting would relay, they are dropped and
+ * counted. Over a normal link they come from anyone.
+ */
+static void local_drop(void)
+{
+	struct host A, B, C;
+	struct tbv_path *ab, *ba, *bc, *cb;
+	struct tbv_route_state *rs;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	use(3, &A, &B, &C);
+	excl(&A, "add 0000:67:00.0/1");
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab, &ba);
+	cable(&B, 0xc6, 2, &C, 0x63, 1, &bc, &cb);
+	rounds(8);
+	rs = A.st.route;
+	assert(ab->route_peer_node == B.node && ba->route_peer_node == A.node);
+	assert(!tbv_route_local_rx_allowed(&A.st, ab, C.node));
+	assert(rs->endpoint_drop_exclusive.counter == 1);
+	assert(tbv_route_local_rx_allowed(&A.st, ab, B.node));
+	assert(tbv_route_local_rx_allowed(&A.st, ab, A.node));
+	/* B, which knows it from the flag, at its end. */
+	assert(!tbv_route_local_rx_allowed(&B.st, ba, C.node));
+	assert(tbv_route_local_rx_allowed(&B.st, ba, A.node));
+	assert(B.st.route->endpoint_drop_exclusive.counter == 1);
+	assert(tbv_route_local_rx_allowed(&B.st, bc, C.node));
+	assert(tbv_route_local_rx_allowed(&C.st, cb, A.node));
+	assert(!C.st.route->endpoint_drop_exclusive.counter);
+	/* Before the neighbour's own frame came: only from this host. */
+	ab->route_peer_node = 0;
+	assert(!tbv_route_local_rx_allowed(&A.st, ab, B.node));
+	assert(tbv_route_local_rx_allowed(&A.st, ab, A.node));
+	assert(rs->endpoint_drop_exclusive.counter == 2);
+	excl(&A, "clear");
+	rounds(4);
+	assert(!tbv_route_path_exclusive(ab) && !tbv_route_path_exclusive(ba));
+	assert(tbv_route_local_rx_allowed(&A.st, ab, C.node));
+	assert(tbv_route_local_rx_allowed(&B.st, ba, C.node));
+	assert(rs->endpoint_drop_exclusive.counter == 2);
+	done();
+}
+
 int main(void)
 {
 	/* ROUTE_EXCLUSIVE_ONLY=<name>: one scenario, as for mutant runs. */
@@ -1640,8 +1697,9 @@ int main(void)
 	RUN("old-build", old_build());
 	RUN("overflow", overflow());
 	RUN("host-id", host_id());
+	RUN("local-drop", local_drop());
 #undef RUN
-	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing)");
+	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing, local delivery over an exclusive link)");
 	return 0;
 }
 '''

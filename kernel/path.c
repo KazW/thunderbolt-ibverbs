@@ -2113,7 +2113,12 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 					return_rx_credits =
 						tbv_path_rx_take_credits(path,
 									 f->buf);
-				tbv_ibdev_rx_frame(state, path, f->buf, len);
+				/* Not from a third host over an exclusive link. */
+				if (ret || !hdr.routed ||
+				    tbv_route_local_rx_allowed(state, path,
+							       hdr.route_src))
+					tbv_ibdev_rx_frame(state, path, f->buf,
+							   len);
 			}
 		}
 	} else if (state) {

@@ -36,8 +36,11 @@
  * one, and a QP to a host behind one finds no route at once. The relay
  * refuses, as a last check, any frame into or out of an exclusive rail
  * whose source or destination is not one of the two hosts
- * (relay_drop_exclusive, and per rail relay_exclusive_refused). Either end
- * setting it keeps transit off: the other end learns it from the flag. Set
+ * (relay_drop_exclusive, and per rail relay_exclusive_refused), and a
+ * routed frame for this host that comes in on one from a third host is
+ * dropped (endpoint_drop_exclusive). Either end setting it keeps transit
+ * off, against a neighbour that ignores it too: the other end learns it
+ * from the flag. Set
  * it at both ends all the same: each end knows only its own names.
  *
  * Links are named two ways. By port: the PCI address of the local NHI
@@ -213,6 +216,7 @@ struct tbv_route_state {
 	atomic64_t relay_stall_cancel;
 	atomic64_t endpoint_rx;
 	atomic64_t endpoint_rx_bad_src;
+	atomic64_t endpoint_drop_exclusive;
 	atomic64_t qp_route_lost;
 };
 
@@ -244,6 +248,13 @@ bool tbv_route_path_exclusive(const struct tbv_path *path);
 /* A new rail of @rail->peer: whether its link is set exclusive here. */
 void tbv_route_rail_added_locked(struct tbv_state *state,
 				 struct tbv_rail *rail);
+/*
+ * Whether a routed frame for this host from node @src that came in on
+ * @path may be taken: not over an exclusive link from a third host. Counts
+ * a refusal. RX completion context.
+ */
+bool tbv_route_local_rx_allowed(struct tbv_state *state,
+				const struct tbv_path *path, u16 src);
 /* A ROUTE frame arrived on @path (RX completion context). */
 void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 		      const struct tbv_native_data_header *hdr,
