@@ -685,6 +685,13 @@ struct tbv_state {
 	 */
 	struct list_head ibdevs;
 	/*
+	 * The same devices, in the same (registration) order, under
+	 * state->lock alone, for the receive path: every MAD this host
+	 * receives on a link goes to the GSI QP of the first that can take it
+	 * (tbv_mad_ibdev_locked() in ibdev.c). Changed with ibdevs.
+	 */
+	struct list_head mad_ibdevs;
+	/*
 	 * The netdev notifier's lock, taken under RTNL: state->ibdevs changes
 	 * and each device's netdev attach and detach once it is listed. Never
 	 * held while RTNL or rail_register_lock is taken, so

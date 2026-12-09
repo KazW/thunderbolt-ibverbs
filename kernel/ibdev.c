@@ -549,7 +549,9 @@ struct tbv_ibdev {
 	struct tbv_qp *gsi_qp;
 	/*
 	 * The rail the device carries now. GSI QPs stay bound to this rail,
-	 * though their MADs leave on a link to the destination host. Native
+	 * though their MADs leave on a link to the destination host, and the
+	 * MADs this host receives go to one device's GSI QP whatever rail
+	 * they came in on (tbv_mad_ibdev_locked()). Native
 	 * data QPs created on this device may be assigned to sibling rails
 	 * for the same peer by tbv_select_qp_rail_locked(), and at RTR to a
 	 * link to another host by tbv_qp_select_dest_rail_locked(). NULL
@@ -562,6 +564,11 @@ struct tbv_ibdev {
 	struct tbv_rail *rail;
 	/* On state->ibdevs while registered; under rail_register_lock. */
 	struct list_head node;
+	/*
+	 * On state->mad_ibdevs while on state->ibdevs, in the same order;
+	 * under state->lock (tbv_mad_ibdev_locked()).
+	 */
+	struct list_head mad_node;
 	/*
 	 * Fixed at registration: the NHI's DMA device (the ib_device's
 	 * parent), the rail's lane, whether the rail had an XDomain (not a
@@ -864,6 +871,7 @@ static void tbv_release_send_segments(struct tbv_send_segment *segs,
 static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 					   enum tbv_send_post_reason reason);
 static int tbv_dmabuf_post_send(struct tbv_send_ctx *ctx);
+static const char *tbv_ibdev_netdev_name(void);
 
 static u32 tbv_psn_next(u32 psn)
 {
@@ -4417,10 +4425,12 @@ tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
  * A MAD goes to the host that owns its destination GID, as a data QP's
  * traffic does, over a bindable rail of the link chosen for that host; no
  * GIDs are refreshed here. When no host is known to own the GID it leaves on
- * the GSI QP's own rail. The GSI QP of a device kept without a link has no
- * rail (tbv_ibdev_keep_locked()): its MADs go by destination alone, over
- * any link to that host, so the connections it carries can still
- * disconnect; with no host for the GID they find no path. Returns a
+ * the GSI QP's own rail. The replies of the one device that takes every
+ * MAD (tbv_mad_ibdev_locked()) find their host this way too, which need not
+ * be the one behind its own rail. The GSI QP of a device kept without a
+ * link has no rail (tbv_ibdev_keep_locked()): its MADs go by destination
+ * alone, over any link to that host, so the connections it carries can
+ * still disconnect; with no host for the GID they find no path. Returns a
  * referenced path.
  */
 static struct tbv_path *
@@ -4442,7 +4452,11 @@ tbv_select_gsi_path_locked(struct tbv_qp *tqp, const union ib_gid *dgid,
 						     NULL, false, NULL, false);
 		if (peer && peer != home)
 			list_for_each_entry(rail, &peer->rails, node) {
-				/* MADs are taken in by the rail's ib_device. */
+				/*
+				 * Ready and published, as a data QP's rail;
+				 * the far host hands the MAD to its one MAD
+				 * device (tbv_mad_ibdev_locked()).
+				 */
 				if (!tbv_rail_bindable_locked(rail))
 					continue;
 				refcount_inc(&rail->refcnt);
@@ -4543,6 +4557,50 @@ other_links:
 	}
 }
 
+/*
+ * The device whose GSI QP takes a MAD that came in on @rail: one for every
+ * link of this host, the first registered device still listed that has a
+ * GSI QP and holds the RoCE netdev's GIDs (any, with no roce_netdev set),
+ * with a link or kept without one.
+ *
+ * rdma_cm binds an address to the first registered device whose GID table
+ * holds it, without looking at port state (cma_acquire_dev_by_src_ip()),
+ * and every device of ours holds the same GIDs, so an address-bound
+ * listen is on that device alone; ib_cm matches a REQ only against the
+ * listens of the device it came in on (cm_find_listen()). Handing every
+ * MAD to the device the link it came on carries rejected REQs for such a
+ * listen whenever the client's MAD took another link, or when that device
+ * was kept without a link and so took none. A wildcard listen is on every
+ * device, and ib_cm finds the connection of a REP, RTU, DREQ or DREP by
+ * its comm ID whatever device it came in on. A connection made on a kept
+ * device creates its QP unbound and binds it at RTR by destination
+ * (tbv_qp_creates_unbound_locked()); its MADs leave by destination
+ * (tbv_select_gsi_path_locked()).
+ *
+ * state->mad_ibdevs is in the order the devices registered, as rdma_cm and
+ * ib_cm list them, and the choice changes only when that device leaves
+ * the list, before ib_unregister_device() (tbv_ibdev_unlist_locked()), or
+ * leaves the RoCE netdev; a device registered later never takes over. A
+ * software loopback rail joins two devices of this host: its MADs stay
+ * with its own device, as before, and loopback devices take no others.
+ * When no device fits, the rail's own, as before.
+ */
+static struct tbv_ibdev *tbv_mad_ibdev_locked(struct tbv_state *state,
+					      struct tbv_rail *rail)
+{
+	struct tbv_ibdev *dev;
+
+	lockdep_assert_held(&state->lock);
+
+	if (!rail->peer->xd)
+		return rail->ibdev;
+	list_for_each_entry(dev, &state->mad_ibdevs, mad_node)
+		if (dev->xdomain && dev->gsi_qp &&
+		    (READ_ONCE(dev->netdev) || !tbv_ibdev_netdev_name()))
+			return dev;
+	return rail->ibdev;
+}
+
 static struct tbv_qp *tbv_path_get_gsi_qp(struct tbv_path *path)
 {
 	struct tbv_state *state;
@@ -4554,7 +4612,7 @@ static struct tbv_qp *tbv_path_get_gsi_qp(struct tbv_path *path)
 
 	state = path->rail->peer->state;
 	mutex_lock(&state->lock);
-	dev = path->rail->ibdev;
+	dev = tbv_mad_ibdev_locked(state, path->rail);
 	if (dev && dev->gsi_qp && tbv_qp_get_live(dev->gsi_qp))
 		tqp = dev->gsi_qp;
 	mutex_unlock(&state->lock);
@@ -4885,7 +4943,7 @@ static int tbv_ibdev_attach_netdev(struct tbv_ibdev *dev)
 		return ret;
 	}
 
-	dev->netdev = ndev;
+	WRITE_ONCE(dev->netdev, ndev);
 	dev_put(ndev);
 	return 0;
 }
@@ -4896,7 +4954,8 @@ static void tbv_ibdev_detach_netdev(struct tbv_ibdev *dev)
 		return;
 
 	ib_device_set_netdev(&dev->base, NULL, 1);
-	dev->netdev = NULL;
+	/* tbv_mad_ibdev_locked() reads it under state->lock alone. */
+	WRITE_ONCE(dev->netdev, NULL);
 }
 
 static int tbv_query_gid(struct ib_device *ibdev, u32 port_num, int index,
@@ -12357,7 +12416,16 @@ static void tbv_rx_handle_mad(struct tbv_state *state, struct tbv_path *rx_path,
 	wc.byte_len = status == IB_WC_SUCCESS ? sizeof(grh) + mad_len : 0;
 	wc.src_qp = hdr->src_qp;
 	wc.wc_flags = IB_WC_GRH | IB_WC_WITH_NETWORK_HDR_TYPE;
-	wc.pkey_index = pkey_index;
+	/*
+	 * The receiving device's own identity, which ib_cm takes for the
+	 * connection: its one port, the index of the default P_Key in its
+	 * own table (tbv_query_pkey(); the sender's @pkey_index indexes the
+	 * sender's), and, from the GRH, @dgid, which ib_cm looks up in its
+	 * GID table: the device holds the RoCE netdev's GIDs
+	 * (tbv_mad_ibdev_locked()), each at one index while it is
+	 * registered, kept without a link or not.
+	 */
+	wc.pkey_index = 0;
 	wc.port_num = 1;
 	wc.network_hdr_type = RDMA_NETWORK_IPV6;
 	tbv_cq_push(recv_cq, &wc);
@@ -13185,6 +13253,7 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 	dev->state = state;
 	dev->rail = rail;
 	INIT_LIST_HEAD(&dev->node);
+	INIT_LIST_HEAD(&dev->mad_node);
 	mutex_init(&dev->port_event_lock);
 	dev->port_reported_active = true;
 	dev->lane = rail->native_lane;
@@ -13314,9 +13383,10 @@ static u32 tbv_ibdev_nhi_links(struct tbv_state *state,
 }
 
 /*
- * Takes @dev off state->ibdevs and off its rail, and marks it dying, so a
- * QP of it keeps its binding (tbv_qp_link_lost_locked()) until the RDMA
- * core destroys it. The caller then calls tbv_ibdev_unregister().
+ * Takes @dev off state->ibdevs, state->mad_ibdevs and its rail, and marks
+ * it dying, so a QP of it keeps its binding (tbv_qp_link_lost_locked())
+ * until the RDMA core destroys it. The caller then calls
+ * tbv_ibdev_unregister().
  */
 static void tbv_ibdev_unlist_locked(struct tbv_state *state,
 				    struct tbv_ibdev *dev)
@@ -13327,6 +13397,8 @@ static void tbv_ibdev_unlist_locked(struct tbv_state *state,
 	list_del_init(&dev->node);
 	mutex_unlock(&state->ibdev_netdev_lock);
 	mutex_lock(&state->lock);
+	/* MADs go to the next device from now (tbv_mad_ibdev_locked()). */
+	list_del_init(&dev->mad_node);
 	dev->dying = true;
 	if (dev->rail && dev->rail->ibdev == dev)
 		WRITE_ONCE(dev->rail->ibdev, NULL);
@@ -13334,10 +13406,11 @@ static void tbv_ibdev_unlist_locked(struct tbv_state *state,
 }
 
 /*
- * Puts @dev, just registered, on state->ibdevs, where the netdev notifier
- * finds it (tbv_ibdev_detach_matching_netdev()); the notifier walks the
- * list under ibdev_netdev_lock, not rail_register_lock, which is held
- * across ib_register_device() and its RTNL. So a NETDEV_UNREGISTER or
+ * Puts @dev, just registered, on state->ibdevs and state->mad_ibdevs. The
+ * netdev notifier finds it on the first
+ * (tbv_ibdev_detach_matching_netdev()); the notifier walks the list under
+ * ibdev_netdev_lock, not rail_register_lock, which is held across
+ * ib_register_device() and its RTNL. So a NETDEV_UNREGISTER or
  * NETDEV_CHANGENAME of the netdev @dev attached in
  * tbv_ibdev_register_one() may have run before @dev was listed; it missed
  * @dev. By then the netdev is out of the name hash (unlist_netdevice() comes
@@ -13368,6 +13441,13 @@ static void tbv_ibdev_list_locked(struct tbv_state *state,
 			dev_put(ndev);
 	}
 	mutex_unlock(&state->ibdev_netdev_lock);
+	/*
+	 * Last, as on state->ibdevs: MADs come to it only once every device
+	 * registered before it is gone (tbv_mad_ibdev_locked()).
+	 */
+	mutex_lock(&state->lock);
+	list_add_tail(&dev->mad_node, &state->mad_ibdevs);
+	mutex_unlock(&state->lock);
 }
 
 /*
@@ -13657,9 +13737,11 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 			 * connection: its QPs are created unbound and bind to
 			 * a link to their destination at RTR, any device's
 			 * (tbv_qp_creates_unbound_locked()); its MADs leave on
-			 * a link to their host (tbv_select_gsi_path_locked()).
-			 * The registration reference keeps the device through
-			 * the event below.
+			 * a link to their host (tbv_select_gsi_path_locked()),
+			 * and if it registered first it still takes every MAD
+			 * this host receives (tbv_mad_ibdev_locked()). The
+			 * registration reference keeps the device through the
+			 * event below.
 			 */
 			held = ib_device_try_get(&dev->base);
 		} else if (dev) {
@@ -14004,6 +14086,7 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 	int ret;
 
 	INIT_LIST_HEAD(&state->ibdevs);
+	INIT_LIST_HEAD(&state->mad_ibdevs);
 	INIT_WORK(&state->ibdev_unpark_work, tbv_ibdev_unpark_work);
 	state->register_verbs = register_verbs;
 	if (!register_verbs)
