@@ -24,7 +24,9 @@ QPs (tbv_qp_rebind_waiting() itself is run). The C half runs the
 decisions: tbv_unpost_send_decide(), tbv_read_requeue_decide(),
 tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
 tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked(),
-tbv_ibdev_reboot_locked(), and for a QP created on a kept device
+tbv_ibdev_reboot_locked(), tbv_mad_ibdev_locked() with
+tbv_ibdev_unlist_locked() (which device's GSI QP takes a received MAD),
+and for a QP created on a kept device
 tbv_qp_creates_unbound_locked(), tbv_qp_rtr_needs_dest() and
 tbv_qp_select_dest_rail_locked() with tbv_qp_route_locked() (the routing
 table itself is a stand-in; route-exclusive-smoke runs the real one).
@@ -185,6 +187,28 @@ MUTANTS = {
     # --- A kept device's netdev and MADs (finding 2) ---
     'gsi-kept-no-route': ('kernel/ibdev.c', [
         ("if ((!home || home->xd) &&", "if (home && home->xd &&")]),
+    # Which device's GSI QP takes a received MAD (tbv_mad_ibdev_locked()).
+    'mad-own-device': ('kernel/ibdev.c', [
+        ("\t\tif (dev->xdomain && dev->gsi_qp &&",
+         "\t\tif (dev == rail->ibdev && dev->xdomain && dev->gsi_qp &&")]),
+    'mad-skips-kept': ('kernel/ibdev.c', [
+        ("\t\tif (dev->xdomain && dev->gsi_qp &&",
+         "\t\tif (dev->rail && dev->xdomain && dev->gsi_qp &&")]),
+    'mad-takes-loopback-device': ('kernel/ibdev.c', [
+        ("\t\tif (dev->xdomain && dev->gsi_qp &&", "\t\tif (dev->gsi_qp &&")]),
+    'mad-takes-no-gsi': ('kernel/ibdev.c', [
+        ("\t\tif (dev->xdomain && dev->gsi_qp &&", "\t\tif (dev->xdomain &&")]),
+    'mad-ignores-netdev': ('kernel/ibdev.c', [
+        ("(READ_ONCE(dev->netdev) || !tbv_ibdev_netdev_name()))", "true)")]),
+    'mad-netdev-always-required': ('kernel/ibdev.c', [
+        ("(READ_ONCE(dev->netdev) || !tbv_ibdev_netdev_name()))", "READ_ONCE(dev->netdev))")]),
+    'mad-loopback-to-first': ('kernel/ibdev.c', [
+        ("\tif (!rail->peer->xd)\n\t\treturn rail->ibdev;\n\tlist_for_each_entry(dev, &state->mad_ibdevs",
+         "\tlist_for_each_entry(dev, &state->mad_ibdevs")]),
+    'mad-no-fallback': ('kernel/ibdev.c', [
+        ("\t\t\treturn dev;\n\treturn rail->ibdev;\n}", "\t\t\treturn dev;\n\treturn NULL;\n}")]),
+    'unlist-keeps-mad-device': ('kernel/ibdev.c', [
+        ("\tlist_del_init(&dev->mad_node);\n", "")]),
     'keep-drops-netdev': ('kernel/ibdev.c', [
         ("\tWRITE_ONCE(rail->ibdev, NULL);\n\tdev->rail = NULL;",
          "\tWRITE_ONCE(rail->ibdev, NULL);\n\tdev->rail = NULL;\n\tdev->netdev = NULL;")]),
@@ -283,6 +307,22 @@ MUTANTS = {
          "\tlist_del_init(&dev->node);\n")]),
     'publish-plain-list-add': ('kernel/ibdev.c', [
         ("\ttbv_ibdev_list_locked(state, dev);", "\tlist_add_tail(&dev->node, &state->ibdevs);")]),
+    # The received MAD's device, the MAD list and the receive WC.
+    'gsi-rx-rail-device': ('kernel/ibdev.c', [
+        ("\tdev = tbv_mad_ibdev_locked(state, path->rail);", "\tdev = path->rail->ibdev;")]),
+    'mad-list-newest-first': ('kernel/ibdev.c', [
+        ("\tlist_add_tail(&dev->mad_node, &state->mad_ibdevs);", "\tlist_add(&dev->mad_node, &state->mad_ibdevs);")]),
+    'mad-list-unlocked': ('kernel/ibdev.c', [
+        ("\tmutex_lock(&state->lock);\n\tlist_add_tail(&dev->mad_node, &state->mad_ibdevs);\n\tmutex_unlock(&state->lock);",
+         "\tlist_add_tail(&dev->mad_node, &state->mad_ibdevs);")]),
+    'mad-node-uninitialized': ('kernel/ibdev.c', [
+        ("\tINIT_LIST_HEAD(&dev->mad_node);\n", "")]),
+    'mad-list-uninitialized': ('kernel/ibdev.c', [
+        ("\tINIT_LIST_HEAD(&state->mad_ibdevs);\n", "")]),
+    'mad-wc-sender-pkey': ('kernel/ibdev.c', [
+        ("\t */\n\twc.pkey_index = 0;", "\t */\n\twc.pkey_index = pkey_index;")]),
+    'detach-netdev-plain-write': ('kernel/ibdev.c', [
+        ("\tWRITE_ONCE(dev->netdev, NULL);", "\tdev->netdev = NULL;")]),
 
     # --- A QP created on a kept device (tbv_qp_creates_unbound_locked()) ---
     'create-never-unbound': ('kernel/ibdev.c', [

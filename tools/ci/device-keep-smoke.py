@@ -10,7 +10,10 @@ port event keep and adopt send in either order, which kept devices a
 reboot or an NHI unbind unregisters, and a QP created on a kept device:
 unbound, then bound at RTR by destination (direct or routed) to any
 device's link, failing at RTR with no link or no GRH, and afterwards moved
-or waiting as a QP on another device's link.
+or waiting as a QP on another device's link, and which device's GSI QP
+takes the MADs this host receives: the first registered that has a GSI QP
+and the RoCE netdev, kept or linked, whatever link they came on, the next
+once it is unlisted, a loopback rail's own.
 
 What the C below cannot run is checked in the source: the order of the
 removal (device kept, then its QPs released), the port events with no lock
@@ -18,8 +21,11 @@ held, the GIDs left alone by keep and adopt, the NHI unbind and reboot
 notifiers, the work that binds waiting QPs, the post paths asking whether
 their QP waits, the netdev notifier's lock, device_keep read-only, the
 lockless dev->rail readers being gone, and create_qp and modify_qp asking
-the two decisions for a QP created on a kept device. Those are regex checks only: they
-prove the text is there, not what it does at run time.
+the two decisions for a QP created on a kept device, the receive path
+asking tbv_mad_ibdev_locked() and the receive WC's P_Key index, and
+state->mad_ibdevs kept in registration order under state->lock. Those are
+regex checks only: they prove the text is there, not what it does at run
+time.
 
 The C is built under $TBV_CI_TMPDIR, else .ci-tmp/ in the tree
 (smoke_support.scratch_dir()), never the system temp directory.
@@ -254,6 +260,35 @@ assert re.search(r'mutex_lock\(&state->ibdev_netdev_lock\);\s*list_del_init\(&de
 assert len(re.findall(r'list_(?:add_tail|del_init)\(&dev->node', ibdev)) == 2, \
     'ibdev.c: state->ibdevs changed outside tbv_ibdev_list_locked()/tbv_ibdev_unlist_locked()'
 
+# Received MADs (the rdma_cm finding): every one goes to the GSI QP of the
+# device tbv_mad_ibdev_locked() names, not the one of the rail it came on.
+get_gsi = func(ibdev, 'tbv_path_get_gsi_qp')
+assert re.search(r'mutex_lock\(&state->lock\);\s*dev = tbv_mad_ibdev_locked\(state, path->rail\);\s*'
+                 r'if \(dev && dev->gsi_qp && tbv_qp_get_live\(dev->gsi_qp\)\)', get_gsi) and \
+    'rail->ibdev' not in get_gsi, \
+    'ibdev.c: a received MAD goes to the GSI QP tbv_mad_ibdev_locked() names'
+rx_mad = func(ibdev, 'tbv_rx_handle_mad')
+assert 'tqp = tbv_path_get_gsi_qp(rx_path);' in rx_mad and \
+    re.search(r'wc\.pkey_index = 0;\s*wc\.port_num = 1;', rx_mad), \
+    "ibdev.c: a received MAD's WC names the receiving device's port and P_Key index"
+# state->mad_ibdevs: registration order, under state->lock, with ibdevs.
+assert re.search(r'mutex_unlock\(&state->ibdev_netdev_lock\);\s*(?:/\*[^*]*(?:\*(?!/)[^*]*)*\*/\s*)?'
+                 r'mutex_lock\(&state->lock\);\s*list_add_tail\(&dev->mad_node, &state->mad_ibdevs\);\s*'
+                 r'mutex_unlock\(&state->lock\);\s*\}$', listing), \
+    'ibdev.c: a new device goes last on state->mad_ibdevs, under state->lock'
+assert re.search(r'mutex_lock\(&state->lock\);\s*(?:/\*[^*]*\*/\s*)?list_del_init\(&dev->mad_node\);'
+                 r'[^}]*?mutex_unlock\(&state->lock\);', func(ibdev, 'tbv_ibdev_unlist_locked')), \
+    'ibdev.c: a device leaves state->mad_ibdevs under state->lock when unlisted'
+assert len(re.findall(r'list_(?:add_tail|del_init|add|del)\(&dev->mad_node', ibdev)) == 2, \
+    'ibdev.c: state->mad_ibdevs changed outside tbv_ibdev_list_locked()/tbv_ibdev_unlist_locked()'
+assert 'INIT_LIST_HEAD(&dev->mad_node);' in register_one and \
+    at(start, 'INIT_LIST_HEAD(&state->mad_ibdevs);', 'start') < at(start, 'if (!register_verbs)', 'start'), \
+    'ibdev.c: the MAD list and node are set up before use'
+# tbv_mad_ibdev_locked() reads dev->netdev under state->lock alone.
+assert 'WRITE_ONCE(dev->netdev, ndev);' in func(ibdev, 'tbv_ibdev_attach_netdev') and \
+    'WRITE_ONCE(dev->netdev, NULL);' in func(ibdev, 'tbv_ibdev_detach_netdev'), \
+    "ibdev.c: a device's netdev is written for the receive path's lockless read"
+
 # A QP created on a kept device: create_qp lets it be unbound, modify_qp
 # binds it at INIT->RTR by destination or refuses RTS without a rail.
 create = ibdev[ibdev.index('\nstatic int tbv_create_qp(struct ib_qp *qp,'):]
@@ -316,6 +351,9 @@ body = funcs(ibdev, (
     # A QP created on a kept device, bound at RTR.
     'tbv_qp_creates_unbound_locked', 'tbv_qp_rtr_needs_dest',
     'tbv_qp_route_locked', 'tbv_qp_select_dest_rail_locked',
+    # Which device's GSI QP takes a received MAD, and the unlisting that
+    # hands them to the next.
+    'tbv_mad_ibdev_locked', 'tbv_ibdev_unlist_locked',
 ))
 
 shim = r'''
@@ -347,6 +385,8 @@ struct list_head { struct list_head *next, *prev; };
 SHIM void INIT_LIST_HEAD(struct list_head *h) { h->next = h->prev = h; }
 SHIM void list_add_tail(struct list_head *n, struct list_head *h)
 { n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n; }
+SHIM void list_del_init(struct list_head *n)
+{ n->prev->next = n->next; n->next->prev = n->prev; INIT_LIST_HEAD(n); }
 #define list_for_each_entry(pos, h, m) \
 	for (pos = container_of((h)->next, typeof(*pos), m); \
 	     &pos->m != (h); \
@@ -378,8 +418,10 @@ struct tb_xdomain { struct tb *tb; };
 struct tbv_state {
 	struct mutex lock;
 	struct mutex rail_register_lock;
+	struct mutex ibdev_netdev_lock;
 	struct list_head peers;
 	struct list_head ibdevs;
+	struct list_head mad_ibdevs;
 	u8 native_host_id[16];
 	bool register_enabled;
 };
@@ -432,6 +474,7 @@ struct tbv_ibdev {
 	struct tbv_qp *gsi_qp;
 	struct tbv_rail *rail;
 	struct list_head node;
+	struct list_head mad_node;
 	struct device *nhi;
 	u32 lane;
 	bool xdomain;
@@ -456,6 +499,9 @@ SHIM void tbv_ibdev_port_event(struct tbv_ibdev *dev, enum ib_event_type type)
 }
 static bool dmabuf;
 static bool device_keep = true;
+/* The roce_netdev parameter: NULL when none is named. */
+static const char *netdev_name;
+SHIM const char *tbv_ibdev_netdev_name(void) { return netdev_name; }
 static int rcu_syncs, timeouts_now, errors;
 SHIM bool tbv_dmabuf_verbs_enabled(void) { return dmabuf; }
 SHIM bool tbv_dmabuf_rail_ready(struct tbv_rail *r) { (void)r; return true; }
@@ -557,6 +603,7 @@ static void add_dev(int i, struct tbv_rail *rail, int domain, const char *name)
 				      .netdev = &state };
 	snprintf(devs[i].name, sizeof(devs[i].name), "%s", name);
 	list_add_tail(&devs[i].node, &state.ibdevs);
+	list_add_tail(&devs[i].mad_node, &state.mad_ibdevs);
 	rail->ibdev = &devs[i];
 }
 
@@ -576,7 +623,9 @@ static void setup(void)
 	memset(state.native_host_id, 5, 16);
 	INIT_LIST_HEAD(&state.peers);
 	INIT_LIST_HEAD(&state.ibdevs);
+	INIT_LIST_HEAD(&state.mad_ibdevs);
 	state.register_enabled = true;
+	netdev_name = "tbvnet";
 	add_peer(0, 0, 0xb);
 	add_peer(1, 1, 0xb);
 	add_dev(0, &rails[0], 0, "usb4_rdma0");
@@ -1062,6 +1111,130 @@ static void test_kept_mads(void)
 	assert(devs[1].netdev == netdev);
 }
 
+/*
+ * Which device's GSI QP takes a MAD that came in on @rail
+ * (tbv_mad_ibdev_locked(), as tbv_path_get_gsi_qp() asks it).
+ */
+static struct tbv_ibdev *mad_dev(struct tbv_rail *rail)
+{
+	struct tbv_ibdev *dev;
+
+	mutex_lock(&state.lock);
+	dev = tbv_mad_ibdev_locked(&state, rail);
+	mutex_unlock(&state.lock);
+	return dev;
+}
+
+/* As setup(), with device 0's GSI QP too, on its own rail. */
+static struct tbv_qp gsi0;
+
+static void setup_mads(void)
+{
+	setup();
+	gsi0 = (struct tbv_qp){ .base = { .device = &devs[0].base, .qp_num = 1 },
+				.owner = &state, .rail = &rails[0], .type = IB_QPT_GSI,
+				.state = IB_QPS_RTS };
+	refcount_inc(&rails[0].refcnt);
+	devs[0].gsi_qp = &gsi0;
+}
+
+static void unlist(int d)
+{
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_unlist_locked(&state, &devs[d]);
+	mutex_unlock(&state.rail_register_lock);
+	assert(!state.lock.held && !state.ibdev_netdev_lock.held);
+}
+
+static void test_mad_device(void)
+{
+	/*
+	 * Device 0 (link A) registered first, so rdma_cm binds addresses
+	 * there: MADs from either link go to it, not to the device of the
+	 * link they came on.
+	 */
+	setup_mads();
+	assert(mad_dev(&rails[0]) == &devs[0]);
+	assert(mad_dev(&rails[1]) == &devs[0]);
+
+	/*
+	 * The finding: device 0 kept without a link, link B up. Its GSI QP
+	 * has no rail, and still takes the MADs that come on link B.
+	 */
+	setup_mads();
+	rails[0].removing = true;
+	{
+		bool counted = true;
+
+		assert(tbv_ibdev_keep_locked(&state, &devs[0], &rails[0], &counted));
+		assert(!counted);
+		tbv_rail_release_binding(&rails[0], counted);
+	}
+	assert(!devs[0].rail && !rails[0].ibdev && !gsi0.rail);
+	assert(mad_dev(&rails[1]) == &devs[0]);
+	/* Link A back on device 0: no change. */
+	add_peer(2, 0, 0xb);
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_adopt_locked(&state, &devs[0], &rails[2]);
+	mutex_unlock(&state.rail_register_lock);
+	assert(mad_dev(&rails[1]) == &devs[0] && mad_dev(&rails[2]) == &devs[0]);
+
+	/*
+	 * Device 0 unregistered (NHI unbind, unload): unlisted before
+	 * ib_unregister_device(), device 1 takes MADs from then, from
+	 * either link; registered again, it is last and does not take over.
+	 */
+	setup_mads();
+	unlist(0);
+	assert(devs[0].dying && !rails[0].ibdev);
+	assert(mad_dev(&rails[1]) == &devs[1] && mad_dev(&rails[0]) == &devs[1]);
+	devs[0].dying = false;
+	list_add_tail(&devs[0].mad_node, &state.mad_ibdevs);
+	rails[0].ibdev = &devs[0];
+	assert(mad_dev(&rails[0]) == &devs[1]);
+	/* Both gone: no device, and the rail has none. */
+	unlist(1);
+	unlist(0);
+	assert(!mad_dev(&rails[0]) && !mad_dev(&rails[1]));
+
+	/* Registration order decides, not the rail: device 1 first. */
+	setup_mads();
+	INIT_LIST_HEAD(&state.mad_ibdevs);
+	list_add_tail(&devs[1].mad_node, &state.mad_ibdevs);
+	list_add_tail(&devs[0].mad_node, &state.mad_ibdevs);
+	assert(mad_dev(&rails[0]) == &devs[1] && mad_dev(&rails[1]) == &devs[1]);
+
+	/* Device 0 has no GSI QP: device 1. */
+	setup_mads();
+	devs[0].gsi_qp = NULL;
+	assert(mad_dev(&rails[0]) == &devs[1]);
+
+	/*
+	 * Device 0 left the RoCE netdev (unregistered or renamed): it has no
+	 * GIDs, rdma_cm binds no address to it, device 1.
+	 */
+	setup_mads();
+	devs[0].netdev = NULL;
+	assert(mad_dev(&rails[0]) == &devs[1] && mad_dev(&rails[1]) == &devs[1]);
+	/* Neither on it: each rail's own device, as before. */
+	devs[1].netdev = NULL;
+	assert(mad_dev(&rails[0]) == &devs[0] && mad_dev(&rails[1]) == &devs[1]);
+	/* No roce_netdev named, so none has one: the first. */
+	netdev_name = NULL;
+	assert(mad_dev(&rails[1]) == &devs[0]);
+
+	/*
+	 * A software loopback rail: its own device, both ends on this
+	 * host; and a loopback device takes no other rail's MADs.
+	 */
+	setup_mads();
+	peers[1].xd = NULL;
+	assert(mad_dev(&rails[1]) == &devs[1]);
+	setup_mads();
+	devs[0].xdomain = false;
+	assert(mad_dev(&rails[1]) == &devs[1] && mad_dev(&rails[0]) == &devs[1]);
+}
+
 static void test_port_events(void)
 {
 	/* Finding 3. Keep, then adopt, each reporting in turn. */
@@ -1456,12 +1629,13 @@ int main(void)
 	test_unbound_paths();
 	test_post_while_waiting();
 	test_kept_mads();
+	test_mad_device();
 	test_port_events();
 	test_shutdown();
 	test_create_on_kept();
 	test_bind_at_rtr();
 	test_routed_at_rtr();
-	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a kept device is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
+	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a kept device is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
 	return 0;
 }
 '''
