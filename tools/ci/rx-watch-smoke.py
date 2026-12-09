@@ -560,6 +560,17 @@ int main(void)
 		assert(rx(i) == 1);
 	assert(rx(11 + TBV_RX_SEQ_LOST_BITS) == 1 && p.data_rx_seq_restart == 1);
 	assert(!p.data_rx_reordered);
+	/*
+	 * The record wraps with the 15-bit sequence: 0x7fff, lost, comes
+	 * 602 numbers late, after 0..600 were taken in order. A record size
+	 * that does not divide 0x8000 (768) or is smaller than the window
+	 * (512) has let one of those clear its slot.
+	 */
+	reset();
+	assert(rx(0x7ffe) == 1 && rx(0) == 2 && p.data_rx_lost == 1);
+	for (i = 1; i <= 600; i++)
+		assert(rx(i) == 1);
+	assert(rx(0x7fff) == 0 && p.data_rx_reordered == 1 && !p.data_rx_seq_restart);
 
 	/*
 	 * Lost at the tail of a burst: the answer to the credit request
@@ -598,9 +609,10 @@ int main(void)
 			assert(tbv_path_rx_take_credits(&p, b) == 1);
 	}
 	assert(!p.data_rx_reordered && !p.data_rx_lost && !p.data_rx_unstamped);
+	assert(!p.data_rx_seq_restart && !p.rx_data_seq_valid);
 	rail.peer = &peer;
 
-	puts("RX watch: index alias with frames taken does not act; a frozen ring is re-armed and its own work queued, never polled; RX sequence: reordered frames return no credit twice and are not lost, gaps are, across the 15-bit wrap");
+	puts("RX watch: index alias with frames taken does not act; a frozen ring is re-armed and its own work queued, never polled; late work is not re-armed; TX stale at 2.75-3 s; RX sequence: only frames counted lost are reordered, return no credit twice and leave data_rx_lost alone, anything else behind restarts, gaps are loss, across the 15-bit wrap");
 	return 0;
 }
 '''
