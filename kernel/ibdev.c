@@ -2261,9 +2261,9 @@ static bool tbv_qp_can_unpost_locked(struct tbv_qp *tqp,
 
 /*
  * What becomes of a send whose first post failed with nothing of it sent
- * (tbv_qp_unpost_send()). @can_unpost: it can leave without a trace
- * (tbv_qp_can_unpost_locked()). @waits: it found no path and its QP waits
- * unbound for a link to its host (tbv_qp_waits_for_link_locked()).
+ * (tbv_qp_unpost_send()); @can_unpost: it can leave without a trace
+ * (tbv_qp_can_unpost_locked()); @waits: it found no path and its QP waits
+ * unbound for a link to its host (tbv_qp_waits_for_link_locked());
  * @resends: its ACK timer would send it again (retryable, QP running, an
  * ACK timeout).
  *
@@ -2295,8 +2295,8 @@ static enum tbv_unpost tbv_unpost_send_decide(bool can_unpost, bool waits,
  * goes back undispatched for the requester timeout to send again, instead
  * of failing: one @retried already (its first dispatch went out), as
  * before; or a first one whose QP @waits for a link and @resends (an ACK
- * timeout, running: tbv_qp_resends_after_reset_locked()), as a send is
- * kept posted (tbv_unpost_send_decide()). @waits is only set for a
+ * timeout, running: tbv_qp_resends_after_reset_locked()); a send is kept
+ * posted the same way (tbv_unpost_send_decide()); @waits is only set for a
  * dispatch that found no path. Without a timeout nothing would dispatch
  * it again: its post fails, as on any QP.
  */
@@ -2311,7 +2311,7 @@ static bool tbv_read_requeue_decide(bool retried, bool waits, bool resends)
  * its QP waits for a link (@waits) and has an ACK timer. If not, it stays
  * posted, as a send lost on the way: its ACK timer sends it again within
  * the retry count; with no ACK timer, the caller fails it
- * (tbv_unpost_send_decide()). A send a flush already took has its WC from
+ * (tbv_unpost_send_decide()); a send a flush already took has its WC from
  * the flush.
  */
 static enum tbv_unpost tbv_qp_unpost_send(struct tbv_qp *tqp,
@@ -3854,10 +3854,11 @@ static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *tqp)
 }
 
 /*
- * tbv_qp_waits_for_link_locked() for a post that found no path, holding no
- * lock. The answer may be stale by the time the post acts on it: a QP
- * bound meanwhile sends a kept send on its next timeout, and one in ERR
- * meanwhile is not kept (tbv_qp_unpost_send() checks the state again).
+ * tbv_qp_waits_for_link_locked(), for a post that found no path; it holds
+ * no lock. The answer may be stale by the time the post acts on it: a QP
+ * bound meanwhile sends a kept send on its next timeout; one in ERR
+ * meanwhile is not kept, as tbv_qp_unpost_send() checks the state again;
+ * neither loses the send.
  */
 static bool tbv_qp_waits_for_link(struct tbv_qp *tqp)
 {
@@ -13277,12 +13278,12 @@ static void tbv_ibdev_unlist_locked(struct tbv_state *state,
 
 /*
  * Puts @dev, just registered, on state->ibdevs, where the netdev notifier
- * finds it (tbv_ibdev_detach_matching_netdev()). The notifier walks the
+ * finds it (tbv_ibdev_detach_matching_netdev()); the notifier walks the
  * list under ibdev_netdev_lock, not rail_register_lock, which is held
  * across ib_register_device() and its RTNL. So a NETDEV_UNREGISTER or
  * NETDEV_CHANGENAME of the netdev @dev attached in
- * tbv_ibdev_register_one() may have run before @dev was listed, and missed
- * it. By then the netdev is out of the name hash (unlist_netdevice() comes
+ * tbv_ibdev_register_one() may have run before @dev was listed; it missed
+ * @dev. By then the netdev is out of the name hash (unlist_netdevice() comes
  * before the notifiers), or under another name: when the expected name no
  * longer finds the netdev @dev holds, it is detached here, as the notifier
  * would have. One that runs later finds @dev listed.
@@ -13374,7 +13375,7 @@ static struct tbv_ibdev *tbv_ibdev_find_kept_locked(struct tbv_state *state,
  * @rail, which carried @dev, goes away, and @dev is kept: no rail for it
  * now, and its GSI QP, bound to its rail alone, loses the binding (its
  * MADs go by destination over another link to their host meanwhile,
- * tbv_select_gsi_path_locked(), and find no path without one). Its other
+ * tbv_select_gsi_path_locked(); they find no path without one). Its other
  * QPs move to
  * another link or wait (tbv_ibdev_release_rail_qps(), next in the
  * removal). GSI QPs exist only without DMA-BUF verbs, whose posts are the
