@@ -8314,6 +8314,15 @@ static int tbv_post_recv(struct ib_qp *qp, const struct ib_recv_wr *wr,
 	return ret;
 }
 
+/* Why tbv_qp_pop_recv() took a receive WQE or not. */
+enum tbv_recv_pop {
+	TBV_RECV_POPPED,
+	/* None posted: the sender is told RNR and tries again. */
+	TBV_RECV_EMPTY,
+	/* The QP is in ERR or closing: the frame is dropped, unanswered. */
+	TBV_RECV_QP_ERROR,
+};
+
 /*
  * Takes the receive WQE at the head of the queue for a message RX starts
  * to take in. None once the QP is in ERR or closing: an RX handler that
@@ -8321,22 +8330,26 @@ static int tbv_post_recv(struct ib_qp *qp, const struct ib_recv_wr *wr,
  * QP went to ERR may get here after the flush. A WQE it took then would
  * be left out of the flush, which fails only what RX held when it ran,
  * and never get a WC; and one posted in ERR, ib_drain_rq()'s marker,
- * would never complete. The caller answers RNR as for an empty queue;
- * what the peer sends again finds the QP in ERR and is dropped. The state
- * is set and checked under tqp->lock, so a WQE taken here was taken
- * before the QP went to ERR, by a handler holding rx_lock; the flush
- * takes rx_lock before it flushes the queue, so the handler has completed
- * that WQE, or the flush fails it as the active receive, ahead of the
- * WQEs still queued.
+ * would never complete. The caller drops the frame then, as the endpoint
+ * check does (tbv_rx_answer_rnr()). The state is set and checked under
+ * tqp->lock, so a WQE taken here was taken before the QP went to ERR, by
+ * a handler holding rx_lock; the flush takes rx_lock before it flushes
+ * the queue, so the handler has completed that WQE, or the flush fails it
+ * as the active receive, ahead of the WQEs still queued.
  */
-static bool tbv_qp_pop_recv(struct tbv_qp *tqp, struct tbv_recv_wqe *wqe)
+static enum tbv_recv_pop tbv_qp_pop_recv(struct tbv_qp *tqp,
+					 struct tbv_recv_wqe *wqe)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	if (!tqp->recv_count || tqp->closing || tqp->state == IB_QPS_ERR) {
+	if (tqp->closing || tqp->state == IB_QPS_ERR) {
 		spin_unlock_irqrestore(&tqp->lock, flags);
-		return false;
+		return TBV_RECV_QP_ERROR;
+	}
+	if (!tqp->recv_count) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return TBV_RECV_EMPTY;
 	}
 
 	*wqe = tqp->recvq[tqp->recv_head];
@@ -8349,6 +8362,26 @@ static bool tbv_qp_pop_recv(struct tbv_qp *tqp, struct tbv_recv_wqe *wqe)
 		tqp->recv_credits_advertised--;
 	atomic_dec(&tqp->owner->verbs_recv_wqes);
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	return TBV_RECV_POPPED;
+}
+
+/*
+ * A message RX could not start for want of a receive WQE (@pop, from
+ * tbv_qp_pop_recv()): whether the caller answers RNR and marks the QP's
+ * RNR state, as for an empty queue the peer fills by posting. A QP in ERR
+ * or closing drops the frame unanswered, counted as the endpoint check
+ * counts one for a QP already in ERR: it advertises no receive credit
+ * again, so a sender with rnr_retry 7 (nvme-rdma, iSER), which waits for
+ * one with no timer, would stall for good behind an RNR; unanswered, its
+ * own retry timer fails the send, as a silent responder in ERR does on IB.
+ */
+static bool tbv_rx_answer_rnr(struct tbv_state *state, enum tbv_recv_pop pop)
+{
+	if (pop == TBV_RECV_QP_ERROR) {
+		atomic64_inc(&state->data_rx_qp_error);
+		return false;
+	}
+	atomic64_inc(&state->data_rx_rnr);
 	return true;
 }
 
@@ -9316,6 +9349,7 @@ static bool tbv_rx_deliver_reorder_msg_locked(struct tbv_state *state,
 					      struct tbv_cq, base);
 	struct tbv_recv_wqe wqe;
 	struct ib_wc wc = {};
+	enum tbv_recv_pop pop;
 	u32 delivered = 0;
 	int ack_status = 0;
 	int status;
@@ -9324,11 +9358,14 @@ static bool tbv_rx_deliver_reorder_msg_locked(struct tbv_state *state,
 
 	lockdep_assert_held(&tqp->rx_lock);
 
-	if (!tbv_qp_pop_recv(tqp, &wqe)) {
-		atomic64_inc(&state->data_rx_rnr);
-		tbv_send_ack_on_path(tqp, rx_path, msg->src_qp,
-				     tqp->base.qp_num, msg->psn,
-				     TBV_NATIVE_SEND_ACK_RNR, congested);
+	/* In ERR the message stays held, for the flush or a reset to free. */
+	pop = tbv_qp_pop_recv(tqp, &wqe);
+	if (pop != TBV_RECV_POPPED) {
+		if (tbv_rx_answer_rnr(state, pop))
+			tbv_send_ack_on_path(tqp, rx_path, msg->src_qp,
+					     tqp->base.qp_num, msg->psn,
+					     TBV_NATIVE_SEND_ACK_RNR,
+					     congested);
 		return false;
 	}
 
@@ -9387,6 +9424,7 @@ static bool tbv_rx_deliver_reorder_write_locked(struct tbv_state *state,
 
 	struct ib_wc wc = {};
 	enum ib_wc_status status = IB_WC_SUCCESS;
+	enum tbv_recv_pop pop;
 	int ack_status = TBV_NATIVE_SEND_ACK_OK;
 	bool congested = msg->congested;
 	bool cq_error = false;
@@ -9394,11 +9432,14 @@ static bool tbv_rx_deliver_reorder_write_locked(struct tbv_state *state,
 
 	lockdep_assert_held(&tqp->rx_lock);
 
-	if (msg->with_imm && !tbv_qp_pop_recv(tqp, &tqp->rx_write.imm_wqe)) {
-		atomic64_inc(&state->data_rx_rnr);
-		tbv_send_ack_on_path(tqp, rx_path, msg->src_qp,
-				     tqp->base.qp_num, msg->psn,
-				     TBV_NATIVE_SEND_ACK_RNR, congested);
+	pop = msg->with_imm ? tbv_qp_pop_recv(tqp, &tqp->rx_write.imm_wqe) :
+			      TBV_RECV_POPPED;
+	if (pop != TBV_RECV_POPPED) {
+		if (tbv_rx_answer_rnr(state, pop))
+			tbv_send_ack_on_path(tqp, rx_path, msg->src_qp,
+					     tqp->base.qp_num, msg->psn,
+					     TBV_NATIVE_SEND_ACK_RNR,
+					     congested);
 		return false;
 	}
 
@@ -9497,9 +9538,11 @@ static bool tbv_rx_deliver_block_write_locked(struct tbv_state *state,
 						      struct tbv_cq, base);
 		struct tbv_recv_wqe wqe;
 		struct ib_wc wc = {};
+		enum tbv_recv_pop pop = tbv_qp_pop_recv(tqp, &wqe);
 
-		if (!tbv_qp_pop_recv(tqp, &wqe)) {
-			atomic64_inc(&state->data_rx_rnr);
+		if (pop != TBV_RECV_POPPED) {
+			if (!tbv_rx_answer_rnr(state, pop))
+				return false;
 			msg->retry_frags = 0;
 			tbv_send_ack_on_path(tqp, rx_path, src_qp,
 					     tqp->base.qp_num, psn,
@@ -10021,6 +10064,7 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	struct tbv_rx_message *msg = &tqp->rx_msg;
 	u32 total_len = hdr->imm_data;
 	u32 psn = hdr->psn & TBV_PSN_MASK;
+	enum tbv_recv_pop pop;
 	u64 frag_end64;
 	u32 offset;
 	u32 copy_offset;
@@ -10112,16 +10156,19 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 			if (congested)
 				msg->congested = true;
 		} else {
-			if (!tbv_qp_pop_recv(tqp, &msg->wqe)) {
-				atomic64_inc(&state->data_rx_rnr);
-				tbv_rx_mark_rnr_locked(tqp, hdr->src_qp, psn,
-						       hdr->remote_addr,
-						       hdr->frag_offset);
-				tbv_send_ack_on_path(tqp, rx_path,
-						     hdr->src_qp,
-						     hdr->dest_qp, psn,
-						     TBV_NATIVE_SEND_ACK_RNR,
-						     congested);
+			pop = tbv_qp_pop_recv(tqp, &msg->wqe);
+			if (pop != TBV_RECV_POPPED) {
+				if (tbv_rx_answer_rnr(state, pop)) {
+					tbv_rx_mark_rnr_locked(tqp, hdr->src_qp,
+							       psn,
+							       hdr->remote_addr,
+							       hdr->frag_offset);
+					tbv_send_ack_on_path(tqp, rx_path,
+							     hdr->src_qp,
+							     hdr->dest_qp, psn,
+							     TBV_NATIVE_SEND_ACK_RNR,
+							     congested);
+				}
 				mutex_unlock(&tqp->rx_lock);
 				return;
 			}
@@ -10243,15 +10290,17 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 					      "idle nonzero offset", true);
 			return;
 		}
-		if (!tbv_qp_pop_recv(tqp, &msg->wqe)) {
-			atomic64_inc(&state->data_rx_rnr);
-			tbv_rx_mark_rnr_locked(tqp, hdr->src_qp, psn,
-					       hdr->remote_addr,
-					       hdr->frag_offset);
-			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
-					     hdr->dest_qp, psn,
-					     TBV_NATIVE_SEND_ACK_RNR,
-					     congested);
+		pop = tbv_qp_pop_recv(tqp, &msg->wqe);
+		if (pop != TBV_RECV_POPPED) {
+			if (tbv_rx_answer_rnr(state, pop)) {
+				tbv_rx_mark_rnr_locked(tqp, hdr->src_qp, psn,
+						       hdr->remote_addr,
+						       hdr->frag_offset);
+				tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
+						     hdr->dest_qp, psn,
+						     TBV_NATIVE_SEND_ACK_RNR,
+						     congested);
+			}
 			mutex_unlock(&tqp->rx_lock);
 			return;
 		}
@@ -10543,6 +10592,7 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	struct tbv_rx_write *wrx = &tqp->rx_write;
 	const void *copy_payload = payload;
 	struct tbv_mr *mr;
+	enum tbv_recv_pop pop;
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
 	bool congested = !!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED);
@@ -10699,15 +10749,18 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 					     congested);
 			return;
 		}
-		if (with_imm && !tbv_qp_pop_recv(tqp, &wrx->imm_wqe)) {
-			atomic64_inc(&state->data_rx_rnr);
-			tbv_rx_mark_rnr_locked(tqp, hdr->src_qp, psn,
-					       hdr->remote_addr,
-					       hdr->frag_offset);
-			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
-					     hdr->dest_qp, psn,
-					     TBV_NATIVE_SEND_ACK_RNR,
-					     congested);
+		pop = with_imm ? tbv_qp_pop_recv(tqp, &wrx->imm_wqe) :
+				 TBV_RECV_POPPED;
+		if (pop != TBV_RECV_POPPED) {
+			if (tbv_rx_answer_rnr(state, pop)) {
+				tbv_rx_mark_rnr_locked(tqp, hdr->src_qp, psn,
+						       hdr->remote_addr,
+						       hdr->frag_offset);
+				tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
+						     hdr->dest_qp, psn,
+						     TBV_NATIVE_SEND_ACK_RNR,
+						     congested);
+			}
 			mutex_unlock(&tqp->rx_lock);
 			return;
 		}
@@ -11293,7 +11346,7 @@ static void tbv_rx_handle_mad(struct tbv_state *state, struct tbv_path *rx_path,
 		return;
 	}
 
-	if (!tbv_qp_pop_recv(tqp, &wqe)) {
+	if (tbv_qp_pop_recv(tqp, &wqe) != TBV_RECV_POPPED) {
 		atomic64_inc(&state->data_rx_no_recv);
 		tbv_qp_put(tqp);
 		return;
@@ -11844,6 +11897,7 @@ int tbv_ibdev_dmabuf_begin(struct tbv_state *state, struct tbv_rail *rail,
 	bool is_write = hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE ||
 			hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
 	bool needs_recv = !is_write || hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM;
+	enum tbv_recv_pop pop;
 	u64 end, mr_end;
 	int old_status;
 	int ret = -EACCES;
@@ -11887,8 +11941,11 @@ int tbv_ibdev_dmabuf_begin(struct tbv_state *state, struct tbv_rail *rail,
 			goto fail;
 	}
 	if (needs_recv) {
-		if (!tbv_qp_pop_recv(tqp, &ctx->wqe)) {
-			ret = TBV_DMABUF_RNR;
+		/* In ERR the frame is refused unanswered, as above. */
+		pop = tbv_qp_pop_recv(tqp, &ctx->wqe);
+		if (pop != TBV_RECV_POPPED) {
+			if (pop == TBV_RECV_EMPTY)
+				ret = TBV_DMABUF_RNR;
 			goto fail;
 		}
 		ctx->has_recv = true;

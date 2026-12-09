@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Run the production receive queue paths of a QP that goes to ERR."""
-from smoke_support import ROOT, functions, run_c
+from smoke_support import ROOT, declaration, functions, run_c
 
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
-body = functions(ibdev, ('tbv_qp_reset_gen', 'tbv_wc_set_recv_wr',
-                         'tbv_recv_wqe_set_wr', 'tbv_qp_pop_recv',
-                         'tbv_rx_fail_active_send', 'tbv_qp_flush_recv_wqes',
-                         'tbv_qp_flush_recv_half', 'tbv_qp_flush_error',
-                         'tbv_qp_recv_flush_work', 'tbv_qp_queue_recv_flush',
-                         'tbv_post_recv_impl'))
+body = declaration(ibdev, r"^enum tbv_recv_pop \{[\s\S]*?^\};") + "\n" + \
+    functions(ibdev, ('tbv_qp_reset_gen', 'tbv_wc_set_recv_wr',
+                      'tbv_recv_wqe_set_wr', 'tbv_qp_pop_recv',
+                      'tbv_rx_fail_active_send', 'tbv_qp_flush_recv_wqes',
+                      'tbv_qp_flush_recv_half', 'tbv_qp_flush_error',
+                      'tbv_qp_recv_flush_work', 'tbv_qp_queue_recv_flush',
+                      'tbv_post_recv_impl'))
 shim = r'''
 #include <assert.h>
 #include <errno.h>
@@ -207,10 +208,10 @@ static void test_pop_after_err(void)
 	post_recv(2);
 	post_recv(3);
 	mutex_lock(&qp.rx_lock);
-	assert(tbv_qp_pop_recv(&qp, &qp.rx_msg.wqe));
+	assert(tbv_qp_pop_recv(&qp, &qp.rx_msg.wqe) == TBV_RECV_POPPED);
 	qp.rx_msg.active = true;
 	qp.state = IB_QPS_ERR;
-	assert(!tbv_qp_pop_recv(&qp, &wqe));
+	assert(tbv_qp_pop_recv(&qp, &wqe) == TBV_RECV_QP_ERROR);
 	assert(qp.recv_count == 2 && state.verbs_recv_wqes.counter == 2);
 	mutex_unlock(&qp.rx_lock);
 	tbv_qp_flush_error(&qp, tbv_qp_reset_gen(&qp));
@@ -234,7 +235,7 @@ static void test_marker_not_taken(void)
 	assert(rcq.count == 0);
 	post_recv(99);
 	mutex_lock(&qp.rx_lock);
-	assert(!tbv_qp_pop_recv(&qp, &wqe));
+	assert(tbv_qp_pop_recv(&qp, &wqe) == TBV_RECV_QP_ERROR);
 	mutex_unlock(&qp.rx_lock);
 	assert(qp.recv_count == 1);
 	tbv_qp_flush_error(&qp, tbv_qp_reset_gen(&qp));
@@ -249,12 +250,14 @@ static void test_states(void)
 	setup();
 	post_recv(5);
 	post_recv(6);
-	assert(tbv_qp_pop_recv(&qp, &wqe) && wqe.wr_id == 5);
+	assert(tbv_qp_pop_recv(&qp, &wqe) == TBV_RECV_POPPED &&
+	       wqe.wr_id == 5);
 	assert(qp.recv_count == 1 && qp.recv_popped == 1);
 	qp.closing = true;
-	assert(!tbv_qp_pop_recv(&qp, &wqe) && qp.recv_count == 1);
+	assert(tbv_qp_pop_recv(&qp, &wqe) == TBV_RECV_QP_ERROR &&
+	       qp.recv_count == 1);
 	setup();
-	assert(!tbv_qp_pop_recv(&qp, &wqe));
+	assert(tbv_qp_pop_recv(&qp, &wqe) == TBV_RECV_EMPTY);
 }
 
 /* ib_post_recv() of one WR, from a context that may not sleep. */
@@ -295,7 +298,7 @@ static void test_post_in_err_order(void)
 	assert(!post_recv_verbs(2, false));
 	assert(qp.advertised == 2 && qp.reorder_drains == 2);
 	mutex_lock(&qp.rx_lock);
-	assert(tbv_qp_pop_recv(&qp, &qp.rx_msg.wqe));
+	assert(tbv_qp_pop_recv(&qp, &qp.rx_msg.wqe) == TBV_RECV_POPPED);
 	qp.rx_msg.active = true;
 	mutex_unlock(&qp.rx_lock);
 	qp.state = IB_QPS_ERR;
