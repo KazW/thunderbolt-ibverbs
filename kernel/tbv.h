@@ -691,6 +691,13 @@ struct tbv_state {
 	 */
 	struct notifier_block ibdev_nhi_nb;
 	bool ibdev_nhi_nb_registered;
+	/*
+	 * Reboot notifier: at restart, halt, power off and kexec, ib_devices
+	 * are no longer kept without a link, and the kept ones are
+	 * unregistered (ibdev.c). From tbv_ibdev_start() to tbv_ibdev_stop().
+	 */
+	struct notifier_block ibdev_reboot_nb;
+	bool ibdev_reboot_nb_registered;
 	/* Rail removals handed to teardown_work, still waiting for refs. */
 	atomic_t deferred_rail_teardowns;
 };

@@ -17,6 +17,7 @@
 #include <linux/netdevice.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
+#include <linux/reboot.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
@@ -13375,6 +13376,57 @@ static void tbv_ibdev_adopt_locked(struct tbv_state *state,
 }
 
 /*
+ * The next device kept without a link to unregister: one of NHI @nhi, whose
+ * devices are all marked going away (nhi_gone) so none is kept when its
+ * link goes; or, with @nhi NULL, one of any NHI (the system is going down,
+ * and register_enabled, cleared, keeps no other).
+ */
+static struct tbv_ibdev *tbv_ibdev_next_kept_locked(struct tbv_state *state,
+						     const struct device *nhi)
+{
+	struct tbv_ibdev *dev = NULL;
+	struct tbv_ibdev *pos;
+
+	lockdep_assert_held(&state->rail_register_lock);
+
+	list_for_each_entry(pos, &state->ibdevs, node) {
+		if (nhi && pos->nhi != nhi)
+			continue;
+		if (nhi && !pos->nhi_gone)
+			pr_info("ib_device %s: its NHI %s is going away\n",
+				pos->name, dev_name(nhi));
+		if (nhi)
+			pos->nhi_gone = true;
+		if (!pos->rail && !dev)
+			dev = pos;
+	}
+	return dev;
+}
+
+/*
+ * Unregisters the devices kept without a link, of NHI @nhi or of every NHI
+ * (@nhi NULL), one at a time with no lock held, once each is unlisted.
+ */
+static void tbv_ibdev_unregister_kept(struct tbv_state *state,
+				      const struct device *nhi)
+{
+	struct tbv_ibdev *dev;
+
+	do {
+		mutex_lock(&state->rail_register_lock);
+		dev = tbv_ibdev_next_kept_locked(state, nhi);
+		if (dev)
+			tbv_ibdev_unlist_locked(state, dev);
+		mutex_unlock(&state->rail_register_lock);
+		if (dev) {
+			pr_info("unregistering ib_device %s, kept without a link, with %s\n",
+				dev->name, nhi ? "its NHI" : "the system");
+			tbv_ibdev_unregister(dev);
+		}
+	} while (dev);
+}
+
+/*
  * The driver of NHI @nhi is about to unbind (driver unbind, PCI removal,
  * thunderbolt unload): nhi_remove() removes the domain and its links next.
  * Every device of the NHI is marked so it is not kept when its link goes;
@@ -13383,31 +13435,50 @@ static void tbv_ibdev_adopt_locked(struct tbv_state *state,
 static void tbv_ibdev_nhi_unbinding(struct tbv_state *state,
 				    struct device *nhi)
 {
-	struct tbv_ibdev *dev;
-	struct tbv_ibdev *pos;
+	tbv_ibdev_unregister_kept(state, nhi);
+}
 
-	do {
-		dev = NULL;
-		mutex_lock(&state->rail_register_lock);
-		list_for_each_entry(pos, &state->ibdevs, node) {
-			if (pos->nhi != nhi)
-				continue;
-			if (!pos->nhi_gone)
-				pr_info("ib_device %s: its NHI %s is going away\n",
-					pos->name, dev_name(nhi));
-			pos->nhi_gone = true;
-			if (!pos->rail && !dev)
-				dev = pos;
-		}
-		if (dev)
-			tbv_ibdev_unlist_locked(state, dev);
-		mutex_unlock(&state->rail_register_lock);
-		if (dev) {
-			pr_info("unregistering ib_device %s, kept without a link, with its NHI\n",
-				dev->name);
-			tbv_ibdev_unregister(dev);
-		}
-	} while (dev);
+/*
+ * Whether a reboot notifier event ends keeping: every one does (restart,
+ * halt, power off, and kexec, which restarts through
+ * kernel_restart_prepare()). Clears register_enabled, so no device is kept
+ * or registered from now on (tbv_ibdev_keeps_locked()); returns whether
+ * it was set.
+ */
+static bool tbv_ibdev_reboot_locked(struct tbv_state *state)
+{
+	bool was = state->register_enabled;
+
+	lockdep_assert_held(&state->rail_register_lock);
+
+	state->register_enabled = false;
+	return was;
+}
+
+/*
+ * The system is going down. nhi_pci_shutdown() removes the domain directly,
+ * with no driver unbind for tbv_ibdev_nhi_event() to see, and the NHI of a
+ * device kept without a link has no link of ours left to shut down: without
+ * this, kept devices, and linked ones whose links go in the shutdown, would
+ * stay registered past the NHI's shutdown, and their ULPs would get no
+ * DEVICE_REMOVAL. Reboot notifiers run before device_shutdown(): keeping
+ * ends here, the devices kept now are unregistered, and the linked ones are
+ * unregistered with their links, as before keeping existed.
+ */
+static int tbv_ibdev_reboot_event(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct tbv_state *state =
+		container_of(nb, struct tbv_state, ibdev_reboot_nb);
+	bool was;
+
+	mutex_lock(&state->rail_register_lock);
+	was = tbv_ibdev_reboot_locked(state);
+	mutex_unlock(&state->rail_register_lock);
+	if (was)
+		pr_info("system going down: ib_devices are no longer kept without a link\n");
+	tbv_ibdev_unregister_kept(state, NULL);
+	return NOTIFY_DONE;
 }
 
 /*
@@ -13829,6 +13900,15 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 		state->ibdev_nhi_nb_registered = true;
 	else
 		pr_warn("cannot watch NHI driver unbinds; ib_devices go with their links\n");
+	/*
+	 * With no lock of ours held: the callback takes rail_register_lock
+	 * under the reboot notifier chain's rwsem.
+	 */
+	state->ibdev_reboot_nb.notifier_call = tbv_ibdev_reboot_event;
+	if (!register_reboot_notifier(&state->ibdev_reboot_nb))
+		state->ibdev_reboot_nb_registered = true;
+	else
+		pr_warn("cannot watch reboots; ib_devices kept without a link stay registered through shutdown\n");
 
 	state->verbs_registered = true;
 	mutex_lock(&state->rail_register_lock);
@@ -13934,6 +14014,10 @@ void tbv_ibdev_stop(struct tbv_state *state)
 	if (state->ibdev_nhi_nb_registered) {
 		bus_unregister_notifier(&pci_bus_type, &state->ibdev_nhi_nb);
 		state->ibdev_nhi_nb_registered = false;
+	}
+	if (state->ibdev_reboot_nb_registered) {
+		unregister_reboot_notifier(&state->ibdev_reboot_nb);
+		state->ibdev_reboot_nb_registered = false;
 	}
 	cancel_work_sync(&state->ibdev_unpark_work);
 
