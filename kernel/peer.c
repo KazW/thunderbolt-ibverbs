@@ -161,6 +161,8 @@ struct tbv_rail *tbv_peer_add_rail(struct tbv_peer *peer,
 	tbv_path_init(&rail->path, &path_cfg, rail);
 
 	mutex_lock(&peer->state->lock);
+	/* Before the rail can carry anything: whether its link is exclusive. */
+	tbv_route_rail_added_locked(peer->state, rail);
 	list_for_each_entry(pos, &peer->rails, node) {
 		int cmp = tbv_rail_key_cmp(key, &pos->key);
 

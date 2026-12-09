@@ -20,6 +20,38 @@
  * (destination node, source node, hop limit). Relays forward routed
  * frames to the next hop without terminating the QP, so PSNs, ACKs,
  * retransmits and RNR stay end to end.
+ *
+ * Exclusive links: a link set exclusive carries only traffic between the
+ * two hosts at its ends. Direct QPs between them stripe over it as over
+ * any link; nothing transits it. On its rails a host sends only its own
+ * advertisement (with TBV_NATIVE_ROUTE_F_EXCLUSIVE when this end set it),
+ * and from them it takes only the neighbour's own; a route learned from a
+ * neighbour reached only over exclusive links is advertised to nobody (as
+ * unreachable) and stays out of the FIB, and the FIB never lists an
+ * exclusive rail. So no host learns a transit route over one, and a QP to
+ * a host behind one finds no route at once. A neighbour that also has a
+ * normal link stays a transit hop over that link only. Either end setting
+ * it is enough: the other end learns it from the flag.
+ *
+ * A link is named by the PCI address of the local NHI (USB4 host
+ * interface) and the XDomain route of the remote host from that NHI's
+ * host router, in hex as in the thunderbolt device names
+ * (/sys/bus/thunderbolt/devices/<domain>-<route>): "0000:67:00.0/1" is
+ * the host on port 1 of the router of NHI 0000:67:00.0. Both stay the
+ * same across reboots and reloads while the cable stays in the same port,
+ * unlike the domain number (NHI probe order) or the peer and rail ids
+ * (bring-up order); every rail (lane) of the link shares the setting. Set
+ * them at load time with route_exclusive=<id>[,<id>...], and at runtime
+ * through debugfs route_exclusive ("add <ids>", "del <ids>", "set <ids>",
+ * "clear"; reading it lists each rail with its state). A change applies
+ * at once: the FIB is rebuilt, the neighbours are told, and routed QPs
+ * whose next hop is now behind an exclusive link move to ERR.
+ *
+ * Not done: a "soft" mode, where an exclusive link carries transit only
+ * when no other path exists, would advertise such routes with a metric
+ * penalty in tbv_route_build_advs_locked() instead of as unreachable, keep
+ * them in tbv_route_expire_locked(), and let the FIB and the relay check
+ * use an exclusive rail for a destination with no normal path.
  */
 
 #include <linux/atomic.h>
@@ -43,6 +75,7 @@ struct tbv_state;
 #define TBV_FIB_MAX_PATHS 16u
 #define TBV_ROUTE_MAX_FORCE 8u
 #define TBV_ROUTE_MAX_WITHDRAWN 16u
+#define TBV_ROUTE_MAX_EXCLUSIVE 16u
 
 /* What one neighbour host says about one host (state->lock). */
 struct tbv_route_entry {
@@ -88,6 +121,15 @@ struct tbv_route_withdrawn {
 	unsigned long until;
 };
 
+/* An exclusive link: NHI PCI address and XDomain route (see above). */
+struct tbv_route_excl_id {
+	u32 pci_domain;
+	u8 bus;
+	u8 slot;
+	u8 func;
+	u64 route;
+};
+
 struct tbv_route_state {
 	struct tbv_state *state;
 	u16 node_id;
@@ -97,6 +139,9 @@ struct tbv_route_state {
 	struct tbv_route_force force[TBV_ROUTE_MAX_FORCE];
 	u32 nforce;
 	struct tbv_route_withdrawn withdrawn[TBV_ROUTE_MAX_WITHDRAWN];
+	/* Exclusive links set here: state->lock. */
+	struct tbv_route_excl_id excl[TBV_ROUTE_MAX_EXCLUSIVE];
+	u32 nexcl;
 	/* Written under state->lock, read by relays under RCU. */
 	struct tbv_fib __rcu *fib;
 	struct delayed_work adv_work;
@@ -111,11 +156,13 @@ struct tbv_route_state {
 	atomic_t relay_inflight;
 	struct dentry *debugfs_routes;
 	struct dentry *debugfs_force;
+	struct dentry *debugfs_exclusive;
 	atomic64_t adv_tx;
 	atomic64_t adv_tx_error;
 	atomic64_t adv_rx;
 	atomic64_t adv_rx_bad;
 	atomic64_t adv_rx_dropped;
+	atomic64_t adv_rx_exclusive_filtered;
 	atomic64_t fib_changes;
 	atomic64_t node_collisions;
 	atomic64_t relay_rx;
@@ -152,10 +199,18 @@ void tbv_route_links_changed(struct tbv_state *state);
  */
 void tbv_route_rail_down(struct tbv_state *state, struct tbv_rail *rail);
 /*
- * Whether @rail may carry routed frames now: data-ready, MULTIHOP, and the
- * neighbour's ROUTE frames arrive on it. Caller holds state->lock.
+ * Whether @rail may carry routed frames now: data-ready, MULTIHOP, the
+ * neighbour's ROUTE frames arrive on it, and its link is not exclusive.
+ * Caller holds state->lock.
  */
 bool tbv_route_rail_heard_locked(const struct tbv_rail *rail);
+/* Whether any link to neighbour @host may carry routed frames now. */
+bool tbv_route_host_heard_locked(struct tbv_state *state, const u8 host[16]);
+/* Whether either end set @path's link exclusive; any context. */
+bool tbv_route_path_exclusive(const struct tbv_path *path);
+/* A new rail of @rail->peer: whether its link is set exclusive here. */
+void tbv_route_rail_added_locked(struct tbv_state *state,
+				 struct tbv_rail *rail);
 /* A ROUTE frame arrived on @path (RX completion context). */
 void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 		      const struct tbv_native_data_header *hdr,

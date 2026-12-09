@@ -212,8 +212,15 @@ struct tbv_path {
 	 * route_heard: jiffies of the last ROUTE frame received here (0:
 	 * none); routes use the rail only while it is recent, so a link that
 	 * carries traffic one way only is left out.
+	 * route_exclusive: this host keeps the link to traffic between the
+	 * two hosts at its ends (route.c, route_exclusive);
+	 * route_exclusive_remote: the neighbour's own ROUTE frames on this
+	 * rail say it does. Either keeps transit routes and routed frames
+	 * off the rail.
 	 */
 	bool multihop;
+	bool route_exclusive;
+	bool route_exclusive_remote;
 	unsigned long route_heard;
 	atomic_t relay_queued;
 	s64 relay_progress_mark;

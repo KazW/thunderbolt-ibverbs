@@ -3164,14 +3164,15 @@ static bool tbv_qp_prepare_dest(struct tbv_ibdev *dev,
 	return false;
 }
 
+/*
+ * Whether routed frames may go to @peer's host: over any link to it, as
+ * the QP's frames do (tbv_collect_qp_paths_locked()). @peer's own link may
+ * be exclusive while another link to the same host is not.
+ */
 static bool tbv_peer_multihop_locked(const struct tbv_peer *peer)
 {
-	const struct tbv_rail *rail;
-
-	list_for_each_entry(rail, &peer->rails, node)
-		if (tbv_route_rail_heard_locked(rail))
-			return true;
-	return false;
+	return peer->remote_host_known &&
+	       tbv_route_host_heard_locked(peer->state, peer->remote_host_id);
 }
 
 /*

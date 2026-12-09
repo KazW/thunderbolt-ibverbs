@@ -12,7 +12,7 @@
  * TBV_ROUTE_MAX_HOPS metric limit (counting to infinity stops there), a
  * hop limit in every routed frame, and hosts lost from the FIB are
  * advertised as unreachable for TBV_ROUTE_WITHDRAW_MS. A link going away
- * drops the routes learned over it at once.
+ * drops the routes learned over it at once. Exclusive links: see route.h.
  */
 
 #define pr_fmt(fmt) "thunderbolt_ibverbs: " fmt
@@ -21,6 +21,7 @@
 #include <linux/jhash.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/pci.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -41,9 +42,17 @@ module_param(route_node_id, ushort, 0444);
 MODULE_PARM_DESC(route_node_id,
 		 "Multi-hop node id of this host (1-65534); 0 derives one from the per-boot host id");
 
+static char *route_exclusive = "";
+module_param(route_exclusive, charp, 0444);
+MODULE_PARM_DESC(route_exclusive,
+		 "Links kept to traffic between the two hosts at their ends, comma-separated: <NHI PCI address>/<XDomain route, hex>, e.g. 0000:67:00.0/1 (default: none; debugfs route_exclusive changes them at runtime)");
+
 struct tbv_route_rx_item {
 	struct list_head node;
 	u8 from[16];
+	/* It came over an exclusive link; whether that changed with it. */
+	bool exclusive;
+	bool excl_changed;
 	struct tbv_native_route_adv adv;
 };
 
@@ -70,17 +79,33 @@ static bool tbv_route_rail_usable_locked(const struct tbv_rail *rail)
 	       READ_ONCE(rail->path.multihop);
 }
 
+bool tbv_route_path_exclusive(const struct tbv_path *path)
+{
+	return READ_ONCE(path->route_exclusive) ||
+	       READ_ONCE(path->route_exclusive_remote);
+}
+
 /*
  * Usable, and the neighbour's ROUTE frames arrive on it: traffic flows both
  * ways. The neighbour sends them on every usable rail, so each rail of a
  * link is heard on its own.
  */
-bool tbv_route_rail_heard_locked(const struct tbv_rail *rail)
+static bool tbv_route_rail_live_locked(const struct tbv_rail *rail)
 {
 	unsigned long heard = READ_ONCE(rail->path.route_heard);
 
 	return tbv_route_rail_usable_locked(rail) && heard &&
 	       time_before(jiffies, heard + msecs_to_jiffies(TBV_ROUTE_HOLD_MS));
+}
+
+/* Heard, and not exclusive: it may carry transit and routed frames. */
+bool tbv_route_rail_heard_locked(const struct tbv_rail *rail)
+{
+	if (!tbv_route_rail_live_locked(rail))
+		return false;
+	/* The flags tbv_route_rx_adv() set before route_heard. */
+	smp_rmb();
+	return !tbv_route_path_exclusive(&rail->path);
 }
 
 static bool tbv_route_peer_is_self_locked(const struct tbv_peer *peer)
@@ -98,10 +123,12 @@ static bool tbv_route_peer_to_locked(const struct tbv_peer *peer,
 
 /*
  * Bandwidth of the direct links to neighbour @host that can carry routed
- * frames, in Mb/s: link speed times lanes per cable, once per cable with a
- * usable rail (the rails of one cable share it). 0: none.
+ * frames (@transit), or of all its heard links, in Mb/s: link speed times
+ * lanes per cable, once per cable with such a rail (the rails of one cable
+ * share it). 0: none.
  */
-static u32 tbv_route_link_bw_locked(struct tbv_state *state, const u8 host[16])
+static u32 tbv_route_link_bw_locked(struct tbv_state *state, const u8 host[16],
+				    bool transit)
 {
 	struct tbv_peer *peer;
 	u64 bw = 0;
@@ -113,7 +140,8 @@ static u32 tbv_route_link_bw_locked(struct tbv_state *state, const u8 host[16])
 		if (!tbv_route_peer_to_locked(peer, host))
 			continue;
 		list_for_each_entry(rail, &peer->rails, node) {
-			if (!tbv_route_rail_heard_locked(rail))
+			if (transit ? !tbv_route_rail_heard_locked(rail) :
+				      !tbv_route_rail_live_locked(rail))
 				continue;
 			bw += (u64)max_t(u32, rail->link_speed, 1) * 1000 *
 			      tbv_route_link_lanes(rail->link_width);
@@ -121,6 +149,11 @@ static u32 tbv_route_link_bw_locked(struct tbv_state *state, const u8 host[16])
 		}
 	}
 	return min_t(u64, bw, U32_MAX - 1);
+}
+
+bool tbv_route_host_heard_locked(struct tbv_state *state, const u8 host[16])
+{
+	return tbv_route_link_bw_locked(state, host, true);
 }
 
 static void tbv_route_entry_del(struct tbv_route_entry *e)
@@ -363,10 +396,35 @@ static bool tbv_route_has_link_locked(struct tbv_state *state,
 }
 
 /*
- * Drops RIB entries that expired, or whose neighbour has no link left at
- * all. A link that is only silent for now (not heard, not ready, being
- * reset) keeps them until their hold time ends: the FIB leaves its rails
- * out meanwhile. Returns whether any went.
+ * Whether neighbour @host has a link that may carry transit: one not set
+ * exclusive at either end, and not being removed (it may be silent for
+ * now, as tbv_route_has_link_locked() allows). Routes through a neighbour
+ * with none are advertised to nobody and dropped. A "soft" exclusive mode
+ * (transit as a last resort) would start here; see route.h.
+ */
+static bool tbv_route_has_transit_link_locked(struct tbv_state *state,
+					      const u8 host[16])
+{
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+
+	list_for_each_entry(peer, &state->peers, node) {
+		if (!tbv_route_peer_to_locked(peer, host))
+			continue;
+		list_for_each_entry(rail, &peer->rails, node)
+			if (!rail->removing &&
+			    !tbv_route_path_exclusive(&rail->path))
+				return true;
+	}
+	return false;
+}
+
+/*
+ * Drops RIB entries that expired, whose neighbour has no link left at all,
+ * or that lead through a neighbour with no transit link (only exclusive
+ * ones): the neighbour's own entry stays. A link that is only silent for
+ * now (not heard, not ready, being reset) keeps them until their hold time
+ * ends: the FIB leaves its rails out meanwhile. Returns whether any went.
  */
 static bool tbv_route_expire_locked(struct tbv_route_state *rs)
 {
@@ -376,7 +434,9 @@ static bool tbv_route_expire_locked(struct tbv_route_state *rs)
 
 	list_for_each_entry_safe(e, tmp, &rs->rib, node) {
 		if (time_after(jiffies, e->expires) ||
-		    !tbv_route_has_link_locked(rs->state, e->via)) {
+		    !tbv_route_has_link_locked(rs->state, e->via) ||
+		    (memcmp(e->host, e->via, 16) &&
+		     !tbv_route_has_transit_link_locked(rs->state, e->via))) {
 			tbv_route_entry_del(e);
 			changed = true;
 		}
@@ -384,14 +444,21 @@ static bool tbv_route_expire_locked(struct tbv_route_state *rs)
 	return changed;
 }
 
-/* Applies one advertisement from neighbour @from. Returns whether the RIB changed. */
+/*
+ * Applies one advertisement from neighbour @from, which came over an
+ * @exclusive link (that link takes only the neighbour's own). Returns
+ * whether the RIB changed.
+ */
 static bool tbv_route_apply_adv_locked(struct tbv_route_state *rs,
 				       const u8 from[16],
-				       const struct tbv_native_route_adv *adv)
+				       const struct tbv_native_route_adv *adv,
+				       bool exclusive)
 {
 	struct tbv_state *state = rs->state;
 	struct tbv_route_entry *e;
 	struct tbv_route_entry *found = NULL;
+	bool own = !memcmp(adv->host_id, from, 16);
+	u8 flags = adv->flags & TBV_NATIVE_ROUTE_F_TRUNCATED;
 	u32 link_bw;
 	u8 hops;
 
@@ -404,9 +471,16 @@ static bool tbv_route_apply_adv_locked(struct tbv_route_state *rs,
 		return false;
 	}
 	/* Only a neighbour's own advertisement may name it as its own host. */
-	if (!memcmp(adv->host_id, from, 16) && adv->hops)
+	if (own && adv->hops)
 		return false;
-	link_bw = tbv_route_link_bw_locked(state, from);
+	if (exclusive && !own) {
+		atomic64_inc(&rs->adv_rx_exclusive_filtered);
+		return false;
+	}
+	/* The neighbour itself is reachable over any link, transit over some. */
+	link_bw = tbv_route_link_bw_locked(state, from, true);
+	if (!link_bw && own)
+		link_bw = tbv_route_link_bw_locked(state, from, false);
 	if (!link_bw)
 		return false;
 
@@ -440,12 +514,12 @@ static bool tbv_route_apply_adv_locked(struct tbv_route_state *rs,
 	found->expires = jiffies + msecs_to_jiffies(TBV_ROUTE_HOLD_MS);
 	if (e && e->node_id == adv->node && e->hops == hops &&
 	    e->bw_mbps == min(adv->bw_mbps, link_bw) &&
-	    e->flags == adv->flags && e->gid_count == adv->gid_count &&
+	    e->flags == flags && e->gid_count == adv->gid_count &&
 	    !memcmp(e->gids, adv->gids, adv->gid_count * 16))
 		return false;
 	found->node_id = adv->node;
 	found->hops = hops;
-	found->flags = adv->flags;
+	found->flags = flags;
 	found->bw_mbps = min(adv->bw_mbps, link_bw);
 	found->gid_count = adv->gid_count;
 	memcpy(found->gids, adv->gids, sizeof(found->gids));
@@ -473,6 +547,7 @@ static void tbv_route_rx_work(struct work_struct *work)
 	LIST_HEAD(items);
 	bool changed = false;
 	bool fib_changed = false;
+	bool excl_changed = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&rs->rx_lock, flags);
@@ -486,14 +561,19 @@ static void tbv_route_rx_work(struct work_struct *work)
 			list_first_entry(&items, struct tbv_route_rx_item, node);
 
 		list_del(&it->node);
-		changed |= tbv_route_apply_adv_locked(rs, it->from, &it->adv);
+		excl_changed |= it->excl_changed;
+		changed |= tbv_route_apply_adv_locked(rs, it->from, &it->adv,
+						      it->exclusive);
 		kfree(it);
 	}
-	if (changed)
+	/* A neighbour set or cleared a link exclusive: as a local change. */
+	if (excl_changed)
+		changed = tbv_route_expire_locked(rs) || changed;
+	if (changed || excl_changed)
 		fib_changed = tbv_route_fib_update_locked(rs);
 	mutex_unlock(&state->lock);
 
-	if (fib_changed) {
+	if (fib_changed || excl_changed) {
 		/* Triggered update: tell the neighbours now. */
 		tbv_route_schedule_adv(rs, 0);
 		tbv_route_schedule_qp_check(rs);
@@ -508,6 +588,7 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 	struct tbv_route_rx_item *it;
 	struct tbv_peer *peer;
 	unsigned long flags;
+	bool own;
 
 	if (!rs || READ_ONCE(rs->stopping))
 		return;
@@ -531,9 +612,21 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 		kfree(it);
 		return;
 	}
-	WRITE_ONCE(path->route_heard, jiffies ?: 1);
 	/* Set under state->lock when the link negotiated; checked again. */
 	memcpy(it->from, peer->remote_host_id, 16);
+	own = !memcmp(it->adv.host_id, it->from, 16) && !it->adv.hops;
+	it->excl_changed = false;
+	if (own) {
+		bool remote = it->adv.flags & TBV_NATIVE_ROUTE_F_EXCLUSIVE;
+
+		it->excl_changed = READ_ONCE(path->route_exclusive_remote) !=
+				   remote;
+		WRITE_ONCE(path->route_exclusive_remote, remote);
+	}
+	it->exclusive = tbv_route_path_exclusive(path);
+	/* tbv_route_rail_heard_locked() sees the flag with route_heard. */
+	smp_wmb();
+	WRITE_ONCE(path->route_heard, jiffies ?: 1);
 
 	spin_lock_irqsave(&rs->rx_lock, flags);
 	if (rs->rx_queued >= TBV_ROUTE_RX_QUEUE_MAX) {
@@ -578,8 +671,13 @@ static u32 tbv_route_build_advs_locked(struct tbv_route_state *rs,
 		memset(&adv, 0, sizeof(adv));
 		memcpy(adv.host_id, e->host, 16);
 		adv.node = e->node_id;
-		/* Split horizon, poisoned reverse. */
-		adv.hops = !memcmp(e->via, to, 16) ?
+		/*
+		 * Split horizon, poisoned reverse; and a host reached only
+		 * over exclusive links is no transit destination.
+		 */
+		adv.hops = !memcmp(e->via, to, 16) ||
+			   !tbv_route_has_transit_link_locked(rs->state,
+							       e->via) ?
 			   TBV_NATIVE_ROUTE_HOPS_INFINITY : e->hops;
 		adv.flags = e->flags;
 		adv.bw_mbps = e->bw_mbps;
@@ -614,6 +712,9 @@ static void tbv_route_adv_work(struct work_struct *work)
 	struct tbv_native_route_adv *self;
 	struct tbv_peer *peer;
 	u8 (*frames)[256];
+	/* This host's own advertisement: [1] flagged for exclusive links. */
+	u8 (*own)[256];
+	int own_len[2];
 	u32 *lens;
 	bool truncated = false;
 	bool fib_changed;
@@ -624,7 +725,8 @@ static void tbv_route_adv_work(struct work_struct *work)
 	self = kzalloc(sizeof(*self), GFP_KERNEL);
 	frames = kmalloc_array(TBV_ROUTE_ADV_MAX_FRAMES, 256, GFP_KERNEL);
 	lens = kcalloc(TBV_ROUTE_ADV_MAX_FRAMES, sizeof(*lens), GFP_KERNEL);
-	if (!self || !frames || !lens)
+	own = kmalloc_array(2, 256, GFP_KERNEL);
+	if (!self || !frames || !lens || !own)
 		goto out;
 
 	memcpy(self->host_id, state->native_host_id, 16);
@@ -635,6 +737,10 @@ static void tbv_route_adv_work(struct work_struct *work)
 		self->gids, TBV_NATIVE_ROUTE_MAX_GIDS, &truncated);
 	if (truncated)
 		self->flags |= TBV_NATIVE_ROUTE_F_TRUNCATED;
+	own_len[0] = tbv_native_route_build(own[0], 256, self);
+	self->flags |= TBV_NATIVE_ROUTE_F_EXCLUSIVE;
+	own_len[1] = tbv_native_route_build(own[1], 256, self);
+	self->flags &= ~TBV_NATIVE_ROUTE_F_EXCLUSIVE;
 
 	mutex_lock(&state->lock);
 	fib_changed = tbv_route_expire_locked(rs);
@@ -647,41 +753,53 @@ static void tbv_route_adv_work(struct work_struct *work)
 	 * goes on one rail per peer, preferring one heard here; the other
 	 * rails carry only this host's own advertisement, which is enough to
 	 * be heard: per round at most TBV_ROUTE_ADV_MAX_FRAMES plus one frame
-	 * per further rail. state->lock is held across the sends:
-	 * tbv_path_send() only queues a control frame, and the rail cannot go
-	 * away under it.
+	 * per further rail. An exclusive rail never carries the full set,
+	 * only the own advertisement, flagged when this end set it. state->lock
+	 * is held across the sends: tbv_path_send() only queues a control
+	 * frame, and the rail cannot go away under it.
 	 */
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 		struct tbv_path *full = NULL;
-		u32 n;
+		u32 n = 0;
 		u32 i;
 
 		if (!peer->remote_host_known ||
 		    tbv_route_peer_is_self_locked(peer))
 			continue;
 		list_for_each_entry(rail, &peer->rails, node) {
-			if (!tbv_route_rail_usable_locked(rail))
+			if (!tbv_route_rail_usable_locked(rail) ||
+			    tbv_route_path_exclusive(&rail->path))
 				continue;
-			if (!full || (tbv_route_rail_heard_locked(rail) &&
-				      !tbv_route_rail_heard_locked(full->rail)))
+			if (!full || (tbv_route_rail_live_locked(rail) &&
+				      !tbv_route_rail_live_locked(full->rail)))
 				full = &rail->path;
 		}
-		if (!full)
-			continue;
-		n = tbv_route_build_advs_locked(rs, peer->remote_host_id, self,
-						frames, lens,
-						TBV_ROUTE_ADV_MAX_FRAMES);
+		if (full)
+			n = tbv_route_build_advs_locked(rs, peer->remote_host_id,
+							self, frames, lens,
+							TBV_ROUTE_ADV_MAX_FRAMES);
 		list_for_each_entry(rail, &peer->rails, node) {
 			struct tbv_path *path = &rail->path;
+			bool excl = READ_ONCE(path->route_exclusive);
+			int ret;
 
 			if (!tbv_route_rail_usable_locked(rail))
 				continue;
-			/* frames[0] is this host's own advertisement. */
-			for (i = 0; i < (path == full ? n : min(n, 1u)); i++) {
-				if (tbv_path_send(path, frames[i], lens[i],
-						  TBV_PATH_SEND_CONTROL, NULL,
-						  NULL))
+			/* frames[0] is this host's own advertisement too. */
+			for (i = 0; i < (path == full ? n : 1u); i++) {
+				ret = -EINVAL;
+				if (path == full)
+					ret = tbv_path_send(path, frames[i],
+							    lens[i],
+							    TBV_PATH_SEND_CONTROL,
+							    NULL, NULL);
+				else if (own_len[excl] > 0)
+					ret = tbv_path_send(path, own[excl],
+							    own_len[excl],
+							    TBV_PATH_SEND_CONTROL,
+							    NULL, NULL);
+				if (ret)
 					atomic64_inc(&rs->adv_tx_error);
 				else
 					atomic64_inc(&rs->adv_tx);
@@ -693,6 +811,7 @@ static void tbv_route_adv_work(struct work_struct *work)
 	if (fib_changed)
 		tbv_route_schedule_qp_check(rs);
 out:
+	kfree(own);
 	kfree(lens);
 	kfree(frames);
 	kfree(self);
@@ -839,9 +958,10 @@ int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
 }
 
 /*
- * A best route to @node_id in the RIB (@direct: to a neighbour itself),
- * still within its hold time: the FIB leaves it out while no rail to its
- * next hop is heard, as when the only one resets.
+ * A best route to @node_id in the RIB (@direct: to a neighbour itself that
+ * has a link that may carry transit), still within its hold time: the FIB
+ * leaves it out while no rail to its next hop is heard, as when the only
+ * one resets.
  */
 static bool tbv_route_rib_holds_locked(struct tbv_route_state *rs,
 				       u16 node_id, bool direct)
@@ -850,7 +970,9 @@ static bool tbv_route_rib_holds_locked(struct tbv_route_state *rs,
 
 	list_for_each_entry(e, &rs->rib, node) {
 		if (e->node_id != node_id ||
-		    (direct && (e->hops != 1 || memcmp(e->via, e->host, 16))))
+		    (direct && (e->hops != 1 || memcmp(e->via, e->host, 16) ||
+				!tbv_route_has_transit_link_locked(rs->state,
+								   e->host))))
 			continue;
 		if (tbv_route_is_best_locked(rs, e) &&
 		    !tbv_route_node_clash_locked(rs, e))
@@ -884,6 +1006,276 @@ bool tbv_route_qp_reachable_locked(struct tbv_state *state, u16 dst, u16 via)
 	       tbv_route_rib_holds_locked(rs, dst, false);
 }
 
+/*
+ * Exclusive links (route.h). The text form, for the module parameter and
+ * debugfs: "[DOMAIN:]BUS:SLOT.FUNC/ROUTE", the NHI's PCI address as lspci
+ * prints it and the XDomain route as the thunderbolt device name does, in
+ * hex ("0x" optional before the route). Links in a list are separated by
+ * commas or white space.
+ */
+static bool tbv_route_excl_sep(char c)
+{
+	return c == ',' || c == ' ' || c == '\t' || c == '\n';
+}
+
+/* At most @digits hex digits at *@sp, before @end, worth at most @max. */
+static int tbv_route_excl_hex(const char **sp, const char *end, u32 digits,
+			      u64 max, u64 *val)
+{
+	const char *p = *sp;
+	u64 v = 0;
+	u32 n = 0;
+
+	while (p < end && n <= digits) {
+		char c = *p;
+		u32 d;
+
+		if (c >= '0' && c <= '9')
+			d = c - '0';
+		else if (c >= 'a' && c <= 'f')
+			d = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F')
+			d = c - 'A' + 10;
+		else
+			break;
+		v = v << 4 | d;
+		n++;
+		p++;
+	}
+	if (!n || n > digits || v > max)
+		return -EINVAL;
+	*sp = p;
+	*val = v;
+	return 0;
+}
+
+static int tbv_route_excl_parse_id(const char *s, size_t len,
+				   struct tbv_route_excl_id *id)
+{
+	const char *end = s + len;
+	const char *slash = memchr(s, '/', len);
+	const char *p = s;
+	const char *q;
+	u32 colons = 0;
+	u64 domain = 0;
+	u64 bus;
+	u64 slot;
+	u64 func;
+	u64 route;
+
+	if (!slash)
+		return -EINVAL;
+	for (q = s; q < slash; q++)
+		colons += *q == ':';
+	if (colons < 1 || colons > 2)
+		return -EINVAL;
+	if (colons == 2 &&
+	    (tbv_route_excl_hex(&p, slash, 8, U32_MAX, &domain) || *p++ != ':'))
+		return -EINVAL;
+	if (tbv_route_excl_hex(&p, slash, 2, 0xff, &bus) || *p++ != ':' ||
+	    tbv_route_excl_hex(&p, slash, 2, 0x1f, &slot) || *p++ != '.' ||
+	    tbv_route_excl_hex(&p, slash, 1, 7, &func) || p != slash)
+		return -EINVAL;
+	p++;
+	if (end - p > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+		p += 2;
+	if (tbv_route_excl_hex(&p, end, 16, U64_MAX, &route) || p != end ||
+	    !route)
+		return -EINVAL;
+	id->pci_domain = domain;
+	id->bus = bus;
+	id->slot = slot;
+	id->func = func;
+	id->route = route;
+	return 0;
+}
+
+static int tbv_route_excl_format(const struct tbv_route_excl_id *id,
+				 char *buf, size_t size)
+{
+	return snprintf(buf, size, "%04x:%02x:%02x.%x/%llx", id->pci_domain,
+			id->bus, id->slot, id->func,
+			(unsigned long long)id->route);
+}
+
+static bool tbv_route_excl_equal(const struct tbv_route_excl_id *a,
+				 const struct tbv_route_excl_id *b)
+{
+	return a->pci_domain == b->pci_domain && a->bus == b->bus &&
+	       a->slot == b->slot && a->func == b->func &&
+	       a->route == b->route;
+}
+
+/*
+ * Adds the links @s names to @ids, which holds *@n; a link named twice
+ * counts once. Returns how many @s names, or -EINVAL for a bad one and
+ * -ENOSPC past TBV_ROUTE_MAX_EXCLUSIVE, with *@n unchanged.
+ */
+static int tbv_route_excl_parse_list(const char *s,
+				     struct tbv_route_excl_id *ids, u32 *n)
+{
+	u32 count = *n;
+	int named = 0;
+
+	while (*s) {
+		struct tbv_route_excl_id id;
+		const char *t;
+		u32 i;
+
+		if (tbv_route_excl_sep(*s)) {
+			s++;
+			continue;
+		}
+		for (t = s; *t && !tbv_route_excl_sep(*t); t++)
+			;
+		if (tbv_route_excl_parse_id(s, t - s, &id))
+			return -EINVAL;
+		for (i = 0; i < count; i++)
+			if (tbv_route_excl_equal(&ids[i], &id))
+				break;
+		if (i == count) {
+			if (count == TBV_ROUTE_MAX_EXCLUSIVE)
+				return -ENOSPC;
+			ids[count++] = id;
+		}
+		named++;
+		s = t;
+	}
+	*n = count;
+	return named;
+}
+
+static bool tbv_route_excl_word(const char **s, const char *word)
+{
+	size_t len = strlen(word);
+
+	if (strncmp(*s, word, len) ||
+	    ((*s)[len] && !tbv_route_excl_sep((*s)[len])))
+		return false;
+	*s += len;
+	return true;
+}
+
+/*
+ * Applies a debugfs route_exclusive command to @ids, which holds *@n:
+ * "add <links>", "del <links>", "set <links>" (none: clear) or "clear".
+ * All or nothing.
+ */
+static int tbv_route_excl_cmd(const char *cmd, struct tbv_route_excl_id *ids,
+			      u32 *n)
+{
+	struct tbv_route_excl_id work[TBV_ROUTE_MAX_EXCLUSIVE];
+	struct tbv_route_excl_id del[TBV_ROUTE_MAX_EXCLUSIVE];
+	u32 count = *n;
+	u32 ndel = 0;
+	u32 i;
+	u32 j;
+	int ret;
+
+	while (tbv_route_excl_sep(*cmd))
+		cmd++;
+	memcpy(work, ids, count * sizeof(*ids));
+	if (tbv_route_excl_word(&cmd, "clear")) {
+		while (tbv_route_excl_sep(*cmd))
+			cmd++;
+		if (*cmd)
+			return -EINVAL;
+		count = 0;
+	} else if (tbv_route_excl_word(&cmd, "set")) {
+		count = 0;
+		ret = tbv_route_excl_parse_list(cmd, work, &count);
+		if (ret < 0)
+			return ret;
+	} else if (tbv_route_excl_word(&cmd, "add")) {
+		ret = tbv_route_excl_parse_list(cmd, work, &count);
+		if (ret <= 0)
+			return ret ?: -EINVAL;
+	} else if (tbv_route_excl_word(&cmd, "del")) {
+		ret = tbv_route_excl_parse_list(cmd, del, &ndel);
+		if (ret <= 0)
+			return ret ?: -EINVAL;
+		for (i = 0; i < ndel; i++) {
+			for (j = 0; j < count; j++)
+				if (tbv_route_excl_equal(&work[j], &del[i]))
+					break;
+			if (j == count)
+				return -ENOENT;
+			work[j] = work[--count];
+		}
+	} else {
+		return -EINVAL;
+	}
+	memcpy(ids, work, count * sizeof(*ids));
+	*n = count;
+	return 0;
+}
+
+/* @rail's link as route_exclusive names it; false without a PCI NHI. */
+static bool tbv_route_rail_excl_id_locked(const struct tbv_rail *rail,
+					  struct tbv_route_excl_id *id)
+{
+	const struct tb_xdomain *xd = rail->peer ? rail->peer->xd : NULL;
+	struct pci_dev *pdev;
+
+	if (!xd || !xd->tb || !xd->tb->nhi || !xd->tb->nhi->dev ||
+	    !dev_is_pci(xd->tb->nhi->dev))
+		return false;
+	pdev = to_pci_dev(xd->tb->nhi->dev);
+	id->pci_domain = pci_domain_nr(pdev->bus);
+	id->bus = pdev->bus->number;
+	id->slot = PCI_SLOT(pdev->devfn);
+	id->func = PCI_FUNC(pdev->devfn);
+	id->route = rail->key.route;
+	return true;
+}
+
+static bool tbv_route_rail_excl_set_locked(struct tbv_route_state *rs,
+					   const struct tbv_rail *rail)
+{
+	struct tbv_route_excl_id id;
+	u32 i;
+
+	if (!tbv_route_rail_excl_id_locked(rail, &id))
+		return false;
+	for (i = 0; i < rs->nexcl; i++)
+		if (tbv_route_excl_equal(&rs->excl[i], &id))
+			return true;
+	return false;
+}
+
+void tbv_route_rail_added_locked(struct tbv_state *state,
+				 struct tbv_rail *rail)
+{
+	lockdep_assert_held(&state->lock);
+	if (state->route)
+		WRITE_ONCE(rail->path.route_exclusive,
+			   tbv_route_rail_excl_set_locked(state->route, rail));
+}
+
+/*
+ * The exclusive links changed: marks every rail and applies it at once.
+ * Routes through a neighbour now reached only over exclusive links go and
+ * the FIB is rebuilt without the exclusive rails; the caller then has the
+ * neighbours told (the own advertisement only on exclusive rails, the
+ * hosts behind them unreachable on the others) and moves routed QPs whose
+ * next hop is gone to ERR. A link no longer exclusive carries the full set
+ * again from that advertisement on, and the routes over it come back as
+ * the neighbours answer.
+ */
+static void tbv_route_excl_apply_locked(struct tbv_route_state *rs)
+{
+	struct tbv_state *state = rs->state;
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+
+	lockdep_assert_held(&state->lock);
+	list_for_each_entry(peer, &state->peers, node)
+		list_for_each_entry(rail, &peer->rails, node)
+			tbv_route_rail_added_locked(state, rail);
+	tbv_route_expire_locked(rs);
+	tbv_route_fib_update_locked(rs);
+}
+
 static void tbv_route_show_peer_path(struct seq_file *s,
 				     const struct tbv_path *path)
 {
@@ -915,10 +1307,14 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 			   tbv_route_zero_host,
 			   tbv_route_peer_is_self_locked(peer) ? " (self)" : "");
 		list_for_each_entry(rail, &peer->rails, node)
-			seq_printf(s, " %u:%s%s", rail->rail_id,
+			seq_printf(s, " %u:%s%s%s%s", rail->rail_id,
 				   tbv_rail_data_ready(rail) ? "up" : "down",
 				   READ_ONCE(rail->path.multihop) ?
-				   "/multihop" : "");
+				   "/multihop" : "",
+				   READ_ONCE(rail->path.route_exclusive) ?
+				   "/exclusive" : "",
+				   READ_ONCE(rail->path.route_exclusive_remote) ?
+				   "/exclusive-remote" : "");
 		seq_putc(s, '\n');
 	}
 	for (i = 0; i < rs->nforce; i++)
@@ -963,6 +1359,7 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 	TBV_ROUTE_SHOW(adv_rx);
 	TBV_ROUTE_SHOW(adv_rx_bad);
 	TBV_ROUTE_SHOW(adv_rx_dropped);
+	TBV_ROUTE_SHOW(adv_rx_exclusive_filtered);
 	TBV_ROUTE_SHOW(fib_changes);
 	TBV_ROUTE_SHOW(node_collisions);
 	TBV_ROUTE_SHOW(relay_rx);
@@ -1065,6 +1462,101 @@ static const struct file_operations tbv_route_force_fops = {
 };
 #endif
 
+/*
+ * route_exclusive: the links set exclusive here, then each rail with its
+ * link's name and state (local: set here; remote: the neighbour set it).
+ */
+static int tbv_route_excl_show(struct seq_file *s, void *unused)
+{
+	struct tbv_state *state = s->private;
+	struct tbv_route_state *rs = state->route;
+	struct tbv_peer *peer;
+	char name[48];
+	u32 i;
+
+	if (!rs)
+		return 0;
+	mutex_lock(&state->lock);
+	seq_puts(s, "set:");
+	for (i = 0; i < rs->nexcl; i++) {
+		tbv_route_excl_format(&rs->excl[i], name, sizeof(name));
+		seq_printf(s, " %s", name);
+	}
+	seq_puts(s, rs->nexcl ? "\n" : " none\n");
+	seq_puts(s, "rails:\n");
+	list_for_each_entry(peer, &state->peers, node) {
+		struct tbv_rail *rail;
+
+		list_for_each_entry(rail, &peer->rails, node) {
+			struct tbv_route_excl_id id;
+			bool local = READ_ONCE(rail->path.route_exclusive);
+			bool remote =
+				READ_ONCE(rail->path.route_exclusive_remote);
+
+			if (tbv_route_rail_excl_id_locked(rail, &id))
+				tbv_route_excl_format(&id, name, sizeof(name));
+			else
+				strscpy(name, "-", sizeof(name));
+			seq_printf(s, "  %s peer%u rail%u host %16phN %s local %u remote %u\n",
+				   name, peer->peer_id, rail->rail_id,
+				   peer->remote_host_known ?
+				   peer->remote_host_id : tbv_route_zero_host,
+				   local || remote ? "exclusive" : "normal",
+				   local, remote);
+		}
+	}
+	mutex_unlock(&state->lock);
+	seq_printf(s, "adv_rx_exclusive_filtered: %lld\n",
+		   atomic64_read(&rs->adv_rx_exclusive_filtered));
+	return 0;
+}
+
+static int tbv_route_excl_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, tbv_route_excl_show, inode->i_private);
+}
+
+/* One command per write; see tbv_route_excl_cmd(). Applies at once. */
+static ssize_t tbv_route_excl_write(struct file *file, const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct seq_file *m = file->private_data;
+	struct tbv_state *state = m->private;
+	struct tbv_route_state *rs = state->route;
+	char *buf;
+	int ret;
+
+	if (!rs || READ_ONCE(rs->stopping))
+		return -ENODEV;
+	if (!count || count >= 1024)
+		return -EINVAL;
+	buf = memdup_user_nul(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	mutex_lock(&state->lock);
+	ret = tbv_route_excl_cmd(buf, rs->excl, &rs->nexcl);
+	if (!ret)
+		tbv_route_excl_apply_locked(rs);
+	mutex_unlock(&state->lock);
+	if (!ret) {
+		pr_info("route: route_exclusive %s%s", buf,
+			buf[count - 1] == '\n' ? "" : "\n");
+		tbv_route_schedule_adv(rs, 0);
+		tbv_route_schedule_qp_check(rs);
+	}
+	kfree(buf);
+	return ret ?: count;
+}
+
+static const struct file_operations tbv_route_excl_fops = {
+	.owner = THIS_MODULE,
+	.open = tbv_route_excl_open,
+	.read = seq_read,
+	.write = tbv_route_excl_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 void tbv_route_debugfs_init(struct tbv_state *state)
 {
 	struct tbv_route_state *rs = state->route;
@@ -1074,6 +1566,9 @@ void tbv_route_debugfs_init(struct tbv_state *state)
 	rs->debugfs_routes = debugfs_create_file("routes", 0444,
 						 state->debugfs_dir, state,
 						 &tbv_route_debugfs_fops);
+	rs->debugfs_exclusive = debugfs_create_file("route_exclusive", 0644,
+						    state->debugfs_dir, state,
+						    &tbv_route_excl_fops);
 #ifdef TBV_DEV_PARAMS
 	rs->debugfs_force = debugfs_create_file("route_force", 0200,
 						state->debugfs_dir, state,
@@ -1085,10 +1580,20 @@ int tbv_route_init(struct tbv_state *state)
 {
 	struct tbv_route_state *rs;
 	u16 node;
+	int ret;
 
 	rs = kzalloc(sizeof(*rs), GFP_KERNEL);
 	if (!rs)
 		return -ENOMEM;
+	/* A list that does not parse fails the load: no link is left open. */
+	ret = tbv_route_excl_parse_list(route_exclusive ?: "", rs->excl,
+					&rs->nexcl);
+	if (ret < 0) {
+		pr_err("route: route_exclusive=\"%s\" is not a list of <NHI PCI address>/<XDomain route> (%d)\n",
+		       route_exclusive, ret);
+		kfree(rs);
+		return ret;
+	}
 	rs->state = state;
 	INIT_LIST_HEAD(&rs->rib);
 	INIT_LIST_HEAD(&rs->rx_queue);
@@ -1106,7 +1611,7 @@ int tbv_route_init(struct tbv_state *state)
 	}
 	rs->node_id = node;
 	state->route = rs;
-	pr_info("route: node 0x%04x\n", node);
+	pr_info("route: node 0x%04x, %u exclusive link(s)\n", node, rs->nexcl);
 	tbv_route_schedule_adv(rs, msecs_to_jiffies(TBV_ROUTE_ADV_MS));
 	return 0;
 }
