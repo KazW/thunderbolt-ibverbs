@@ -140,6 +140,21 @@ assert re.search(r'rcu_read_lock\(\);\s*own = READ_ONCE\(tqp->rail\);[^}]*rcu_re
 # Nothing else reads a QP's rail through it without the locks.
 assert len(re.findall(r'tqp->rail->peer->remote_host_id', ibdev_c)) == 0, \
     'ibdev.c: use tbv_qp_rail_same_host() without the locks'
+# A routed RC QP without an ACK timeout (IB_QP_TIMEOUT 0 or never set, and
+# qp_timeout_ms=0) has nothing to send again what the exclusive link
+# refused: moved or waiting, its oldest request out fails as retries
+# exhausted, as qp-ack-timeout-smoke.py has it for a frame a reset lost.
+fail_unresent = func(ibdev_c, 'tbv_qp_fail_unresent_on_exclusive')
+assert re.search(r'if \(res == TBV_QP_REBIND_MOVED \|\| res == TBV_QP_REBIND_WAIT\)\s*'
+                 r'tbv_qp_fail_unresent_on_exclusive\(found\);', check_qps) and \
+    re.search(r'if \(!tbv_qp_resends_after_reset_locked\(tqp\) &&\s*'
+              r'tbv_qp_reset_loss_status_locked\(tqp\) == -ETIMEDOUT\)', fail_unresent) and \
+    'failed = tbv_send_fail_posted(send, -ETIMEDOUT);' in fail_unresent and \
+    re.search(r'if \(failed\) \{\s*tbv_read_complete\(read, -ETIMEDOUT\);', fail_unresent) and \
+    re.search(r'if \(!read->dispatched \|\| read->ready\) \{', fail_unresent) and \
+    re.search(r'if \(send->ready \|\| send->pace_deferred \|\|\s*!list_empty\(&send->hold_node\)\) \{',
+              fail_unresent), \
+    'ibdev.c: a routed QP without an ACK timeout must fail what an exclusive link refused'
 # A QP left waiting for a link is checked again each round (route.c).
 assert 'waiting |= res == TBV_QP_REBIND_WAIT;' in check_qps and \
     'return waiting;' in check_qps and \

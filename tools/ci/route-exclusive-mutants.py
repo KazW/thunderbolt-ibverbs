@@ -239,6 +239,22 @@ MUTANTS = {
         "\t\tif (!tbv_route_rail_live_locked(rail))\n\t\t\tcontinue;\n\t\t/* The flags tbv_route_rx_adv() set before route_heard. */\n\t\tsmp_rmb();\n\t\tif (tbv_route_path_exclusive(&rail->path))\n\t\t\treturn true;",
         "\t\tif (tbv_route_path_exclusive(&rail->path))\n\t\t\treturn true;")]),
 
+    # --- A routed QP without an ACK timeout (review 2 E, with fix9) ---
+    # Nothing sends again what the exclusive link refused: it hangs.
+    'qp-rebind-untimed-kept': ('kernel/ibdev.c', [(
+        "\t\tif (res == TBV_QP_REBIND_MOVED || res == TBV_QP_REBIND_WAIT)\n\t\t\ttbv_qp_fail_unresent_on_exclusive(found);\n", "")]),
+    # A flush error instead: the ULP is told the QP was in ERR already.
+    'qp-rebind-untimed-flushed': ('kernel/ibdev.c', [
+        ("failed = tbv_send_fail_posted(send, -ETIMEDOUT);", "failed = tbv_send_fail_posted(send, -ECANCELED);"),
+        ("\t\tif (failed) {\n\t\t\ttbv_read_complete(read, -ETIMEDOUT);", "\t\tif (failed) {\n\t\t\ttbv_read_complete(read, -ECANCELED);")]),
+    # QPs with an ACK timeout fail too, instead of sending again.
+    'qp-rebind-untimed-any-qp': ('kernel/ibdev.c', [(
+        "\tif (!tbv_qp_resends_after_reset_locked(tqp) &&\n\t    tbv_qp_reset_loss_status_locked(tqp) == -ETIMEDOUT) {",
+        "\tif (tbv_qp_reset_loss_status_locked(tqp) == -ETIMEDOUT) {")]),
+    # A request that never left fails as if the link had refused it.
+    'qp-rebind-untimed-unsent': ('kernel/ibdev.c', [
+        ("\t\t\t\tif (!read->dispatched || read->ready) {", "\t\t\t\tif (read->ready) {")]),
+
     # --- One wait for all the QPs moved (review 2 B) ---
     # The resend waits for the release: a busy QP's references never drain.
     'qp-rebind-resend-after-wait': ('kernel/ibdev.c', [

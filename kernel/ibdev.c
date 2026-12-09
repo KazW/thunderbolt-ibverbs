@@ -755,6 +755,7 @@ static void tbv_qp_flush_error(struct tbv_qp *tqp, u32 gen);
 static void tbv_qp_recv_flush_work(struct work_struct *work);
 static void tbv_qp_reset_finish(struct tbv_qp *tqp, u32 reset_gen);
 static void tbv_qp_flush_sq(struct tbv_qp *tqp);
+static bool tbv_qp_fail_unresent_on_exclusive(struct tbv_qp *tqp);
 static void tbv_rx_drop_reorder_msg_locked(struct tbv_state *state,
 					   struct tbv_qp *tqp,
 					   struct tbv_rx_reorder_msg *msg);
@@ -3748,7 +3749,9 @@ static void tbv_qp_rebound_release(struct tbv_qp_rebound *moved, u32 count)
  * bound to a link that turned exclusive move to another link to their
  * relay, wait for one, or go to ERR when none came within the hold time.
  * Each QP that moves sends again at once what it had queued on the old
- * link; the old bindings go together, after one wait per
+ * link, and one with no ACK timeout to do that, moved or waiting, fails
+ * (tbv_qp_fail_unresent_on_exclusive()); the old bindings go together,
+ * after one wait per
  * TBV_QP_REBIND_BATCH QPs. Returns true while one waits: the caller
  * checks again (tbv_route_adv_work()) even if the table does not change.
  */
@@ -3787,6 +3790,9 @@ bool tbv_ibdev_check_routed_qps(struct tbv_state *state)
 		mutex_unlock(&state->lock);
 		if (ok)
 			res = tbv_qp_rebind_routed(found, &moved[nmoved]);
+		/* Without an ACK timeout nothing sends that again. */
+		if (res == TBV_QP_REBIND_MOVED || res == TBV_QP_REBIND_WAIT)
+			tbv_qp_fail_unresent_on_exclusive(found);
 		if (res == TBV_QP_REBIND_MOVED) {
 			/* What it had queued on the old link goes again now. */
 			tbv_qp_schedule_timeout_now(found);
@@ -8082,21 +8088,104 @@ err_put_qp:
 	return ret;
 }
 
-/* Fails posted @send with @status: reported behind the requests before it. */
-static void tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
+/*
+ * Fails posted @send with @status: reported behind the requests before it.
+ * False when @send is no longer pending.
+ */
+static bool tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
 {
 	LIST_HEAD(complete);
 	struct tbv_send_ctx *pos;
 
 	if (!tbv_qp_complete_send_ordered(send->tqp, send->psn, status, false,
 					  &complete, NULL))
-		return;
+		return false;
 	while (!list_empty(&complete)) {
 		pos = list_first_entry(&complete, struct tbv_send_ctx, node);
 		list_del_init(&pos->node);
 		tbv_send_complete(pos, pos->completion_status);
 		tbv_send_ctx_put(pos);
 	}
+	return true;
+}
+
+/*
+ * For a routed QP whose link turned exclusive, moved off it or waiting for
+ * a link to move to (tbv_ibdev_check_routed_qps()). Until the far end's
+ * flag reached this end, the far end may have refused what the QP sent
+ * over that link. A QP with an ACK timeout sends that again (its timeout
+ * work runs at once after a move). An RC QP without one (IB_QP_TIMEOUT 0
+ * or never set, and qp_timeout_ms=0) would wait for its ACK or READ
+ * response for good: as for a frame a path reset lost
+ * (tbv_qp_reset_loss_status_locked()), its oldest request that left and
+ * is not answered fails as retries exhausted (RETRY_EXC_ERR), and that
+ * error WC moves the QP to ERR, whose flush takes the rest. Returns true
+ * when it failed one; false,
+ * doing nothing, for a QP that sends again, a UC QP, one in ERR, reset or
+ * closing, or one with no request out. A later call finds the QP in ERR,
+ * or that request done: one at most is failed this way.
+ */
+static bool tbv_qp_fail_unresent_on_exclusive(struct tbv_qp *tqp)
+{
+	struct tbv_send_ctx *send = NULL;
+	struct tbv_read_ctx *read = NULL;
+	struct tbv_sq_entry *e;
+	unsigned long flags;
+	bool failed = false;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (!tbv_qp_resends_after_reset_locked(tqp) &&
+	    tbv_qp_reset_loss_status_locked(tqp) == -ETIMEDOUT) {
+		/*
+		 * The oldest that has left or may have, and is not answered.
+		 * Older ones that never left go out on the new link and are
+		 * reported first, as their place in posting order has it.
+		 */
+		list_for_each_entry(e, &tqp->sq_order, node) {
+			if (e->done)
+				continue;
+			if (e->is_read) {
+				read = container_of(e, struct tbv_read_ctx,
+						    sqe);
+				if (!read->dispatched || read->ready) {
+					read = NULL;
+					continue;
+				}
+				if (!refcount_inc_not_zero(&read->refs))
+					read = NULL;
+			} else {
+				send = container_of(e, struct tbv_send_ctx,
+						    sqe);
+				if (send->ready || send->pace_deferred ||
+				    !list_empty(&send->hold_node)) {
+					send = NULL;
+					continue;
+				}
+				if (!refcount_inc_not_zero(&send->refs))
+					send = NULL;
+			}
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+
+	if (send) {
+		failed = tbv_send_fail_posted(send, -ETIMEDOUT);
+		tbv_send_ctx_put(send);
+	} else if (read) {
+		failed = tbv_qp_unqueue_read(tqp, read);
+		if (failed) {
+			tbv_read_complete(read, -ETIMEDOUT);
+			tbv_read_ctx_put(read);
+		}
+		tbv_read_ctx_put(read);
+	}
+	if (failed) {
+		atomic64_inc(&tqp->owner->data_wr_timeout);
+		pr_info("qp %u: no ACK timeout, so nothing sends again what its link, exclusive now, may have refused; oldest request failed as retries exhausted\n",
+			tqp->base.qp_num);
+	}
+	return failed;
 }
 
 static enum ib_wc_opcode tbv_wr_wc_opcode(enum ib_wr_opcode opcode)
