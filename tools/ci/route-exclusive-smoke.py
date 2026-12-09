@@ -2045,8 +2045,10 @@ static void qp_rebind_wait(void)
  * exclusive yet. A sets cable 1 exclusive, and its flag has reached only
  * lane 0 at B so far: A refuses routed frames on both lanes already. A QP
  * routed through A and bound to lane 0 moves to cable 2, not to lane 1,
- * and the frames of routed QPs keep off lane 1 too; a direct QP does not
- * care. A lane that is not live does not count, whatever it heard last.
+ * and the frames of routed QPs keep off lane 1 too, READ responses
+ * included; a direct QP does not care. A lane that is not live does not
+ * count, whatever it heard last, but a QP bound to it still moves when a
+ * live lane of its link is flagged.
  */
 static void qp_lane_flip(void)
 {
@@ -2054,7 +2056,7 @@ static void qp_lane_flip(void)
 	struct tbv_path *ab1, *ba1, *ab2, *ba2, *pa, *ap;
 	struct tbv_rail *lane1, *old;
 	struct tbv_peer *b1, *b2;
-	struct tbv_qp routed, on_lane1, direct;
+	struct tbv_qp routed, on_lane1, direct, stale;
 	struct tbv_path *path;
 	bool counted, sel;
 
@@ -2111,8 +2113,27 @@ static void qp_lane_flip(void)
 	assert(!tbv_route_link_exclusive_locked(b1));
 	path = tbv_select_native_data_path_for_qp_locked(&on_lane1);
 	assert(path == &lane1->path && put_on(path, b1));
-	ba1->rail->ready = true;
+	/*
+	 * The other way round: lane 0, down, kept its last flag, clear, and
+	 * live lane 1 is flagged. A QP bound to lane 0 moves all the same.
+	 */
 	ba1->route_exclusive_remote = false;
+	lane1->path.route_exclusive_remote = true;
+	assert(tbv_route_link_exclusive_locked(b1) &&
+	       !tbv_route_path_exclusive(ba1));
+	stale = (struct tbv_qp){ .owner = &B.st, .rail = ba1->rail,
+				 .route_dst = P.node };
+	assert(tbv_qp_routed_rebind_locked(&stale, b1, &old, &counted) ==
+	       TBV_QP_REBIND_MOVED);
+	assert(old == ba1->rail && stale.rail->peer == b2);
+	unbind(stale.rail, stale.rail_binding_counted);
+	lane1->path.route_exclusive_remote = false;
+	ba1->rail->ready = true;
+	/* Nothing flagged: it stays. */
+	stale = (struct tbv_qp){ .owner = &B.st, .rail = ba1->rail,
+				 .route_dst = P.node };
+	assert(tbv_qp_routed_rebind_locked(&stale, b1, &old, &counted) ==
+	       TBV_QP_REBIND_STAY && !old && stale.rail == ba1->rail);
 	mutex_unlock(&B.st.lock);
 	done();
 }

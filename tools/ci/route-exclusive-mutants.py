@@ -208,8 +208,12 @@ MUTANTS = {
     'qp-read-response-routed-shortcut': ('kernel/ibdev.c', [
         ("\tif (usable && !routed)\n\t\treturn rx_path;", "\tif (usable)\n\t\treturn rx_path;")]),
     'qp-rebind-any-link': ('kernel/ibdev.c', [(
-        "\t    !rail->peer->remote_host_known ||\n\t    !tbv_route_path_exclusive(&rail->path)) {",
+        "\t    !rail->peer->remote_host_known ||\n\t    !(tbv_route_path_exclusive(&rail->path) ||\n\t      tbv_route_link_exclusive_locked(rail->peer))) {",
         "\t    !rail->peer->remote_host_known) {")]),
+    # Only the QP's own lane's flag moves it (combined review finding 4).
+    'qp-rebind-lane-only': ('kernel/ibdev.c', [(
+        "\t    !(tbv_route_path_exclusive(&rail->path) ||\n\t      tbv_route_link_exclusive_locked(rail->peer))) {",
+        "\t    !tbv_route_path_exclusive(&rail->path)) {")]),
     'qp-rebind-not-called': ('kernel/ibdev.c', [
         ("\t\tif (ok)\n\t\t\tres = tbv_qp_rebind_routed(found, &moved[nmoved]);\n", "")]),
 

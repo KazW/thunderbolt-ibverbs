@@ -3638,7 +3638,9 @@ enum tbv_qp_rebind {
  * as long as the route itself rides out a silent link, and then goes to
  * ERR (LOST): a normal link that stays heard but cannot take QPs (not
  * ready one way, for one) keeps the route up and would keep it waiting
- * for good. STAY: not routed, or its link is not exclusive. The caller
+ * for good. STAY: not routed, or its link is not exclusive: neither its
+ * own rail's flag nor that of any live rail of the link (a rail that is
+ * not live keeps the flag it heard last). The caller
  * holds post_lock, as other writers of tqp->rail do, and state->lock.
  */
 static enum tbv_qp_rebind tbv_qp_routed_rebind_locked(struct tbv_qp *tqp,
@@ -3657,7 +3659,8 @@ static enum tbv_qp_rebind tbv_qp_routed_rebind_locked(struct tbv_qp *tqp,
 	*old_counted = false;
 	if (!READ_ONCE(tqp->route_dst) || !rail || !rail->peer ||
 	    !rail->peer->remote_host_known ||
-	    !tbv_route_path_exclusive(&rail->path)) {
+	    !(tbv_route_path_exclusive(&rail->path) ||
+	      tbv_route_link_exclusive_locked(rail->peer))) {
 		tqp->route_rebind_since = 0;
 		return TBV_QP_REBIND_STAY;
 	}
