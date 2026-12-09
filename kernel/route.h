@@ -162,6 +162,12 @@ struct tbv_route_state {
 	spinlock_t rx_lock;
 	struct list_head rx_queue;
 	u32 rx_queued;
+	/*
+	 * A neighbour set or cleared TBV_NATIVE_ROUTE_F_EXCLUSIVE on a rail:
+	 * rx_work or adv_work applies it (expiry, FIB, QP check), whether
+	 * or not the queue had room for the frame.
+	 */
+	atomic_t excl_changed;
 	atomic_t relay_inflight;
 	struct dentry *debugfs_routes;
 	struct dentry *debugfs_force;

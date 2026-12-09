@@ -50,9 +50,8 @@ MODULE_PARM_DESC(route_exclusive,
 struct tbv_route_rx_item {
 	struct list_head node;
 	u8 from[16];
-	/* It came over an exclusive link; whether that changed with it. */
+	/* It came over an exclusive link. */
 	bool exclusive;
-	bool excl_changed;
 	struct tbv_native_route_adv adv;
 };
 
@@ -595,13 +594,14 @@ static void tbv_route_rx_work(struct work_struct *work)
 	LIST_HEAD(items);
 	bool changed = false;
 	bool fib_changed = false;
-	bool excl_changed = false;
+	bool excl_changed;
 	unsigned long flags;
 
 	spin_lock_irqsave(&rs->rx_lock, flags);
 	list_splice_init(&rs->rx_queue, &items);
 	rs->rx_queued = 0;
 	spin_unlock_irqrestore(&rs->rx_lock, flags);
+	excl_changed = atomic_xchg(&rs->excl_changed, 0);
 
 	mutex_lock(&state->lock);
 	while (!list_empty(&items)) {
@@ -609,7 +609,6 @@ static void tbv_route_rx_work(struct work_struct *work)
 			list_first_entry(&items, struct tbv_route_rx_item, node);
 
 		list_del(&it->node);
-		excl_changed |= it->excl_changed;
 		changed |= tbv_route_apply_adv_locked(rs, it->from, &it->adv,
 						      it->exclusive);
 		kfree(it);
@@ -663,13 +662,14 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 	/* Set under state->lock when the link negotiated; checked again. */
 	memcpy(it->from, peer->remote_host_id, 16);
 	own = !memcmp(it->adv.host_id, it->from, 16) && !it->adv.hops;
-	it->excl_changed = false;
 	if (own) {
 		bool remote = it->adv.flags & TBV_NATIVE_ROUTE_F_EXCLUSIVE;
 
-		it->excl_changed = READ_ONCE(path->route_exclusive_remote) !=
-				   remote;
-		WRITE_ONCE(path->route_exclusive_remote, remote);
+		if (READ_ONCE(path->route_exclusive_remote) != remote) {
+			WRITE_ONCE(path->route_exclusive_remote, remote);
+			/* For rx_work or adv_work, even if @it is dropped. */
+			atomic_set(&rs->excl_changed, 1);
+		}
 	}
 	it->exclusive = tbv_route_path_exclusive(path);
 	/* tbv_route_rail_heard_locked() sees the flag with route_heard. */
@@ -682,6 +682,8 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 		spin_unlock_irqrestore(&rs->rx_lock, flags);
 		atomic64_inc(&rs->adv_rx_dropped);
 		kfree(it);
+		if (atomic_read(&rs->excl_changed))
+			queue_work(state->workqueue, &rs->rx_work);
 		return;
 	}
 	list_add_tail(&it->node, &rs->rx_queue);
@@ -770,6 +772,7 @@ static void tbv_route_adv_work(struct work_struct *work)
 	u32 *lens;
 	bool truncated = false;
 	bool fib_changed;
+	bool excl_changed;
 
 	if (READ_ONCE(rs->stopping))
 		return;
@@ -794,6 +797,8 @@ static void tbv_route_adv_work(struct work_struct *work)
 	own_len[1] = tbv_native_route_build(own[1], 256, self);
 	self->flags &= ~TBV_NATIVE_ROUTE_F_EXCLUSIVE;
 
+	/* A neighbour's flag changed (tbv_route_rx_adv()); rx_work may not. */
+	excl_changed = atomic_xchg(&rs->excl_changed, 0);
 	mutex_lock(&state->lock);
 	fib_changed = tbv_route_expire_locked(rs);
 	fib_changed = tbv_route_fib_update_locked(rs) || fib_changed;
@@ -860,7 +865,7 @@ static void tbv_route_adv_work(struct work_struct *work)
 	}
 	mutex_unlock(&state->lock);
 
-	if (fib_changed)
+	if (fib_changed || excl_changed)
 		tbv_route_schedule_qp_check(rs);
 out:
 	kfree(own);

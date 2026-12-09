@@ -190,6 +190,14 @@ static void list_splice_init(struct list_head *list, struct list_head *head)
 typedef struct { int counter; } atomic_t;
 typedef struct { long long counter; } atomic64_t;
 #define atomic_read(v) ((v)->counter)
+#define atomic_set(v, i) ((v)->counter = (i))
+static int atomic_xchg(atomic_t *v, int n)
+{
+	int old = v->counter;
+
+	v->counter = n;
+	return old;
+}
 #define atomic_inc(v) ((v)->counter++)
 #define atomic_dec(v) ((v)->counter--)
 #define atomic_sub(n, v) ((v)->counter -= (n))
@@ -1336,6 +1344,63 @@ static void old_build(void)
 	done();
 }
 
+/*
+ * B's RX queue is full when A's first flagged advertisement comes: the
+ * frames are dropped, but B applies the change at once all the same, in
+ * rx_work, or in its own next round (adv_work) when rx_work did not run.
+ */
+static void overflow(void)
+{
+	struct host A, B, C;
+	struct tbv_path *ab, *ba, *bc, *cb;
+	struct tbv_route_state *rs;
+	int k;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	use(3, &A, &B, &C);
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab, &ba);
+	cable(&B, 0xc6, 2, &C, 0x63, 1, &bc, &cb);
+	rounds(8);
+	rs = B.st.route;
+	for (k = 0; k < 2; k++) {
+		long long dropped = rs->adv_rx_dropped.counter;
+
+		assert(fib_lists(&B, &A, ba) && !ba->route_exclusive_remote);
+		excl(&A, "add 0000:67:00.0/1");
+		rs->rx_queued = TBV_ROUTE_RX_QUEUE_MAX;
+		rs->rx_work.pending = 0;
+		rs->qp_work.pending = 0;
+		rs->adv_work.work.pending = 0;
+		/* A's next round: its own advertisement, flagged, per lane. */
+		jiffies += 200;
+		g_gid = A.gid;
+		tbv_route_adv_work(&A.st.route->adv_work.work);
+		assert(rs->adv_rx_dropped.counter == dropped + 2);
+		assert(ba->route_exclusive_remote && rs->rx_work.pending);
+		assert(fib_lists(&B, &A, ba));
+		if (!k) {
+			rs->rx_work.pending = 0;
+			tbv_route_rx_work(&rs->rx_work);
+			assert(rs->adv_work.work.pending &&
+			       rs->adv_work.delay == 0);
+		} else {
+			g_gid = B.gid;
+			tbv_route_adv_work(&rs->adv_work.work);
+		}
+		assert(!atomic_read(&rs->excl_changed));
+		assert(rs->qp_work.pending);
+		assert(!fib_lists(&B, NULL, ba));
+		assert(next_hop(&B, &A, NULL) == -EHOSTUNREACH);
+		check_refs(&B);
+		rs->rx_queued = 0;
+		excl(&A, "clear");
+		rounds(8);
+	}
+	done();
+}
+
 int main(void)
 {
 	/* ROUTE_EXCLUSIVE_ONLY=<name>: one scenario, as for mutant runs. */
@@ -1353,8 +1418,9 @@ int main(void)
 	RUN("triangle", triangle());
 	RUN("silent", silent());
 	RUN("old-build", old_build());
+	RUN("overflow", overflow());
 #undef RUN
-	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours)");
+	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue)");
 	return 0;
 }
 '''
