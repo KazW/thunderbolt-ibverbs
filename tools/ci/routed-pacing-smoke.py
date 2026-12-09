@@ -557,7 +557,7 @@ static void test_send_deferral_and_ack_release(void)
 
 	/* ACK s1 after 100us -> uncharges, updates RTT/BDP max, releases s2+s3. */
 	mock_ktime_ns += 100000ULL;
-	assert(tbv_qp_complete_send_ordered(&q, 100, 0, false, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, 100, 0, false, &complete, NULL, NULL));
 	assert(q.pace_inflight == 0 && !s1.pace_charged);
 	assert(q.pace_rtt_us == 100);
 	/* BDP(40000 Mbps, 100 us) = 40000*100/32768 + 64 = 122 + 64 = 186 */
@@ -606,7 +606,7 @@ static void test_psn_order_sends_and_reads(void)
 	assert(tbv_qp_hold_send_locked(&q, &s2));
 
 	/* Complete s1, then release: r1 (101) MUST go before s2 (102). */
-	assert(tbv_qp_complete_send_ordered(&q, 100, 0, false, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, 100, 0, false, &complete, NULL, NULL));
 	tbv_qp_release_held_sends(&q);
 	assert(posted_count == 2 && posted_psns[0] == 101 && posted_psns[1] == 102);
 	assert(r1.dispatched && !r1.pace_deferred && r1.pace_charged);
@@ -1046,7 +1046,7 @@ static void test_ecn_backoff_and_aimd_recovery(void)
 
 	/* F_CONGESTED halves window once per RTT, resets acked_frames, counts ECN. */
 	init_send(&q, &s, psn++, 4 * TBV_NATIVE_DATA_MAX_PAYLOAD);
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL, NULL));
 	assert(q.pace_window == 32);
 	assert(q.pace_acked_frames == 0);
 	assert(st.data_wr_pace_backoff_ecn.counter == 1);
@@ -1054,7 +1054,7 @@ static void test_ecn_backoff_and_aimd_recovery(void)
 	/* Second F_CONGESTED within 1 RTT (< 2ms) does not halve again or add +1. */
 	mock_ktime_ns += 500000ULL;
 	init_send(&q, &s, psn++, 40 * TBV_NATIVE_DATA_MAX_PAYLOAD);
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL, NULL));
 	assert(q.pace_window == 32);
 	assert(q.pace_acked_frames == 0);
 	assert(st.data_wr_pace_backoff_ecn.counter == 1);
@@ -1062,42 +1062,42 @@ static void test_ecn_backoff_and_aimd_recovery(void)
 	/* Advance past RTT -> halves 32 -> 16 (TBV_PACE_MIN_WINDOW). */
 	mock_ktime_ns += 3000000ULL;
 	init_send(&q, &s, psn++, TBV_NATIVE_DATA_MAX_PAYLOAD);
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL, NULL));
 	assert(q.pace_window == TBV_PACE_MIN_WINDOW);
 	assert(st.data_wr_pace_backoff_ecn.counter == 2);
 
 	/* Already at MIN_WINDOW: does not go lower or increment ECN counter. */
 	mock_ktime_ns += 3000000ULL;
 	init_send(&q, &s, psn++, TBV_NATIVE_DATA_MAX_PAYLOAD);
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, true, &complete, NULL, NULL));
 	assert(q.pace_window == TBV_PACE_MIN_WINDOW);
 	assert(st.data_wr_pace_backoff_ecn.counter == 2);
 
 	/* Retried non-congested completion does NOT trigger additive increase. */
 	init_send(&q, &s, psn++, 16 * TBV_NATIVE_DATA_MAX_PAYLOAD);
 	s.retries = 1;
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL, NULL));
 	assert(q.pace_window == TBV_PACE_MIN_WINDOW);
 	assert(q.pace_acked_frames == 0);
 
 	/* Clean completions recover +1/window all the way back to pace_max_window (32). */
 	init_send(&q, &s, psn++, 8 * TBV_NATIVE_DATA_MAX_PAYLOAD);
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL, NULL));
 	assert(q.pace_window == 16 && q.pace_acked_frames == 8);
 	init_send(&q, &s, psn++, 8 * TBV_NATIVE_DATA_MAX_PAYLOAD);
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL, NULL));
 	assert(q.pace_window == 17 && q.pace_acked_frames == 0);
 
 	while (q.pace_window < q.pace_max_window) {
 		init_send(&q, &s, psn++, TBV_NATIVE_DATA_MAX_PAYLOAD);
 		assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false,
-						    &complete, NULL));
+						    &complete, NULL, NULL));
 	}
 	assert(q.pace_window == 32);
 
 	/* Further clean completions stay capped at pace_max_window. */
 	init_send(&q, &s, psn++, 64 * TBV_NATIVE_DATA_MAX_PAYLOAD);
-	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL));
+	assert(tbv_qp_complete_send_ordered(&q, s.psn, 0, false, &complete, NULL, NULL));
 	assert(q.pace_window == 32);
 
 	/* RDMA_READ_RESP completion: congested halves, clean recovers. */
@@ -1243,9 +1243,42 @@ static void test_fail_unresent_on_exclusive(void)
 	assert(!s1.completions && st.data_wr_timeout.counter == 1);
 }
 
+/*
+ * tbv_send_fail_posted() reports only a failure it made: a send answered
+ * between its caller's look and the call (ready with status 0, pending
+ * behind an older one) is not failed, so nothing counts or logs it.
+ */
+static void test_fail_posted_answered(void)
+{
+	struct tbv_state st;
+	struct tbv_qp q;
+	struct tbv_send_ctx s0, s1;
+	LIST_HEAD(complete);
+	bool set = false;
+
+	init_qp(&q, &st, 7, 10000);
+	init_send(&q, &s0, 100, 64);
+	init_send(&q, &s1, 101, 64);
+	/* s1 ACKed: ready with status 0, held behind s0. */
+	assert(tbv_qp_complete_send_ordered(&q, 101, 0, false, &complete, NULL, &set));
+	assert(set && list_empty(&complete) && s1.ready && !s1.completion_status);
+	/* Found again, but it was ready: not set. */
+	assert(tbv_qp_complete_send_ordered(&q, 101, -EIO, false, &complete, NULL, &set));
+	assert(!set && !s1.completion_status && list_empty(&complete));
+	assert(!tbv_qp_complete_send_ordered(&q, 105, 0, false, &complete, NULL, &set) && !set);
+	assert(!tbv_send_fail_posted(&s1, -ETIMEDOUT));
+	assert(!s1.completion_status && !s1.completions && s1.refs == 1);
+	/* s0 fails: set, and s1 follows with its own status. */
+	assert(tbv_send_fail_posted(&s0, -ETIMEDOUT));
+	assert(s0.completions == 1 && s0.completion_status == -ETIMEDOUT);
+	assert(s1.completions == 1 && !s1.completion_status);
+	assert(list_empty(&q.pending_sends));
+}
+
 int main(void)
 {
 	test_fail_unresent_on_exclusive();
+	test_fail_posted_answered();
 	test_admit_and_large_msg();
 	test_send_deferral_and_ack_release();
 	test_psn_order_sends_and_reads();
@@ -1259,7 +1292,7 @@ int main(void)
 	test_ecn_backoff_and_aimd_recovery();
 	test_relay_congested_marking();
 	assert(warn_count == 0);
-	puts("routed pacing: PASS (window admit, large-msg no-deadlock, PSN order, RNR/unpost/flush/reset, RTT/BDP, once-per-RTT backoff, ECN AIMD, relay marking, exclusive-link failure skips an RNR wait)");
+	puts("routed pacing: PASS (window admit, large-msg no-deadlock, PSN order, RNR/unpost/flush/reset, RTT/BDP, once-per-RTT backoff, ECN AIMD, relay marking, exclusive-link failure skips an RNR wait, only a failure made is reported)");
 	return 0;
 }
 '''

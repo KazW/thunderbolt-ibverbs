@@ -265,6 +265,13 @@ MUTANTS = {
         ("\t\t\t\tif (send->rnr_waiting) {\n\t\t\t\t\tsend = NULL;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n",
          "\t\t\t\tif (send->rnr_waiting) {\n\t\t\t\t\tsend = NULL;\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n")],
         'tools/ci/routed-pacing-smoke.py'),
+    # A send answered meanwhile counts as failed (combined review finding 2).
+    'send-fail-posted-counts-answered': ('kernel/ibdev.c', [
+        ("\treturn set;\n}", "\treturn true;\n}")],
+        'tools/ci/routed-pacing-smoke.py'),
+    'complete-ordered-never-sets': ('kernel/ibdev.c', [
+        ("\t\t\tset = true;\n", "")],
+        'tools/ci/routed-pacing-smoke.py'),
 
     # --- One wait for all the QPs moved (review 2 B) ---
     # The resend waits for the release: a busy QP's references never drain.

@@ -2265,14 +2265,22 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 	}
 }
 
+/*
+ * Completes the pending send numbered @psn with @status, unless it is
+ * ready already, and moves the ready sends at the head to @complete.
+ * Returns whether a send numbered @psn was pending; *@set_out, if given,
+ * whether this call set its status (it was not ready yet).
+ */
 static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 					 int status, bool congested,
 					 struct list_head *complete,
-					 struct tbv_send_ctx **matched_out)
+					 struct tbv_send_ctx **matched_out,
+					 bool *set_out)
 {
 	struct tbv_send_ctx *send;
 	unsigned long flags;
 	bool found = false;
+	bool set = false;
 
 	if (matched_out)
 		*matched_out = NULL;
@@ -2308,9 +2316,12 @@ static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 			tbv_pace_uncharge_locked(&tqp->pace_inflight,
 						 &send->pace_charged,
 						 send->nfrags);
+			set = true;
 		}
 		break;
 	}
+	if (set_out)
+		*set_out = set;
 	if (!found) {
 		spin_unlock_irqrestore(&tqp->lock, flags);
 		return false;
@@ -5529,7 +5540,7 @@ static void tbv_send_tx_done(void *ctx, int status)
 		struct tbv_send_ctx *pos;
 
 		if (tbv_qp_complete_send_ordered(tqp, send->psn, status, false,
-						 &complete, NULL)) {
+						 &complete, NULL, NULL)) {
 			while (!list_empty(&complete)) {
 				pos = list_first_entry(&complete,
 						       struct tbv_send_ctx,
@@ -8090,15 +8101,17 @@ err_put_qp:
 
 /*
  * Fails posted @send with @status: reported behind the requests before it.
- * False when @send is no longer pending.
+ * False when @send is no longer pending, or was answered (ready) already:
+ * then this did not fail it.
  */
 static bool tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
 {
 	LIST_HEAD(complete);
 	struct tbv_send_ctx *pos;
+	bool set;
 
 	if (!tbv_qp_complete_send_ordered(send->tqp, send->psn, status, false,
-					  &complete, NULL))
+					  &complete, NULL, &set))
 		return false;
 	while (!list_empty(&complete)) {
 		pos = list_first_entry(&complete, struct tbv_send_ctx, node);
@@ -8106,7 +8119,7 @@ static bool tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
 		tbv_send_complete(pos, pos->completion_status);
 		tbv_send_ctx_put(pos);
 	}
-	return true;
+	return set;
 }
 
 /*
@@ -11985,7 +11998,7 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 			saw_ack = tbv_qp_complete_send_ordered(
 				tqp, hdr->psn, status,
 				!!(hdr->flags & TBV_NATIVE_DATA_F_CONGESTED),
-				&acked, &matched_send);
+				&acked, &matched_send, NULL);
 			break;
 		case TBV_NATIVE_SEND_ACK_RNR:
 			status = -EAGAIN;
@@ -11997,7 +12010,7 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 			status = -EIO;
 			saw_ack = tbv_qp_complete_send_ordered(
 				tqp, hdr->psn, status, false, &acked,
-				&matched_send);
+				&matched_send, NULL);
 			break;
 		default:
 			mutex_unlock(&tqp->ack_lock);
@@ -12213,7 +12226,7 @@ static int tbv_dmabuf_send_finish(void *context, int status)
 	stale = gen != tbv_qp_reset_gen(tqp);
 	if (!stale)
 		tbv_qp_complete_send_ordered(tqp, send->psn, status, false,
-					     &complete, NULL);
+					     &complete, NULL, NULL);
 	while (!list_empty(&complete)) {
 		struct tbv_send_ctx *pos = list_first_entry(&complete,
 							 struct tbv_send_ctx, node);

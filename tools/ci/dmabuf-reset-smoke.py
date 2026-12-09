@@ -180,7 +180,8 @@ static void tbv_send_ctx_put(struct tbv_send_ctx *s) { assert(s->refs-- > 0); }
 static void tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn, int status,
 					 bool congested,
 					 struct list_head *complete,
-					 struct tbv_send_ctx **matched)
+					 struct tbv_send_ctx **matched,
+					 bool *set)
 {
 	struct tbv_send_ctx *s = list_empty(&tqp->pending_sends) ? NULL :
 		list_first_entry(&tqp->pending_sends, struct tbv_send_ctx, node);
@@ -188,6 +189,8 @@ static void tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn, int status
 	(void)congested;
 	if (matched)
 		*matched = NULL;
+	if (set)
+		*set = s && s->psn == psn;
 	if (!s || s->psn != psn)
 		return;
 	s->completion_status = status;
