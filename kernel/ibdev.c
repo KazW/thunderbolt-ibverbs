@@ -2953,12 +2953,13 @@ static bool tbv_resolve_dest_host_locked(struct tbv_state *state,
 /*
  * The link (peer) to @host for a QP: one with a bindable rail, those on
  * @home's NHI first, then the one with the fewest bound QPs, not counting
- * the QP's own binding (@own, @own_counted).
+ * the QP's own binding (@own, @own_counted). Never @skip.
  */
 static struct tbv_peer *
 tbv_pick_peer_for_host_locked(struct tbv_state *state, const u8 host[16],
 			      const struct tbv_peer *home,
-			      const struct tbv_rail *own, bool own_counted)
+			      const struct tbv_rail *own, bool own_counted,
+			      const struct tbv_peer *skip)
 {
 	struct tbv_peer *chosen = NULL;
 	bool chosen_near = false;
@@ -2973,7 +2974,7 @@ tbv_pick_peer_for_host_locked(struct tbv_state *state, const u8 host[16],
 		bool near;
 		u32 qps = 0;
 
-		if (!pos->remote_host_known ||
+		if (pos == skip || !pos->remote_host_known ||
 		    memcmp(pos->remote_host_id, host, 16))
 			continue;
 		list_for_each_entry(rail, &pos->rails, node) {
@@ -3206,7 +3207,7 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 		dst_node = tbv_route_host_node_locked(state, host);
 
 	chosen = tbv_pick_peer_for_host_locked(state, host, home, tqp->rail,
-					       tqp->rail_binding_counted);
+					       tqp->rail_binding_counted, NULL);
 	ret = tbv_qp_route_locked(tqp, state, dst_node, chosen != NULL,
 				  via, route_dst, route_via, route_bw_mbps);
 	if (ret) {
@@ -3217,7 +3218,8 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 	if (*route_dst) {
 		chosen = tbv_pick_peer_for_host_locked(state, via, home,
 						       tqp->rail,
-						       tqp->rail_binding_counted);
+						       tqp->rail_binding_counted,
+						       NULL);
 		if (!chosen || !tbv_peer_multihop_locked(chosen)) {
 			pr_warn_ratelimited("qp %u: no multi-hop link to relay host %16phN\n",
 					    tqp->base.qp_num, via);
@@ -3244,9 +3246,45 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 }
 
 /*
+ * For @rail on a loop cable back to this host: the link (peer) at the
+ * cable's other end, or NULL. That end is a peer of its own, to this host
+ * too, and stays data-ready until its own removal runs, though the cable
+ * is gone. It is the one whose rail negotiated with @rail: the incarnation
+ * tags each end sent the other in HELLO (TBV_NATIVE_WIRE_CAP_RAIL_DOWN,
+ * which every rail of this module sends), one way or the other, as a stale
+ * reset may have given one end a new tag the other has not seen yet. Tags
+ * come from one sequence per module load, so the rails of this host never
+ * share one.
+ */
+static struct tbv_peer *
+tbv_loop_cable_other_end_locked(struct tbv_state *state,
+				const struct tbv_rail *rail)
+{
+	struct tbv_peer *pos;
+	struct tbv_rail *r;
+
+	lockdep_assert_held(&state->lock);
+
+	if (!rail->peer || !tbv_peer_is_self_locked(rail->peer))
+		return NULL;
+	list_for_each_entry(pos, &state->peers, node) {
+		if (pos == rail->peer || !tbv_peer_is_self_locked(pos))
+			continue;
+		list_for_each_entry(r, &pos->rails, node)
+			if ((rail->remote_tag &&
+			     r->local_tag == rail->remote_tag) ||
+			    (rail->local_tag &&
+			     r->remote_tag == rail->local_tag))
+				return pos;
+	}
+	return NULL;
+}
+
+/*
  * Another link to the host @rail leads to, for a QP bound to @rail, which
  * is going away: a referenced, counted rail of the link picked as for a
- * new binding, or NULL. Not for a routed QP (the routing table decides
+ * new binding, or NULL. Never the other end of @rail's own loop cable,
+ * which goes with it. Not for a routed QP (the routing table decides
  * where its relay is) nor with DMA-BUF verbs (a transfer runs on the bound
  * rail itself).
  */
@@ -3267,7 +3305,9 @@ tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
 		return NULL;
 	peer = tbv_pick_peer_for_host_locked(tqp->owner,
 					     rail->peer->remote_host_id, home,
-					     rail, tqp->rail_binding_counted);
+					     rail, tqp->rail_binding_counted,
+					     tbv_loop_cable_other_end_locked(
+						     tqp->owner, rail));
 	if (!peer)
 		return NULL;
 	return tbv_select_peer_rail_locked(peer, counted);
@@ -3701,7 +3741,7 @@ tbv_select_gsi_path_locked(struct tbv_qp *tqp, const union ib_gid *dgid,
 	    tbv_resolve_dest_host_locked(tqp->owner, dgid, local, home, host,
 					 &gid_missed)) {
 		peer = tbv_pick_peer_for_host_locked(tqp->owner, host, home,
-						     NULL, false);
+						     NULL, false, NULL);
 		if (peer && peer != home)
 			list_for_each_entry(rail, &peer->rails, node) {
 				/* MADs are taken in by the rail's ib_device. */

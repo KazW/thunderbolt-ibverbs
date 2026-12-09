@@ -14,9 +14,10 @@ def split_functions(names):
 
 
 body = functions(ibdev, ('tbv_rail_bindable_locked', 'tbv_qp_rr_distance',
+                         'tbv_peer_is_self_locked',
                          'tbv_peer_same_nhi')) + "\n" + split_functions(
     ('tbv_select_peer_rail_locked', 'tbv_pick_peer_for_host_locked',
-     'tbv_qp_sibling_rail_locked'))
+     'tbv_loop_cable_other_end_locked', 'tbv_qp_sibling_rail_locked'))
 shim = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -24,6 +25,7 @@ shim = r'''
 #include <stdint.h>
 #include <string.h>
 typedef uint32_t u32;
+typedef uint16_t u16;
 typedef uint8_t u8;
 #define U32_MAX 0xffffffffu
 #define READ_ONCE(x) (x)
@@ -48,7 +50,8 @@ enum ib_qp_state { IB_QPS_RESET, IB_QPS_INIT, IB_QPS_RTR, IB_QPS_RTS,
 enum ib_qp_type { IB_QPT_GSI = 1, IB_QPT_RC = 2 };
 struct tb { int unused; };
 struct tb_xdomain { struct tb *tb; };
-struct tbv_state { int lock; struct list_head peers; };
+struct tbv_state { int lock; struct list_head peers;
+		   u8 native_host_id[16]; };
 struct tbv_peer {
 	struct list_head node;
 	struct tbv_state *state;
@@ -63,6 +66,8 @@ struct tbv_rail {
 	struct list_head node;
 	struct tbv_peer *peer;
 	u32 rail_id;
+	u16 local_tag;
+	u16 remote_tag;
 	bool removing;
 	bool ready;
 	struct tbv_ibdev *ibdev;
@@ -123,6 +128,92 @@ static void setup(void)
 	dmabuf = false;
 }
 
+/*
+ * Loop cables back to this host (host id 5). Peer 0: this device's link
+ * to host B (NHI 0). Cable 1: peers 1 and 2, both ends on NHI 0, which
+ * negotiated with each other (tags 0x10 and 0x11). Cable 2: peers 3 and
+ * 4, both on NHI 1 (tags 0x20 and 0x21). The QP of device 0 is bound to
+ * peer 1's rail: cable 1 is pulled, and peer 2, its other end, is still
+ * data-ready and on the QP's NHI.
+ */
+static struct tbv_peer lpeers[5];
+static struct tbv_rail lrails[5];
+static struct tbv_ibdev ldevs[5];
+static struct tb_xdomain lxd[5];
+
+static void setup_loop(int cables)
+{
+	static const u16 tags[5][2] = {
+		{ 0, 0 }, { 0x10, 0x11 }, { 0x11, 0x10 },
+		{ 0x20, 0x21 }, { 0x21, 0x20 },
+	};
+	int n = cables == 2 ? 5 : 3;
+
+	memset(&state, 0, sizeof(state));
+	memset(state.native_host_id, 5, 16);
+	INIT_LIST_HEAD(&state.peers);
+	for (int i = 0; i < n; i++) {
+		lxd[i].tb = &nhi[i < 3 ? 0 : 1];
+		lpeers[i] = (struct tbv_peer){ .state = &state, .xd = &lxd[i],
+					       .remote_host_known = true };
+		memset(lpeers[i].remote_host_id, i ? 5 : 0xb, 16);
+		INIT_LIST_HEAD(&lpeers[i].rails);
+		list_add_tail(&lpeers[i].node, &state.peers);
+		lrails[i] = (struct tbv_rail){ .peer = &lpeers[i],
+					       .local_tag = tags[i][0],
+					       .remote_tag = tags[i][1],
+					       .ready = true, .ibdev = &ldevs[i],
+					       .refcnt = { 1 } };
+		list_add_tail(&lrails[i].node, &lpeers[i].rails);
+		ldevs[i].rail = &lrails[i];
+	}
+	lrails[1].removing = true;
+	atomic_inc(&lrails[1].native_qp_bind_count);
+	qp = (struct tbv_qp){ .owner = &state, .type = IB_QPT_RC,
+			      .state = IB_QPS_RTS, .rail = &lrails[1],
+			      .rail_binding_counted = true };
+	dmabuf = false;
+}
+
+static void test_loop_cable(void)
+{
+	struct tbv_rail *next;
+	bool counted;
+
+	/* The other end of the pulled cable is found, from either tag. */
+	setup_loop(2);
+	assert(tbv_loop_cable_other_end_locked(&state, &lrails[1]) ==
+	       &lpeers[2]);
+	assert(tbv_loop_cable_other_end_locked(&state, &lrails[3]) ==
+	       &lpeers[4]);
+	assert(!tbv_loop_cable_other_end_locked(&state, &lrails[0]));
+
+	/* The QP moves to the other cable, not to its own cable's far end. */
+	next = tbv_qp_sibling_rail_locked(&qp, &ldevs[0], &lrails[1], &counted);
+	assert(next && next->peer != &lpeers[2] && counted);
+	assert(next == &lrails[3]);
+	assert(lrails[3].refcnt.refs == 2 && lrails[2].refcnt.refs == 1);
+
+	/* A stale reset gave the far end a new tag: still the far end. */
+	setup_loop(2);
+	lrails[2].local_tag = 0x99;
+	assert(tbv_loop_cable_other_end_locked(&state, &lrails[1]) ==
+	       &lpeers[2]);
+	next = tbv_qp_sibling_rail_locked(&qp, &ldevs[0], &lrails[1], &counted);
+	assert(next == &lrails[3]);
+
+	/* No other cable: no move (the QP goes to ERR). */
+	setup_loop(1);
+	assert(!tbv_qp_sibling_rail_locked(&qp, &ldevs[0], &lrails[1],
+					   &counted));
+	assert(lrails[2].refcnt.refs == 1 &&
+	       !atomic_read(&lrails[2].native_qp_bind_count));
+
+	/* A link to another host is never a loop cable's far end. */
+	setup();
+	assert(!tbv_loop_cable_other_end_locked(&state, &rails[1]));
+}
+
 int main(void)
 {
 	struct tbv_rail *next;
@@ -165,7 +256,9 @@ int main(void)
 	rails[2].ibdev = NULL;
 	assert(!tbv_qp_sibling_rail_locked(&qp, &devs[0], &rails[1], &counted));
 
-	puts("rail sibling: PASS (moves to the host's other link; none for the last link, routed, DMA-BUF, GSI, ERR)");
+	test_loop_cable();
+
+	puts("rail sibling: PASS (moves to the host's other link; none for the last link, routed, DMA-BUF, GSI, ERR, or the other end of its own loop cable)");
 	return 0;
 }
 '''
