@@ -7,10 +7,12 @@ waiting unbound for one, or in ERR), where an unbound QP's frames go, the
 binding of a waiting QP once a link to its host is back, what becomes of a
 send or READ posted while it waits, where a kept device's MADs go, which
 port event keep and adopt send in either order, which kept devices a
-reboot or an NHI unbind unregisters, and a QP created on a kept device:
-unbound, then bound at RTR by destination (direct or routed) to any
+reboot or an NHI unbind unregisters, and a QP created on a device with no
+bindable link of its own (kept without one, or its link resetting or going
+away): unbound, then bound at RTR by destination (direct or routed) to any
 device's link, failing at RTR with no link or no GRH, and afterwards moved
-or waiting as a QP on another device's link, and which device's GSI QP
+or waiting as a QP on another device's link, untouched before RTR by its
+device's link going or coming back, and which device's GSI QP
 takes the MADs this host receives: the first registered that has a GSI QP
 and the RoCE netdev, kept or linked, whatever link they came on, the next
 once it is unlisted, a loopback rail's own.
@@ -348,7 +350,8 @@ body = funcs(ibdev, (
     'tbv_ibdev_report_port',
     # Finding 4: reboot and NHI unbind.
     'tbv_ibdev_next_kept_locked', 'tbv_ibdev_reboot_locked',
-    # A QP created on a kept device, bound at RTR.
+    # A QP created on a device with no bindable link, bound at RTR.
+    'tbv_ibdev_link_bindable_locked',
     'tbv_qp_creates_unbound_locked', 'tbv_qp_rtr_needs_dest',
     'tbv_qp_route_locked', 'tbv_qp_select_dest_rail_locked',
     # Which device's GSI QP takes a received MAD, and the unlisting that
@@ -1454,13 +1457,6 @@ static void test_create_on_kept(void)
 	assert(create_qp_on(1, false) == -ENOTCONN);
 	dmabuf = false;
 
-	/* A linked device whose link is only resetting: -ENOTCONN. */
-	setup();
-	rails[1].ready = false;
-	assert(create_qp_on(1, false) == -ENOTCONN);
-	setup();
-	rails[1].removing = true;
-	assert(create_qp_on(1, false) == -ENOTCONN);
 	/* A linked device: bound at create, as before. */
 	setup();
 	assert(create_qp_on(1, false) == 0 && nq.rail == &rails[1] &&
@@ -1571,6 +1567,135 @@ static void test_bind_at_rtr(void)
 	mutex_unlock(&state.lock);
 }
 
+/*
+ * Review finding 1: device 1 is the first registered device (rdma_cm's
+ * and the MAD device) and still has its rail, but cannot bind a QP to its
+ * own link: the rail is going away (removing) or no rail of its link is
+ * ready. New connections must still be made there.
+ */
+static struct tbv_rail rail1b;
+
+static void test_create_on_resetting(void)
+{
+	/* No rail of link B ready: created unbound, nothing counted. */
+	setup();
+	rails[1].ready = false;
+	mutex_lock(&state.lock);
+	assert(!tbv_ibdev_link_bindable_locked(&devs[1]));
+	assert(tbv_ibdev_link_bindable_locked(&devs[0]));
+	assert(tbv_qp_creates_unbound_locked(&devs[1], false));
+	assert(!tbv_qp_creates_unbound_locked(&devs[0], false));
+	/* Never its GSI QP, with DMA-BUF verbs, or on a dying device. */
+	assert(!tbv_qp_creates_unbound_locked(&devs[1], true));
+	dmabuf = true;
+	assert(!tbv_qp_creates_unbound_locked(&devs[1], false));
+	dmabuf = false;
+	devs[1].dying = true;
+	assert(!tbv_qp_creates_unbound_locked(&devs[1], false));
+	devs[1].dying = false;
+	mutex_unlock(&state.lock);
+	assert(create_qp_on(1, false) == 0);
+	assert(!nq.rail && !nq.rail_binding_counted && !nq.last_host_known);
+	assert(!atomic_read(&rails[0].native_qp_bind_count) &&
+	       atomic_read(&rails[1].native_qp_bind_count) == 1);	/* qp's */
+	/* Nothing waits for it: the unpark work leaves it alone. */
+	tbv_qp_rebind_waiting(&nq);
+	assert(!nq.rail && !timeouts_now);
+	/* RTR to host B: link A, the one link to it that is ready. */
+	assert(rtr(&nq, 0x42, true) == 0);
+	assert(nq.rail == &rails[0] && nq.rail_binding_counted &&
+	       !nq.route_dst && nq.state == IB_QPS_RTR);
+	/*
+	 * Link B ready again: the QP stays on link A; when link A goes it
+	 * moves to link B, its own device's, and keeps running.
+	 */
+	rails[1].ready = true;
+	assert(nq.rail == &rails[0]);
+	rails[0].removing = true;
+	tbv_qp_release_foreign_rail(&nq, &rails[0]);
+	assert(nq.rail == &rails[1] && nq.rail_binding_counted &&
+	       nq.state == IB_QPS_RTR && !errors);
+	assert(!atomic_read(&rails[0].native_qp_bind_count) &&
+	       atomic_read(&rails[1].native_qp_bind_count) == 2);
+
+	/*
+	 * Link B's rail going away, link A up: created unbound. The removal
+	 * finishes (device 1 kept, its bound QP moved to link A): the
+	 * unbound QP is not touched. Link B comes back on a new rail, which
+	 * device 1 takes: at RTR the QP binds there, its own device's link
+	 * (on the same NHI) first.
+	 */
+	setup();
+	rails[1].removing = true;
+	assert(create_qp_on(1, false) == 0 && !nq.rail);
+	remove_link_b();
+	assert(qp.rail == &rails[0] && !devs[1].rail);
+	assert(!nq.rail && !nq.rail_binding_counted && !nq.last_host_known &&
+	       nq.state == IB_QPS_INIT);
+	add_peer(2, 1, 0xb);
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_adopt_locked(&state, &devs[1], &rails[2]);
+	mutex_unlock(&state.rail_register_lock);
+	assert(!nq.rail);
+	assert(rtr(&nq, 0x42, true) == 0);
+	assert(nq.rail == &rails[2] && nq.rail_binding_counted);
+
+	/*
+	 * Link B's rail going away, bound at RTR before the removal ends:
+	 * link A. Link A goes while link B's rail is still going away: the
+	 * QP keeps its binding until the next pass of the removal, which
+	 * finds device 1 kept, and then waits for a link to host B.
+	 */
+	setup();
+	rails[1].removing = true;
+	assert(create_qp_on(1, false) == 0);
+	assert(rtr(&nq, 0x42, true) == 0 && nq.rail == &rails[0]);
+	rails[0].removing = true;
+	tbv_qp_release_foreign_rail(&nq, &rails[0]);
+	assert(nq.rail == &rails[0] && nq.rail_binding_counted && !errors);
+	remove_link_b();
+	tbv_qp_release_foreign_rail(&nq, &rails[0]);
+	assert(!nq.rail && nq.last_host_known && nq.last_host[0] == 0xb &&
+	       nq.state == IB_QPS_RTR && !errors);
+	mutex_lock(&state.lock);
+	assert(tbv_qp_waits_for_link_locked(&nq));
+	mutex_unlock(&state.lock);
+
+	/*
+	 * Link B's rail going away while another rail of link B is ready:
+	 * the device takes no QP on its own link (tbv_select_qp_rail_locked()
+	 * returns none for a removing rail), so the QP is created unbound
+	 * and binds at RTR, to the ready rail of link B or to link A.
+	 */
+	setup();
+	rail1b = (struct tbv_rail){ .peer = &peers[1], .rail_id = 1,
+				    .ready = true, .refcnt = { 1 },
+				    .ibdev = &devs[1] };
+	rail1b.path.rail = &rail1b;
+	list_add_tail(&rail1b.node, &peers[1].rails);
+	rails[1].removing = true;
+	mutex_lock(&state.lock);
+	assert(!tbv_ibdev_link_bindable_locked(&devs[1]));
+	mutex_unlock(&state.lock);
+	assert(create_qp_on(1, false) == 0 && !nq.rail);
+	assert(rtr(&nq, 0x42, true) == 0 &&
+	       (nq.rail == &rail1b || nq.rail == &rails[0]));
+	/* The other rail ready and its own not going away: bound at create. */
+	setup();
+	rail1b = (struct tbv_rail){ .peer = &peers[1], .rail_id = 1,
+				    .ready = true, .refcnt = { 1 },
+				    .ibdev = &devs[1] };
+	rail1b.path.rail = &rail1b;
+	list_add_tail(&rail1b.node, &peers[1].rails);
+	rails[1].ready = false;
+	mutex_lock(&state.lock);
+	assert(tbv_ibdev_link_bindable_locked(&devs[1]));
+	assert(!tbv_qp_creates_unbound_locked(&devs[1], false));
+	mutex_unlock(&state.lock);
+	assert(create_qp_on(1, false) == 0 && nq.rail == &rail1b);
+	assert(!state.lock.held && !nq.post_lock.held);
+}
+
 static void test_routed_at_rtr(void)
 {
 	/* Host C, no link of this host: routed through host B, link A. */
@@ -1634,8 +1759,9 @@ int main(void)
 	test_shutdown();
 	test_create_on_kept();
 	test_bind_at_rtr();
+	test_create_on_resetting();
 	test_routed_at_rtr();
-	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a kept device is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
+	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a device with no bindable link of its own, kept or with its link resetting or going away, is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
 	return 0;
 }
 '''

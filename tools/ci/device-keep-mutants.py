@@ -26,7 +26,8 @@ tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
 tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked(),
 tbv_ibdev_reboot_locked(), tbv_mad_ibdev_locked() with
 tbv_ibdev_unlist_locked() (which device's GSI QP takes a received MAD),
-and for a QP created on a kept device
+and for a QP created on a device with no bindable link of its own (kept,
+or its link resetting) tbv_ibdev_link_bindable_locked(),
 tbv_qp_creates_unbound_locked(), tbv_qp_rtr_needs_dest() and
 tbv_qp_select_dest_rail_locked() with tbv_qp_route_locked() (the routing
 table itself is a stand-in; route-exclusive-smoke runs the real one).
@@ -324,25 +325,35 @@ MUTANTS = {
     'detach-netdev-plain-write': ('kernel/ibdev.c', [
         ("\tWRITE_ONCE(dev->netdev, NULL);", "\tdev->netdev = NULL;")]),
 
-    # --- A QP created on a kept device (tbv_qp_creates_unbound_locked()) ---
+    # --- A QP created on a device with no bindable link of its own
+    # (tbv_qp_creates_unbound_locked()): kept, or its link resetting ---
     'create-never-unbound': ('kernel/ibdev.c', [
-        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
-         "\treturn false && !dev->dying && dev->xdomain && !gsi &&")]),
+        ("\treturn !tbv_ibdev_link_bindable_locked(dev) && !dev->dying &&",
+         "\treturn false && !dev->dying &&")]),
     'create-unbound-on-linked': ('kernel/ibdev.c', [
-        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
-         "\treturn !dev->dying && dev->xdomain && !gsi &&")]),
+        ("\treturn !tbv_ibdev_link_bindable_locked(dev) && !dev->dying &&",
+         "\treturn !dev->dying &&")]),
+    'create-unbound-kept-only': ('kernel/ibdev.c', [
+        ("\treturn !tbv_ibdev_link_bindable_locked(dev) && !dev->dying &&",
+         "\treturn !dev->rail && !dev->dying &&")]),
     'create-unbound-dying': ('kernel/ibdev.c', [
-        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
-         "\treturn !dev->rail && dev->xdomain && !gsi &&")]),
+        ("\treturn !tbv_ibdev_link_bindable_locked(dev) && !dev->dying &&",
+         "\treturn !tbv_ibdev_link_bindable_locked(dev) &&")]),
     'create-unbound-loopback': ('kernel/ibdev.c', [
-        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
-         "\treturn !dev->rail && !dev->dying && !gsi &&")]),
+        ("\t       dev->xdomain && !gsi && !tbv_dmabuf_verbs_enabled();",
+         "\t       !gsi && !tbv_dmabuf_verbs_enabled();")]),
     'create-unbound-gsi': ('kernel/ibdev.c', [
-        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
-         "\treturn !dev->rail && !dev->dying && dev->xdomain &&")]),
+        ("\t       dev->xdomain && !gsi && !tbv_dmabuf_verbs_enabled();",
+         "\t       dev->xdomain && !tbv_dmabuf_verbs_enabled();")]),
     'create-unbound-dmabuf': ('kernel/ibdev.c', [
-        ("dev->xdomain && !gsi &&\n\t       !tbv_dmabuf_verbs_enabled();",
-         "dev->xdomain && !gsi;")]),
+        ("\t       dev->xdomain && !gsi && !tbv_dmabuf_verbs_enabled();",
+         "\t       dev->xdomain && !gsi;")]),
+    'link-bindable-ignores-ready': ('kernel/ibdev.c', [
+        ("\tlist_for_each_entry(rail, &home->peer->rails, node)\n\t\tif (tbv_rail_bindable_locked(rail))\n\t\t\treturn true;",
+         "\tlist_for_each_entry(rail, &home->peer->rails, node)\n\t\tif (rail)\n\t\t\treturn true;")]),
+    'link-bindable-ignores-removing': ('kernel/ibdev.c', [
+        ("\tif (!home || home->removing || !home->peer)\n\t\treturn false;\n\tlist_for_each_entry(rail, &home->peer->rails, node)",
+         "\tif (!home || !home->peer)\n\t\treturn false;\n\tlist_for_each_entry(rail, &home->peer->rails, node)")]),
     'create-qp-ignores-unbound': ('kernel/ibdev.c', [
         ("\tif (!tqp->rail && !tbv_qp_creates_unbound_locked(dev, gsi)) {",
          "\tif (!tqp->rail) {")]),

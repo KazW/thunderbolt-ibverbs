@@ -367,7 +367,8 @@ struct tbv_qp {
 	 * QP rail binding: a QP is bound to one rail from create to destroy,
 	 * or to none while its link went away and its ib_device has none
 	 * either (tbv_qp_link_lost_locked()), or to none from create to RTR
-	 * when it was created on a device kept without a link
+	 * when it was created on a device with no bindable link of its own,
+	 * kept without one or with its link resetting
 	 * (tbv_qp_creates_unbound_locked(); it binds by destination at RTR,
 	 * on any device's link). Native non-GSI QPs may be
 	 * assigned to any ready rail for the same peer so multi-QP workloads
@@ -3037,9 +3038,9 @@ tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
 
 	*counted = false;
 	/*
-	 * No rail of its own: a device whose link is resetting takes no new
-	 * QP; one kept without a link takes it unbound (decided by the caller
-	 * with tbv_qp_creates_unbound_locked()).
+	 * No rail of its own to bind to, kept without a link or with its link
+	 * resetting: the caller decides whether the QP is created unbound
+	 * (tbv_qp_creates_unbound_locked()).
 	 */
 	if (!home || home->removing)
 		return NULL;
@@ -3055,36 +3056,64 @@ tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
 }
 
 /*
+ * Whether @dev's own link can take a new data QP now, as
+ * tbv_select_qp_rail_locked() binds one: the device has a rail that is not
+ * going away; its link has a bindable rail.
+ */
+static bool tbv_ibdev_link_bindable_locked(const struct tbv_ibdev *dev)
+{
+	struct tbv_rail *home = dev->rail;
+	struct tbv_rail *rail;
+
+	lockdep_assert_held(&dev->state->lock);
+
+	if (!home || home->removing || !home->peer)
+		return false;
+	list_for_each_entry(rail, &home->peer->rails, node)
+		if (tbv_rail_bindable_locked(rail))
+			return true;
+	return false;
+}
+
+/*
  * Whether a QP of @dev, which found no rail at create, is created unbound
  * rather than failing with -ENOTCONN. rdma_cm picks the first device whose
  * GID table holds the source address and does not read the port state, and
- * a device kept without a link keeps its GIDs, so it gets new connections.
- * Such a QP binds by destination at INIT->RTR, to a link to that host on
- * any device (tbv_qp_select_dest_rail_locked(); routed QPs through the
- * routing table as any other), and is then a QP of @dev on another
- * device's link, as one routed there. Not a GSI QP (bound to its device's
- * own link), not with DMA-BUF verbs (a transfer runs on the bound rail,
- * and such a QP never moves or waits), not on a software loopback device
- * (it never routes by destination), not on a device being unregistered,
- * and not on a device whose link is only resetting (it keeps -ENOTCONN).
+ * every device keeps the RoCE netdev's GIDs whether its link is up,
+ * resetting or gone, so that device gets new connections; it is also the
+ * one that takes every received MAD (tbv_mad_ibdev_locked()), so a passive
+ * connection is made there whatever link the REQ came on. So a device with
+ * no bindable link of its own creates the QP unbound: kept without a link,
+ * or linked with its rail going away (removing) or no rail of its link
+ * ready. Such a QP binds by destination at INIT->RTR, to a link to that
+ * host on any device (tbv_qp_select_dest_rail_locked(); routed QPs through
+ * the routing table as any other), and is then a QP of @dev on another
+ * device's link, as one routed there; if that is @dev's own link, back by
+ * then, it is one of @dev's QPs as any other. Until RTR it holds no rail,
+ * so neither the removal of @dev's rail nor its return touches it. Not a
+ * GSI QP (bound to its device's own link), not with DMA-BUF verbs (a
+ * transfer runs on the bound rail, and such a QP never moves or waits),
+ * not on a software loopback device (it never routes by destination), and
+ * not on a device being unregistered.
  */
 static bool tbv_qp_creates_unbound_locked(const struct tbv_ibdev *dev,
 					  bool gsi)
 {
 	lockdep_assert_held(&dev->state->lock);
 
-	return !dev->rail && !dev->dying && dev->xdomain && !gsi &&
-	       !tbv_dmabuf_verbs_enabled();
+	return !tbv_ibdev_link_bindable_locked(dev) && !dev->dying &&
+	       dev->xdomain && !gsi && !tbv_dmabuf_verbs_enabled();
 }
 
 /*
  * Whether INIT->RTR fails for @tqp, which routing by destination gives no
  * rail (@binds false: not routed, as without a GRH). A QP created unbound
- * on a kept device binds only to its destination; without one it would
- * reach RTS with no link and no host to wait for. A QP unbound since
- * create has no last host, so the unpark work leaves it alone, and only
- * modify_qp binds it: its rail does not change under this read. A bound
- * QP, or one waiting for a link to its last host, is decided as before.
+ * (tbv_qp_creates_unbound_locked()) binds only to its destination;
+ * without one it would reach RTS with no link and no host to wait for. A
+ * QP unbound since create has no last host, so the unpark work leaves it
+ * alone, and only modify_qp binds it: its rail does not change under this
+ * read. A bound QP, or one waiting for a link to its last host, is decided
+ * as before.
  */
 static bool tbv_qp_rtr_needs_dest(const struct tbv_qp *tqp, bool binds)
 {
@@ -5137,7 +5166,7 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	mutex_lock(&state->lock);
 	tqp->rail = tbv_select_qp_rail_locked(dev, gsi,
 					      &tqp->rail_binding_counted);
-	/* On a device kept without a link: unbound until RTR. */
+	/* No bindable link of the device's own: unbound until RTR. */
 	if (!tqp->rail && !tbv_qp_creates_unbound_locked(dev, gsi)) {
 		mutex_unlock(&state->lock);
 		return -ENOTCONN;
@@ -5227,7 +5256,7 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	atomic_inc(&tqp->owner->verbs_qps);
 	tbv_dmabuf_progress_arm();
 	if (!tqp->rail)
-		pr_debug("qp %u: created on %s, kept without a link; it binds to a link to its destination at RTR\n",
+		pr_debug("qp %u: created on %s with no bindable link of its own; it binds to a link to its destination at RTR\n",
 			 qp->qp_num, dev->name);
 	return 0;
 
@@ -5491,10 +5520,10 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	 * locks. state->lock is held from choosing the rail until the
 	 * transition is validated and the binding swapped, so a rail that
 	 * starts going away meanwhile is either not chosen or found bound
-	 * (tbv_ibdev_release_rail_qps()). A QP created unbound on a device
-	 * kept without a link takes its first rail here, on any device's link
-	 * to its destination; with none, the modify fails and the QP stays in
-	 * INIT, unbound, as a QP finding no link at RTR does.
+	 * (tbv_ibdev_release_rail_qps()). A QP created unbound (its device
+	 * had no bindable link of its own) takes its first rail here, on any
+	 * device's link to its destination; with none, the modify fails and
+	 * the QP stays in INIT, unbound, as a QP finding no link at RTR does.
 	 */
 	route = (attr_mask & IB_QP_AV) && (attr_mask & IB_QP_STATE) &&
 		attr->qp_state == IB_QPS_RTR &&
@@ -5520,7 +5549,7 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 					    &next_state);
 	if (ret)
 		goto out_unlock;
-	/* Created unbound on a kept device: it needs its destination now. */
+	/* Created unbound: it needs its destination now. */
 	if (cur_state == IB_QPS_INIT && next_state == IB_QPS_RTR &&
 	    tbv_qp_rtr_needs_dest(tqp, route_rail)) {
 		ret = -ENOTCONN;
