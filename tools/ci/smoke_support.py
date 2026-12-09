@@ -22,8 +22,18 @@ def functions(source, names):
     ) for name in names)
 
 
+def scratch_dir():
+    """Where smokes and mutant runs put their temporary files: $TBV_CI_TMPDIR
+    when set, else .ci-tmp/ in the tree, never the system temp directory
+    (on some hosts a RAM-backed /tmp)."""
+    directory = Path(os.environ.get("TBV_CI_TMPDIR") or ROOT / ".ci-tmp")
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
 def run_c(name, source):
-    with tempfile.TemporaryDirectory(prefix=f"tbv-{name}-") as directory:
+    with tempfile.TemporaryDirectory(prefix=f"tbv-{name}-",
+                                     dir=scratch_dir()) as directory:
         path = Path(directory) / "smoke.c"
         binary = Path(directory) / "smoke"
         path.write_text(source)

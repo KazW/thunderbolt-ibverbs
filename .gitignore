@@ -31,3 +31,6 @@ thunderbolt-ibverbs/results/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Smoke and mutant scratch (tools/ci/smoke_support.py scratch_dir())
+.ci-tmp/
