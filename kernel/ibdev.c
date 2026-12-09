@@ -102,10 +102,16 @@ MODULE_PARM_DESC(dmabuf_host_credits,
                  "Pre-arm SEND credits for eligible aligned host MRs (default: 1)");
 #endif
 
+/*
+ * Read-only at runtime: turning it off would not release the devices kept
+ * already, and a set callback that unregisters them would run
+ * ib_unregister_device(), which waits for ULPs, under the module parameter
+ * lock. Set it at load; a reload unregisters every device anyway.
+ */
 static bool device_keep = true;
-module_param(device_keep, bool, 0644);
+module_param(device_keep, bool, 0444);
 MODULE_PARM_DESC(device_keep,
-		 "Keep an NHI's ib_device registered while the NHI is present when its link goes away; its QPs move to another link to their host (default: 1)");
+		 "Keep an NHI's ib_device registered while the NHI is present when its link goes away; its QPs move to another link to their host. Set at load only (default: 1)");
 
 const char *tbv_ibdev_roce_netdev_name(void)
 {

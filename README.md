@@ -126,7 +126,7 @@ All Strix Halo optimizations are enabled by default. A standard build exposes fi
 | `dmabuf_verbs` | `1` | `1` = DMA-BUF descriptor verbs mode (default, lowest CPU, GPU DMA-BUF MRs); `0` = native framed mode (lower small-message latency, supports RDMA READ). |
 | `lanes` | `"2"` | Lanes per cable (`2`, `1`, `auto`, or `MIN-MAX`). Two cables × two lanes = four rails. |
 | `native_domain_mask` | `~0u` | Bitmask of Thunderbolt domain indices to use (e.g. `1` or `2` to isolate a single cable). |
-| `device_keep` | `1` | An `ib_device` belongs to its NHI and lane: when its link goes away (unbind, cable pull) it stays registered with its port DOWN while the NHI is present, its QPs move to another link to their host or wait for one, and the next link on that NHI and lane takes it back. `0` = unregister it with its link, as before. |
+| `device_keep` | `1` | An `ib_device` belongs to its NHI and lane: when its link goes away (unbind, cable pull) it stays registered with its port DOWN while the NHI is present, its QPs move to another link to their host or wait for one, and the next link on that NHI and lane takes it back. `0` = unregister it with its link, as before. Read-only once loaded: set it at `modprobe`. |
 
 To switch to native framed mode for a session:
 
