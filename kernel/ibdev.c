@@ -3205,13 +3205,103 @@ static bool tbv_peer_has_gid_locked(const struct tbv_peer *peer,
 	return false;
 }
 
+/* How long a MAD sender's host is used after its last MAD. */
+#define TBV_MAD_SRC_MAX_AGE_MS (5 * 60 * 1000)
+
+static bool tbv_mad_src_fresh(const struct tbv_mad_src *src)
+{
+	return src->used &&
+	       time_before(jiffies, src->seen +
+			   msecs_to_jiffies(TBV_MAD_SRC_MAX_AGE_MS));
+}
+
+/*
+ * Notes that a MAD from @gid came in on a link to @host, straight from it:
+ * the GID's entry, else a free one, else the one heard from longest ago.
+ */
+static void tbv_mad_src_note_locked(struct tbv_state *state,
+				    const union ib_gid *gid, const u8 host[16])
+{
+	struct tbv_mad_src *slot = NULL;
+	struct tbv_mad_src *src;
+	u32 i;
+
+	lockdep_assert_held(&state->lock);
+
+	for (i = 0; i < TBV_MAD_SRCS; i++) {
+		src = &state->mad_srcs[i];
+		if (src->used && !memcmp(src->gid, gid->raw, 16)) {
+			slot = src;
+			break;
+		}
+		if (!slot || (slot->used &&
+			      (!src->used || time_before(src->seen, slot->seen))))
+			slot = src;
+	}
+	memcpy(slot->gid, gid->raw, 16);
+	memcpy(slot->host, host, 16);
+	slot->seen = jiffies;
+	slot->used = true;
+}
+
+/*
+ * The host whose link the last MAD from @gid came in on, if that was less
+ * than TBV_MAD_SRC_MAX_AGE_MS ago; an older entry is dropped.
+ */
+static bool tbv_mad_src_host_locked(struct tbv_state *state,
+				    const union ib_gid *gid, u8 host[16])
+{
+	struct tbv_mad_src *src;
+	u32 i;
+
+	lockdep_assert_held(&state->lock);
+
+	for (i = 0; i < TBV_MAD_SRCS; i++) {
+		src = &state->mad_srcs[i];
+		if (!src->used || memcmp(src->gid, gid->raw, 16))
+			continue;
+		if (!tbv_mad_src_fresh(src)) {
+			src->used = false;
+			return false;
+		}
+		memcpy(host, src->host, 16);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Drops the MAD senders noted for @host once no link leads to it: its last
+ * link went (tbv_peer_put()), or the links to it now carry another host ID
+ * (it restarted). Other hosts' entries stay.
+ */
+void tbv_ibdev_forget_host_locked(struct tbv_state *state, const u8 host[16])
+{
+	struct tbv_peer *peer;
+	u32 i;
+
+	lockdep_assert_held(&state->lock);
+
+	list_for_each_entry(peer, &state->peers, node)
+		if (peer->remote_host_known &&
+		    !memcmp(peer->remote_host_id, host, 16))
+			return;
+	for (i = 0; i < TBV_MAD_SRCS; i++)
+		if (state->mad_srcs[i].used &&
+		    !memcmp(state->mad_srcs[i].host, host, 16))
+			state->mad_srcs[i].used = false;
+}
+
 /*
  * The host that owns @dgid. This host when the GID is local. Otherwise the
- * host whose HOST_INFO lists it; failing that, the one candidate host: one
- * that has not said which GIDs it owns (a build without HOST_INFO) or said
- * it owns more than it sent. With several candidates, the host behind
- * @home, the link of the QP's device, if it is one. Sets @gid_missed when
- * no host lists the GID.
+ * host whose HOST_INFO lists it; failing that, the host whose link the last
+ * MAD from @dgid came in on, if recent (tbv_mad_src_host_locked()); every
+ * MAD goes to one device (tbv_mad_ibdev_locked()); its link need not lead
+ * to the sender, so its replies and the passive side's QPs find the client
+ * this way. Failing that, the one candidate host: one that has not said
+ * which GIDs it owns (a build without HOST_INFO) or said it owns more than
+ * it sent. With several candidates, the host behind @home, the link of the
+ * QP's device, if it is one. Sets @gid_missed when no host lists the GID.
  */
 static bool tbv_resolve_dest_host_locked(struct tbv_state *state,
 					 const union ib_gid *dgid, bool local,
@@ -3262,6 +3352,8 @@ static bool tbv_resolve_dest_host_locked(struct tbv_state *state,
 		return true;
 
 	*gid_missed = true;
+	if (tbv_mad_src_host_locked(state, dgid, host))
+		return true;
 	if (candidate && !several_candidates) {
 		memcpy(host, candidate->remote_host_id, 16);
 		return true;
@@ -4453,14 +4545,15 @@ tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
 /*
  * A MAD goes to the host that owns its destination GID, as a data QP's
  * traffic does, over a bindable rail of the link chosen for that host; no
- * GIDs are refreshed here. When no host is known to own the GID it leaves on
- * the GSI QP's own rail. The replies of the one device that takes every
- * MAD (tbv_mad_ibdev_locked()) find their host this way too, which need not
- * be the one behind its own rail. The GSI QP of a device kept without a
- * link has no rail (tbv_ibdev_keep_locked()): its MADs go by destination
- * alone, over any link to that host, so the connections it carries can
- * still disconnect; with no host for the GID they find no path. Returns a
- * referenced path.
+ * GIDs are refreshed here. A GID no host lists goes to the host the last
+ * MAD from it came from, if recent (tbv_rx_note_mad_src()); when no host is
+ * known to own the GID it leaves on the GSI QP's own rail. The replies of
+ * the one device that takes every MAD (tbv_mad_ibdev_locked()) find their
+ * host this way too, which need not be the one behind its own rail. The
+ * GSI QP of a device kept without a link has no rail
+ * (tbv_ibdev_keep_locked()): its MADs go by destination alone, over any
+ * link to that host, so the connections it carries can still disconnect;
+ * with no host for the GID they find no path. Returns a referenced path.
  */
 static struct tbv_path *
 tbv_select_gsi_path_locked(struct tbv_qp *tqp, const union ib_gid *dgid,
@@ -12367,6 +12460,33 @@ complete_ack:
 	tbv_qp_dispatch_pending_reads(tqp, NULL);
 }
 
+/*
+ * Notes the host @sgid, the sender of a MAD that came in on @rx_path, is
+ * on: the host at the far end of that link, unless the frame was relayed
+ * from a third host (routed), or the link is a software loopback or a
+ * loop cable back to this host. Every MAD goes to one device's GSI QP
+ * (tbv_mad_ibdev_locked()), whose own link need not lead to the sender;
+ * a reply to a GID no host lists in HOST_INFO goes where the request came
+ * from this way (tbv_resolve_dest_host_locked()); this holds for any
+ * number of hosts.
+ */
+static void tbv_rx_note_mad_src(struct tbv_state *state,
+				struct tbv_path *rx_path,
+				const struct tbv_native_data_header *hdr,
+				const union ib_gid *sgid)
+{
+	struct tbv_peer *peer;
+
+	if (hdr->routed || !rx_path->rail)
+		return;
+	peer = rx_path->rail->peer;
+	mutex_lock(&state->lock);
+	if (peer && peer->xd && peer->remote_host_known &&
+	    !tbv_peer_is_self_locked(peer))
+		tbv_mad_src_note_locked(state, sgid, peer->remote_host_id);
+	mutex_unlock(&state->lock);
+}
+
 static void tbv_rx_handle_mad(struct tbv_state *state, struct tbv_path *rx_path,
 			      const struct tbv_native_data_header *hdr,
 			      const void *payload)
@@ -12405,6 +12525,7 @@ static void tbv_rx_handle_mad(struct tbv_state *state, struct tbv_path *rx_path,
 		return;
 	}
 
+	tbv_rx_note_mad_src(state, rx_path, hdr, &sgid);
 	tqp = tbv_path_get_gsi_qp(rx_path);
 	if (!tqp) {
 		atomic64_inc(&state->data_rx_no_qp);

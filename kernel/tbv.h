@@ -620,6 +620,20 @@ struct tbv_configured_link {
 
 struct tbv_route_state;
 
+/*
+ * The sender GID of a MAD this host received straight from a peer host, and
+ * that host's ID: where replies to a GID no host lists in HOST_INFO go
+ * (state->mad_srcs; tbv_resolve_dest_host_locked() in ibdev.c).
+ */
+#define TBV_MAD_SRCS 32
+struct tbv_mad_src {
+	u8 gid[16];
+	u8 host[16];
+	/* jiffies of the last MAD from @gid. */
+	unsigned long seen;
+	bool used;
+};
+
 struct tbv_state {
 	struct tbv_config cfg;
 	/* Multi-hop routing (route.c); set from core init to exit. */
@@ -692,6 +706,15 @@ struct tbv_state {
 	 */
 	struct list_head mad_ibdevs;
 	/*
+	 * The host each recent MAD sender's GID came from, for GIDs no host
+	 * lists in HOST_INFO (ibdev.c): one entry per GID, at most
+	 * TBV_MAD_SRCS (the one heard from longest ago goes first), none
+	 * used after TBV_MAD_SRC_MAX_AGE_MS without a MAD, and a host's
+	 * dropped once no link leads to it (tbv_ibdev_forget_host_locked()).
+	 * Under state->lock.
+	 */
+	struct tbv_mad_src mad_srcs[TBV_MAD_SRCS];
+	/*
 	 * The netdev notifier's lock, taken under RTNL: state->ibdevs changes
 	 * and each device's netdev attach and detach once it is listed. Never
 	 * held while RTNL or rail_register_lock is taken, so
@@ -761,6 +784,7 @@ const char *tbv_ibdev_roce_netdev_name(void);
 void tbv_ibdev_kick_rails(struct tbv_state *state, bool abort_removing);
 void tbv_ibdev_release_rail_qps(struct tbv_state *state,
 				struct tbv_rail *rail);
+void tbv_ibdev_forget_host_locked(struct tbv_state *state, const u8 host[16]);
 int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 			 bool joined);
 void tbv_ibdev_rx_frame(struct tbv_state *state, struct tbv_path *rx_path,

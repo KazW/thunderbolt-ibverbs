@@ -340,6 +340,8 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 			 info->flags : 0;
 	struct tbv_peer *peer;
 	bool reset_credits;
+	bool restarted = false;
+	u8 old_host[16] = {};
 	int ret = -ENOENT;
 
 	if (!!(remote->capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
@@ -414,10 +416,19 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 				peer->host_info_queried = false;
 				peer->host_info_truncated = false;
 				peer->host_info_backoff_ms = 0;
+				memcpy(old_host, peer->remote_host_id,
+				       sizeof(old_host));
+				restarted = true;
 			}
 			memcpy(peer->remote_host_id, remote->host_id,
 			       sizeof(peer->remote_host_id));
 			peer->remote_host_known = true;
+			/*
+			 * Its old ID's MAD senders, once no link leads to
+			 * that ID.
+			 */
+			if (restarted)
+				tbv_ibdev_forget_host_locked(state, old_host);
 			if (reset_credits)
 				tbv_path_set_remote_rx_capacity(
 					&rail->path, remote->rx_ring_size,

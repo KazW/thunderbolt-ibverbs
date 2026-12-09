@@ -15,7 +15,10 @@ or waiting as a QP on another device's link, untouched before RTR by its
 device's link going or coming back, and which device's GSI QP
 takes the MADs this host receives: the first registered that has a GSI QP
 and the RoCE netdev, kept or linked, whatever link they came on, the next
-once it is unlisted, a loopback rail's own.
+once it is unlisted, a loopback rail's own; and where a reply to a GID no
+host lists goes: to the host the last MAD from that GID came from (the
+MAD sender cache: noted on receive, bounded in size and age, dropped when
+no link leads to the host), with three hosts.
 
 What the C below cannot run is checked in the source: the order of the
 removal (device kept, then its QPs released), the port events with no lock
@@ -24,8 +27,10 @@ notifiers, the work that binds waiting QPs, the post paths asking whether
 their QP waits, the netdev notifier's lock, device_keep read-only, the
 lockless dev->rail readers being gone, and create_qp and modify_qp asking
 the two decisions for a QP created on a kept device, the receive path
-asking tbv_mad_ibdev_locked() and the receive WC's P_Key index, and
-state->mad_ibdevs kept in registration order under state->lock. Those are
+asking tbv_mad_ibdev_locked() and the receive WC's P_Key index,
+state->mad_ibdevs kept in registration order under state->lock, the
+receive path noting each MAD's sender, and a peer's removal and a host's
+restart dropping its senders. Those are
 regex checks only: they prove the text is there, not what it does at run
 time.
 
@@ -38,6 +43,8 @@ from smoke_support import ROOT, run_c
 
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 peer_c = (ROOT / 'kernel/peer.c').read_text()
+native_control_c = (ROOT / 'kernel/native_control.c').read_text()
+tbv_h = (ROOT / 'kernel/tbv.h').read_text()
 
 
 def func(source, name):
@@ -291,6 +298,26 @@ assert 'WRITE_ONCE(dev->netdev, ndev);' in func(ibdev, 'tbv_ibdev_attach_netdev'
     'WRITE_ONCE(dev->netdev, NULL);' in func(ibdev, 'tbv_ibdev_detach_netdev'), \
     "ibdev.c: a device's netdev is written for the receive path's lockless read"
 
+# MAD senders (review finding 2): every received MAD notes the host its
+# sender is on, after its GIDs are parsed and before it is handed to the
+# MAD device; a host's senders go once no link leads to it.
+assert re.search(r'tbv_rx_note_mad_src\(state, rx_path, hdr, &sgid\);\s*'
+                 r'tqp = tbv_path_get_gsi_qp\(rx_path', rx_mad) and \
+    at(rx_mad, 'ret = tbv_gsi_meta_parse(', 'receive') < at(rx_mad, 'tbv_rx_note_mad_src(', 'receive'), \
+    "ibdev.c: a received MAD notes its sender's host"
+assert re.search(r'struct tbv_state \{[^}]*?struct tbv_mad_src mad_srcs\[TBV_MAD_SRCS\];', tbv_h), \
+    'tbv.h: the MAD sender cache is a bounded array in tbv_state'
+assert re.search(r'list_del_init\(&peer->node\);[^}]*?if \(peer->remote_host_known\)\s*'
+                 r'tbv_ibdev_forget_host_locked\(state,\s*peer->remote_host_id\);\s*\}\s*'
+                 r'mutex_unlock\(&state->lock\);', func(peer_c, 'tbv_peer_put')), \
+    "peer.c: a link's removal drops its host's MAD senders under state->lock"
+apply_remote = func(native_control_c, 'tbv_native_control_apply_remote')
+assert re.search(r'memcpy\(old_host, peer->remote_host_id,\s*sizeof\(old_host\)\);\s*restarted = true;\s*\}\s*'
+                 r'memcpy\(peer->remote_host_id, remote->host_id,', apply_remote) and \
+    re.search(r'peer->remote_host_known = true;\s*(?:/\*[^*]*(?:\*(?!/)[^*]*)*\*/\s*)?'
+              r'if \(restarted\)\s*tbv_ibdev_forget_host_locked\(state, old_host\);', apply_remote), \
+    "native_control.c: a restarted host's old ID loses its MAD senders once no link carries it"
+
 # A QP created on a kept device: create_qp lets it be unbound, modify_qp
 # binds it at INIT->RTR by destination or refuses RTS without a rail.
 create = ibdev[ibdev.index('\nstatic int tbv_create_qp(struct ib_qp *qp,'):]
@@ -322,6 +349,8 @@ assert re.search(r'ret = tbv_qp_select_dest_rail_locked\(tqp, dev, &attr->ah_att
 # --- Run -------------------------------------------------------------------
 
 lost_enum = re.search(r'^enum tbv_qp_link_lost \{[\s\S]*?^\};', ibdev, re.M).group(0)
+mad_src_decl = re.search(r'^#define TBV_MAD_SRCS \d+\nstruct tbv_mad_src \{[\s\S]*?^\};', tbv_h, re.M).group(0)
+mad_src_age = re.search(r'^#define TBV_MAD_SRC_MAX_AGE_MS .*$', ibdev, re.M).group(0)
 unpost_enum = re.search(r'^enum tbv_unpost \{[\s\S]*?^\};', ibdev, re.M).group(0)
 body = funcs(ibdev, (
     'tbv_to_ibdev', 'tbv_qp_rr_distance', 'tbv_ibdev_rail_publish_ready_locked',
@@ -346,6 +375,9 @@ body = funcs(ibdev, (
     # Finding 2: a kept device's MADs.
     'tbv_peer_has_gid_locked', 'tbv_resolve_dest_host_locked',
     'tbv_select_gsi_path_locked',
+    # Review finding 2: the MAD sender cache.
+    'tbv_mad_src_fresh', 'tbv_mad_src_note_locked', 'tbv_mad_src_host_locked',
+    'tbv_ibdev_forget_host_locked', 'tbv_rx_note_mad_src',
     # Finding 3: port events.
     'tbv_ibdev_report_port',
     # Finding 4: reboot and NHI unbind.
@@ -380,6 +412,10 @@ typedef uint8_t u8;
 #define lockdep_assert_held(l) ((void)(l))
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
 #define max_t(t,a,b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
+/* HZ 1000; the tests move jiffies by hand. */
+static unsigned long jiffies = 1000;
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define msecs_to_jiffies(m) ((unsigned long)(m))
 /* A lock taken twice, or dropped unheld, fails the run. */
 struct mutex { int held; };
 SHIM void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
@@ -418,6 +454,9 @@ struct ib_device { int unused; };
 struct ib_qp { struct ib_device *device; u32 qp_num; };
 struct tb { int unused; };
 struct tb_xdomain { struct tb *tb; };
+/* Only whether a frame was relayed from a third host. */
+struct tbv_native_data_header { u8 routed; };
+@MAD_SRC_DECL@
 struct tbv_state {
 	struct mutex lock;
 	struct mutex rail_register_lock;
@@ -425,6 +464,7 @@ struct tbv_state {
 	struct list_head peers;
 	struct list_head ibdevs;
 	struct list_head mad_ibdevs;
+	struct tbv_mad_src mad_srcs[TBV_MAD_SRCS];
 	u8 native_host_id[16];
 	bool register_enabled;
 };
@@ -1743,6 +1783,211 @@ static void test_routed_at_rtr(void)
 	assert(!nq.rail && !nq.route_dst && nq.state == IB_QPS_INIT);
 }
 
+/*
+ * Review finding 2: three hosts, this one, host B on link A (device 0's,
+ * the MAD device) and host D on link B (device 1's); neither lists its
+ * GIDs in HOST_INFO.
+ */
+static void setup_three_hosts(void)
+{
+	setup_mads();
+	memset(peers[1].remote_host_id, 0xd, 16);
+}
+
+/* A MAD from the GID @gid0 (all 16 bytes) on @rail, as tbv_rx_handle_mad() notes it. */
+static void mad_from(u8 gid0, struct tbv_rail *rail, bool routed)
+{
+	struct tbv_native_data_header hdr = { .routed = routed };
+	union ib_gid gid;
+
+	memset(gid.raw, gid0, 16);
+	tbv_rx_note_mad_src(&state, &rail->path, &hdr, &gid);
+	assert(!state.lock.held);
+}
+
+/* The rail device 0's GSI QP sends a MAD for the GID @gid0 on, or NULL. */
+static struct tbv_rail *gsi0_rail_to(u8 gid0)
+{
+	struct tbv_path *path;
+	union ib_gid gid;
+
+	memset(gid.raw, gid0, 16);
+	mutex_lock(&state.lock);
+	path = tbv_select_gsi_path_locked(&gsi0, &gid, false);
+	mutex_unlock(&state.lock);
+	if (!path)
+		return NULL;
+	tbv_rail_put(path->rail);
+	return path->rail;
+}
+
+static int mad_srcs_used(void)
+{
+	int i, n = 0;
+
+	for (i = 0; i < TBV_MAD_SRCS; i++)
+		n += state.mad_srcs[i].used;
+	return n;
+}
+
+static void test_mad_srcs(void)
+{
+	union ib_gid gid;
+	u8 host[16];
+	u8 old[16];
+	int i;
+
+	/*
+	 * A REQ from host D's GID 0x77 comes in on link B and goes to device
+	 * 0: its reply went to host B, behind device 0's own link. Noted on
+	 * receive, it goes back to host D.
+	 */
+	setup_three_hosts();
+	assert(gsi0_rail_to(0x77) == &rails[0]);
+	mad_from(0x77, &rails[1], false);
+	assert(mad_srcs_used() == 1);
+	assert(gsi0_rail_to(0x77) == &rails[1]);
+	/* Another GID falls back as before. */
+	assert(gsi0_rail_to(0x78) == &rails[0]);
+	/* A host that lists the GID in HOST_INFO wins over the note. */
+	{
+		u8 gids[1][16];
+
+		memset(gids[0], 0x77, 16);
+		peers[0].host_info = TBV_HOST_INFO_KNOWN;
+		peers[0].remote_gids = gids;
+		peers[0].remote_gid_count = 1;
+		assert(gsi0_rail_to(0x77) == &rails[0]);
+		peers[0].host_info = TBV_HOST_INFO_UNKNOWN;
+		peers[0].remote_gids = NULL;
+		peers[0].remote_gid_count = 0;
+	}
+
+	/*
+	 * Device 0 kept without a link: with two candidate hosts and no
+	 * home, its reply found no host and was dropped, and a QP created
+	 * on it failed at RTR. Noted, both go to host D.
+	 */
+	setup_three_hosts();
+	rails[0].removing = true;
+	{
+		bool counted = true;
+
+		assert(tbv_ibdev_keep_locked(&state, &devs[0], &rails[0], &counted));
+		tbv_rail_release_binding(&rails[0], counted);
+	}
+	assert(!gsi0.rail && !gsi0_rail_to(0x77));
+	assert(create_qp_on(0, false) == 0 && !nq.rail);
+	assert(rtr(&nq, 0x77, true) == -EHOSTUNREACH && !nq.rail);
+	mad_from(0x77, &rails[1], false);
+	assert(gsi0_rail_to(0x77) == &rails[1]);
+	assert(rtr(&nq, 0x77, true) == 0 && nq.rail == &rails[1] &&
+	       nq.rail_binding_counted);
+
+	/*
+	 * Not noted: a frame relayed from a third host, a loop cable back
+	 * to this host, a software loopback rail, a host not known yet.
+	 */
+	setup_three_hosts();
+	mad_from(0x77, &rails[1], true);
+	assert(!mad_srcs_used());
+	memset(peers[1].remote_host_id, 5, 16);
+	mad_from(0x77, &rails[1], false);
+	assert(!mad_srcs_used());
+	memset(peers[1].remote_host_id, 0xd, 16);
+	peers[1].xd = NULL;
+	mad_from(0x77, &rails[1], false);
+	assert(!mad_srcs_used());
+	peers[1].xd = &xd[1];
+	peers[1].remote_host_known = false;
+	mad_from(0x77, &rails[1], false);
+	assert(!mad_srcs_used());
+	peers[1].remote_host_known = true;
+	mad_from(0x77, &rails[1], false);
+	assert(mad_srcs_used() == 1);
+
+	/*
+	 * Age: used until TBV_MAD_SRC_MAX_AGE_MS after the last MAD from the
+	 * GID, then dropped; across a jiffies wrap too.
+	 */
+	setup_three_hosts();
+	jiffies = 5000;
+	mad_from(0x77, &rails[1], false);
+	jiffies += msecs_to_jiffies(TBV_MAD_SRC_MAX_AGE_MS) - 1;
+	assert(gsi0_rail_to(0x77) == &rails[1]);
+	mad_from(0x77, &rails[1], false);
+	jiffies += msecs_to_jiffies(TBV_MAD_SRC_MAX_AGE_MS) - 1;
+	assert(gsi0_rail_to(0x77) == &rails[1]);
+	jiffies += 1;
+	assert(gsi0_rail_to(0x77) == &rails[0] && !mad_srcs_used());
+	jiffies = (unsigned long)-10;
+	mad_from(0x77, &rails[1], false);
+	jiffies += 20;
+	assert(gsi0_rail_to(0x77) == &rails[1]);
+	jiffies = 1000;
+
+	/* One entry per GID: the link of its latest MAD. */
+	setup_three_hosts();
+	mad_from(0x77, &rails[1], false);
+	mad_from(0x77, &rails[0], false);
+	assert(mad_srcs_used() == 1);
+	memset(gid.raw, 0x77, 16);
+	mutex_lock(&state.lock);
+	assert(tbv_mad_src_host_locked(&state, &gid, host) && host[0] == 0xb);
+	mutex_unlock(&state.lock);
+
+	/*
+	 * At most TBV_MAD_SRCS: a new GID takes the place of the one heard
+	 * from longest ago (0x81, as 0x80 was heard from again).
+	 */
+	setup_three_hosts();
+	for (i = 0; i < TBV_MAD_SRCS; i++) {
+		jiffies++;
+		mad_from(0x80 + i, &rails[1], false);
+	}
+	assert(mad_srcs_used() == TBV_MAD_SRCS);
+	jiffies++;
+	mad_from(0x80, &rails[1], false);
+	assert(mad_srcs_used() == TBV_MAD_SRCS);
+	jiffies++;
+	mad_from(0x80 + TBV_MAD_SRCS, &rails[1], false);
+	assert(mad_srcs_used() == TBV_MAD_SRCS);
+	mutex_lock(&state.lock);
+	for (i = 0; i <= TBV_MAD_SRCS; i++) {
+		memset(gid.raw, 0x80 + i, 16);
+		assert(tbv_mad_src_host_locked(&state, &gid, host) == (i != 1));
+	}
+	mutex_unlock(&state.lock);
+	jiffies = 1000;
+
+	/*
+	 * A host's entries go once no link leads to it (its last link's
+	 * peer is put), not before; other hosts' stay.
+	 */
+	setup_three_hosts();
+	mad_from(0x77, &rails[1], false);
+	mad_from(0x42, &rails[0], false);
+	mutex_lock(&state.lock);
+	tbv_ibdev_forget_host_locked(&state, peers[1].remote_host_id);
+	assert(mad_srcs_used() == 2);
+	list_del_init(&peers[1].node);
+	tbv_ibdev_forget_host_locked(&state, peers[1].remote_host_id);
+	assert(mad_srcs_used() == 1);
+	memset(gid.raw, 0x42, 16);
+	assert(tbv_mad_src_host_locked(&state, &gid, host) && host[0] == 0xb);
+	mutex_unlock(&state.lock);
+
+	/* Host D restarts under a new ID on link B: its old ID's entries go. */
+	setup_three_hosts();
+	mad_from(0x77, &rails[1], false);
+	memset(peers[1].remote_host_id, 0xe, 16);
+	memset(old, 0xd, 16);
+	mutex_lock(&state.lock);
+	tbv_ibdev_forget_host_locked(&state, old);
+	mutex_unlock(&state.lock);
+	assert(!mad_srcs_used());
+}
+
 int main(void)
 {
 	test_keep();
@@ -1756,13 +2001,15 @@ int main(void)
 	test_kept_mads();
 	test_mad_device();
 	test_port_events();
+	test_mad_srcs();
 	test_shutdown();
 	test_create_on_kept();
 	test_bind_at_rtr();
 	test_create_on_resetting();
 	test_routed_at_rtr();
-	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a device with no bindable link of its own, kept or with its link resetting or going away, is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
+	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; a reply to a GID no host lists goes to the host the last MAD from it came from, for a bounded time, until no link leads there; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a device with no bindable link of its own, kept or with its link resetting or going away, is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
 	return 0;
 }
 '''
-run_c('device-keep', shim + lost_enum + '\n' + unpost_enum + '\n' + body + test)
+run_c('device-keep', shim.replace('@MAD_SRC_DECL@', mad_src_decl) + lost_enum + '\n' +
+      unpost_enum + '\n' + mad_src_age + '\n' + body + test)

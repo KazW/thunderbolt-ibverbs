@@ -93,8 +93,13 @@ void tbv_peer_put(struct tbv_state *state, struct tbv_peer *peer)
 
 	mutex_lock(&state->lock);
 	free_peer = refcount_dec_and_test(&peer->refcnt);
-	if (free_peer)
+	if (free_peer) {
 		list_del_init(&peer->node);
+		/* Its host's MAD senders, if this was the last link to it. */
+		if (peer->remote_host_known)
+			tbv_ibdev_forget_host_locked(state,
+						     peer->remote_host_id);
+	}
 	mutex_unlock(&state->lock);
 
 	if (!free_peer)

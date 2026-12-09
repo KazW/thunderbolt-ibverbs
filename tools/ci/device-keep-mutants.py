@@ -26,7 +26,9 @@ tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
 tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked(),
 tbv_ibdev_reboot_locked(), tbv_mad_ibdev_locked() with
 tbv_ibdev_unlist_locked() (which device's GSI QP takes a received MAD),
-and for a QP created on a device with no bindable link of its own (kept,
+the MAD sender cache (tbv_rx_note_mad_src(), tbv_mad_src_note_locked(),
+tbv_mad_src_host_locked() through tbv_resolve_dest_host_locked(),
+tbv_ibdev_forget_host_locked()), and for a QP created on a device with no bindable link of its own (kept,
 or its link resetting) tbv_ibdev_link_bindable_locked(),
 tbv_qp_creates_unbound_locked(), tbv_qp_rtr_needs_dest() and
 tbv_qp_select_dest_rail_locked() with tbv_qp_route_locked() (the routing
@@ -210,6 +212,47 @@ MUTANTS = {
         ("\t\t\treturn dev;\n\treturn rail->ibdev;\n}", "\t\t\treturn dev;\n\treturn NULL;\n}")]),
     'unlist-keeps-mad-device': ('kernel/ibdev.c', [
         ("\tlist_del_init(&dev->mad_node);\n", "")]),
+    # Where a reply to a GID no host lists goes: the MAD sender cache
+    # (review finding 2).
+    'mad-src-ignored': ('kernel/ibdev.c', [
+        ("\tif (tbv_mad_src_host_locked(state, dgid, host))\n\t\treturn true;\n", "")]),
+    'mad-src-note-routed': ('kernel/ibdev.c', [
+        ("\tif (hdr->routed || !rx_path->rail)\n\t\treturn;", "\tif (!rx_path->rail)\n\t\treturn;")]),
+    'mad-src-note-self': ('kernel/ibdev.c', [
+        ("\tif (peer && peer->xd && peer->remote_host_known &&\n\t    !tbv_peer_is_self_locked(peer))",
+         "\tif (peer && peer->xd && peer->remote_host_known)")]),
+    'mad-src-note-loopback': ('kernel/ibdev.c', [
+        ("\tif (peer && peer->xd && peer->remote_host_known &&", "\tif (peer && peer->remote_host_known &&")]),
+    'mad-src-note-unknown-host': ('kernel/ibdev.c', [
+        ("\tif (peer && peer->xd && peer->remote_host_known &&", "\tif (peer && peer->xd &&")]),
+    'mad-src-no-age': ('kernel/ibdev.c', [
+        ("\treturn src->used &&\n\t       time_before(jiffies, src->seen +\n\t\t\t   msecs_to_jiffies(TBV_MAD_SRC_MAX_AGE_MS));",
+         "\treturn src->used;")]),
+    'mad-src-stale-kept': ('kernel/ibdev.c', [
+        ("\t\tif (!tbv_mad_src_fresh(src)) {\n\t\t\tsrc->used = false;\n\t\t\treturn false;",
+         "\t\tif (!tbv_mad_src_fresh(src)) {\n\t\t\treturn false;")]),
+    'mad-src-evicts-newest': ('kernel/ibdev.c', [
+        ("(!src->used || time_before(src->seen, slot->seen))))",
+         "(!src->used || time_before(slot->seen, src->seen))))")]),
+    'mad-src-duplicates': ('kernel/ibdev.c', [
+        ("\t\tif (src->used && !memcmp(src->gid, gid->raw, 16)) {\n\t\t\tslot = src;\n\t\t\tbreak;\n\t\t}\n", "")]),
+    'mad-src-not-refreshed': ('kernel/ibdev.c', [
+        ("\tslot->seen = jiffies;\n\tslot->used = true;", "\tif (!slot->used)\n\t\tslot->seen = jiffies;\n\tslot->used = true;")]),
+    'forget-ignores-live-link': ('kernel/ibdev.c', [
+        ("\t\t    !memcmp(peer->remote_host_id, host, 16))\n\t\t\treturn;\n\tfor (i = 0; i < TBV_MAD_SRCS; i++)",
+         "\t\t    !memcmp(peer->remote_host_id, host, 16))\n\t\t\tbreak;\n\tfor (i = 0; i < TBV_MAD_SRCS; i++)")]),
+    'forget-keeps': ('kernel/ibdev.c', [
+        ("\t\t\tstate->mad_srcs[i].used = false;", "\t\t\tstate->mad_srcs[i].used = true;")]),
+    'forget-other-hosts': ('kernel/ibdev.c', [
+        ("\t\tif (state->mad_srcs[i].used &&\n\t\t    !memcmp(state->mad_srcs[i].host, host, 16))",
+         "\t\tif (state->mad_srcs[i].used)")]),
+    # Checked in the source only.
+    'mad-rx-no-note': ('kernel/ibdev.c', [
+        ("\ttbv_rx_note_mad_src(state, rx_path, hdr, &sgid);\n", "")]),
+    'peer-put-no-forget': ('kernel/peer.c', [
+        ("\t\tif (peer->remote_host_known)\n\t\t\ttbv_ibdev_forget_host_locked(state,\n\t\t\t\t\t\t     peer->remote_host_id);\n", "")]),
+    'restart-no-forget': ('kernel/native_control.c', [
+        ("\t\t\tif (restarted)\n\t\t\t\ttbv_ibdev_forget_host_locked(state, old_host);\n", "")]),
     'keep-drops-netdev': ('kernel/ibdev.c', [
         ("\tWRITE_ONCE(rail->ibdev, NULL);\n\tdev->rail = NULL;",
          "\tWRITE_ONCE(rail->ibdev, NULL);\n\tdev->rail = NULL;\n\tdev->netdev = NULL;")]),
