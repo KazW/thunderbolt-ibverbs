@@ -571,6 +571,14 @@ struct tbv_ibdev {
 	bool nhi_watched;
 	bool nhi_gone;
 	char name[IB_DEVICE_NAME_MAX];
+	/*
+	 * Serializes the port events of keep and adopt, which each send theirs
+	 * after rail_register_lock drops (tbv_ibdev_report_port()), and the
+	 * state the last one reported: ACTIVE (true) from registration.
+	 * Taken with no lock held; state->lock nests inside it.
+	 */
+	struct mutex port_event_lock;
+	bool port_reported_active;
 };
 
 /*
@@ -4732,6 +4740,33 @@ static void tbv_ibdev_port_event(struct tbv_ibdev *dev,
 	};
 
 	ib_dispatch_event(&event);
+}
+
+/*
+ * Tells the RDMA core the port state @dev has now: IB_EVENT_PORT_ERR once
+ * it is kept without a link, IB_EVENT_PORT_ACTIVE once it has one again.
+ * Keep and adopt call it after rail_register_lock drops, so for one device
+ * a keep's report can run after the adopt that followed it (a rail of the
+ * same NHI and lane up within the keep's RCU grace period). Under
+ * port_event_lock each report reads the current dev->rail and sends an
+ * event only when that differs from what was last reported: the last
+ * event always matches the rail the device has, and a stale report sends
+ * nothing. The caller holds a reference on the device.
+ */
+static void tbv_ibdev_report_port(struct tbv_ibdev *dev)
+{
+	bool linked;
+
+	mutex_lock(&dev->port_event_lock);
+	mutex_lock(&dev->state->lock);
+	linked = !!dev->rail;
+	mutex_unlock(&dev->state->lock);
+	if (linked != dev->port_reported_active) {
+		dev->port_reported_active = linked;
+		tbv_ibdev_port_event(dev, linked ? IB_EVENT_PORT_ACTIVE :
+						   IB_EVENT_PORT_ERR);
+	}
+	mutex_unlock(&dev->port_event_lock);
 }
 
 static int tbv_get_port_immutable(struct ib_device *ibdev, u32 port_num,
@@ -13085,6 +13120,8 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 	dev->state = state;
 	dev->rail = rail;
 	INIT_LIST_HEAD(&dev->node);
+	mutex_init(&dev->port_event_lock);
+	dev->port_reported_active = true;
 	dev->lane = rail->native_lane;
 	dev->xdomain = rail->peer && rail->peer->xd;
 	strscpy(dev->name, name, sizeof(dev->name));
@@ -13125,6 +13162,7 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 				tbv_ibdev_netdev_name() ?: "(none)",
 				name, ret);
 		put_device(dma_device);
+		mutex_destroy(&dev->port_event_lock);
 		ib_dealloc_device(&dev->base);
 		return ret;
 	}
@@ -13141,6 +13179,7 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 	if (ret) {
 		tbv_ibdev_detach_netdev(dev);
 		put_device(dma_device);
+		mutex_destroy(&dev->port_event_lock);
 		ib_dealloc_device(&dev->base);
 		return ret;
 	}
@@ -13235,6 +13274,7 @@ static void tbv_ibdev_unregister(struct tbv_ibdev *dev)
 {
 	tbv_ibdev_detach_netdev(dev);
 	ib_unregister_device(&dev->base);
+	mutex_destroy(&dev->port_event_lock);
 	ib_dealloc_device(&dev->base);
 }
 
@@ -13450,7 +13490,7 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 				tbv_rail_release_binding(rail, gsi_counted);
 			}
 			if (held) {
-				tbv_ibdev_port_event(dev, IB_EVENT_PORT_ERR);
+				tbv_ibdev_report_port(dev);
 				ib_device_put(&dev->base);
 			}
 			return 0;
@@ -13542,7 +13582,7 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 		held = ib_device_try_get(&dev->base);
 		mutex_unlock(&state->rail_register_lock);
 		if (held) {
-			tbv_ibdev_port_event(dev, IB_EVENT_PORT_ACTIVE);
+			tbv_ibdev_report_port(dev);
 			ib_device_put(&dev->base);
 		}
 		return 0;
