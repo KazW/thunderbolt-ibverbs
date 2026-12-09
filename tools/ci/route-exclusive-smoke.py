@@ -1,0 +1,1117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Run the production exclusive-link routing code on simulated hosts.
+
+The distance-vector code (kernel/route.c) and the relay (kernel/relay.c) are
+compiled as they are, over a fake fabric: hosts with peers and rails, each
+rail wired to a rail of another host, so that one host's advertisements
+reach the other's RX handler. Covers what an exclusive link may carry in
+advertisements (sent and received), the FIB on a line and with mixed links,
+routed QPs losing their route at once, the relay's refusals, the text form
+of a link, and routes coming back once the setting is cleared.
+"""
+import re
+from smoke_support import ROOT, run_c
+
+route_h = (ROOT / 'kernel/route.h').read_text()
+route_c = (ROOT / 'kernel/route.c').read_text()
+relay_c = (ROOT / 'kernel/relay.c').read_text()
+
+
+def func(source, name):
+    # The return type may sit on a line of its own above the name; a
+    # comment that names the function is no definition.
+    matches = re.findall(
+        rf"^(?:(?:static )?[^\n(;]*\*\n)?(?![ \t]*/?\*)(?:static )?[^\n]*\b{name}\([^;{{]*?^\{{[\s\S]*?^\}}",
+        source, re.M)
+    if len(matches) != 1:
+        raise RuntimeError(f'Expected one definition of {name}')
+    return matches[0]
+
+
+def funcs(source, names):
+    found = sorted(((source.index(func(source, n)), func(source, n)) for n in names))
+    return '\n\n'.join(body for _, body in found)
+
+
+def struct(source, name):
+    m = re.search(rf'^struct {name} {{[\s\S]*?^}};', source, re.M)
+    if not m:
+        raise RuntimeError(f'Missing struct {name}')
+    return m.group(0)
+
+
+defines = '\n'.join(
+    re.findall(r'^#define TBV_(?:ROUTE|FIB)_\w+ .*$', route_h, re.M) +
+    re.findall(r'^#define TBV_ROUTE_\w+ .*$', route_c, re.M) +
+    re.findall(r'^#define TBV_RELAY_\w+ .*$', relay_c, re.M))
+structs = '\n\n'.join(struct(route_h, n) for n in (
+    'tbv_route_entry', 'tbv_fib_entry', 'tbv_fib', 'tbv_route_force',
+    'tbv_route_withdrawn', 'tbv_route_excl_id', 'tbv_route_state')) + \
+    '\n\n' + struct(route_c, 'tbv_route_rx_item')
+
+route_body = funcs(route_c, (
+    'tbv_route_link_lanes', 'tbv_route_rail_usable_locked',
+    'tbv_route_path_exclusive', 'tbv_route_rail_live_locked',
+    'tbv_route_rail_heard_locked', 'tbv_route_peer_is_self_locked',
+    'tbv_route_peer_to_locked', 'tbv_route_link_bw_locked',
+    'tbv_route_host_heard_locked', 'tbv_route_entry_del',
+    'tbv_route_best_locked', 'tbv_route_is_best_locked',
+    'tbv_route_node_clash_locked', 'tbv_route_fib_put_paths',
+    'tbv_route_fib_free_rcu', 'tbv_route_fib_build_locked',
+    'tbv_route_fib_equal', 'tbv_route_fib_find',
+    'tbv_route_note_withdrawn_locked', 'tbv_route_fib_update_locked',
+    'tbv_route_has_link_locked', 'tbv_route_has_transit_link_locked',
+    'tbv_route_expire_locked', 'tbv_route_apply_adv_locked',
+    'tbv_route_schedule_adv', 'tbv_route_schedule_qp_check',
+    'tbv_route_rx_work', 'tbv_route_rx_adv', 'tbv_route_build_advs_locked',
+    'tbv_route_adv_work', 'tbv_route_find_gid_locked',
+    'tbv_route_neighbour_locked', 'tbv_route_next_hop_locked',
+    'tbv_route_rib_holds_locked', 'tbv_route_qp_reachable_locked',
+    'tbv_route_excl_sep', 'tbv_route_excl_hex', 'tbv_route_excl_parse_id',
+    'tbv_route_excl_format', 'tbv_route_excl_equal',
+    'tbv_route_excl_parse_list', 'tbv_route_excl_word', 'tbv_route_excl_cmd',
+    'tbv_route_rail_excl_set_locked', 'tbv_route_rail_added_locked',
+    'tbv_route_excl_apply_locked',
+))
+relay_body = funcs(relay_c, (
+    'tbv_relay_tx_done_batch', 'tbv_relay_tx_done', 'tbv_relay_path_usable',
+    'tbv_relay_pick', 'tbv_relay_exclusive_allows',
+    'tbv_relay_refuse_exclusive', 'tbv_relay_forward',
+    'tbv_relay_arm_watchdog',
+))
+
+shim = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "proto/native_data.h"
+
+#pragma GCC diagnostic ignored "-Wunused-function"
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t s64;
+
+#define U16_MAX 0xffffu
+#define U32_MAX 0xffffffffu
+#define U64_MAX 0xffffffffffffffffull
+#define BIT(n) (1ul << (n))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_rmb() do { } while (0)
+#define smp_wmb() do { } while (0)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define struct_size(p, m, n) (sizeof(*(p)) + (size_t)(n) * sizeof((p)->m[0]))
+#define GFP_KERNEL 0
+#define GFP_ATOMIC 0
+#define kzalloc(size, gfp) calloc(1, size)
+#define kmalloc(size, gfp) malloc(size)
+#define kcalloc(n, size, gfp) calloc(n, size)
+#define kmalloc_array(n, size, gfp) malloc((size_t)(n) * (size))
+#define kfree free
+#define pr_warn_ratelimited(...) do { } while (0)
+#define pr_debug_ratelimited(...) do { } while (0)
+#define pr_info(...) do { } while (0)
+#define __rcu
+#define rcu_dereference_protected(p, c) (p)
+#define rcu_dereference(p) (p)
+#define rcu_assign_pointer(p, v) ((p) = (v))
+#define rcu_read_lock() do { } while (0)
+#define rcu_read_unlock() do { } while (0)
+#define lockdep_is_held(l) 1
+#define lockdep_assert_held(l) assert((l)->held)
+
+struct rcu_head { int unused; };
+static void call_rcu(struct rcu_head *head, void (*fn)(struct rcu_head *))
+{
+	fn(head);
+}
+
+static unsigned long jiffies = 100000;
+#define msecs_to_jiffies(m) ((unsigned long)(m))
+#define jiffies_to_msecs(j) ((unsigned int)(j))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define time_before(a, b) time_after(b, a)
+
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(n) struct list_head n = { &(n), &(n) }
+static void INIT_LIST_HEAD(struct list_head *l) { l->next = l->prev = l; }
+static void list_add_tail(struct list_head *n, struct list_head *h)
+{
+	n->prev = h->prev;
+	n->next = h;
+	h->prev->next = n;
+	h->prev = n;
+}
+static void list_del(struct list_head *e)
+{
+	e->prev->next = e->next;
+	e->next->prev = e->prev;
+	e->next = e->prev = NULL;
+}
+static int list_empty(const struct list_head *h) { return h->next == h; }
+static void list_splice_init(struct list_head *list, struct list_head *head)
+{
+	if (list_empty(list))
+		return;
+	list->next->prev = head;
+	list->prev->next = head->next;
+	head->next->prev = list->prev;
+	head->next = list->next;
+	INIT_LIST_HEAD(list);
+}
+#define list_entry(p, t, m) container_of(p, t, m)
+#define list_first_entry(h, t, m) list_entry((h)->next, t, m)
+#define list_for_each_entry(pos, head, m) \
+	for (pos = list_entry((head)->next, __typeof__(*pos), m); \
+	     &pos->m != (head); \
+	     pos = list_entry(pos->m.next, __typeof__(*pos), m))
+#define list_for_each_entry_safe(pos, n, head, m) \
+	for (pos = list_entry((head)->next, __typeof__(*pos), m), \
+	     n = list_entry(pos->m.next, __typeof__(*pos), m); \
+	     &pos->m != (head); \
+	     pos = n, n = list_entry(n->m.next, __typeof__(*n), m))
+
+typedef struct { int counter; } atomic_t;
+typedef struct { long long counter; } atomic64_t;
+#define atomic_read(v) ((v)->counter)
+#define atomic_inc(v) ((v)->counter++)
+#define atomic_dec(v) ((v)->counter--)
+#define atomic_sub(n, v) ((v)->counter -= (n))
+#define atomic64_read(v) ((v)->counter)
+#define atomic64_inc(v) ((v)->counter++)
+#define atomic64_add(n, v) ((v)->counter += (n))
+typedef struct { int refs; } refcount_t;
+#define refcount_inc(r) ((r)->refs++)
+typedef int spinlock_t;
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+struct mutex { int held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
+
+struct work_struct { int pending; };
+struct delayed_work { struct work_struct work; unsigned long delay; };
+struct workqueue_struct;
+struct dentry;
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+	w->pending = 1;
+	return true;
+}
+static bool mod_delayed_work(struct workqueue_struct *wq,
+			     struct delayed_work *dw, unsigned long delay)
+{
+	dw->work.pending = 1;
+	dw->delay = delay;
+	return true;
+}
+#define queue_delayed_work mod_delayed_work
+#define delayed_work_pending(dw) ((dw)->work.pending)
+
+typedef void (*tbv_path_tx_done_fn)(void *ctx, int status);
+typedef void (*tbv_path_tx_done_batch_fn)(void *ctx, u32 frames, int status);
+#define TBV_PATH_SEND_CONTROL 1u
+
+struct tbv_state;
+struct tbv_path;
+struct tbv_rail;
+
+''' + defines + '\n\n' + structs + r'''
+
+struct tbv_path {
+	struct tbv_rail *rail;
+	bool multihop;
+	bool route_exclusive;
+	bool route_exclusive_remote;
+	unsigned long route_heard;
+	atomic64_t relay_exclusive_refused;
+	atomic_t relay_queued;
+	u32 tx_data_queued;
+	u32 tx_control_queued;
+	/* The fake fabric: the far end, and what left here. */
+	struct tbv_path *wire;
+	struct tbv_state *owner;
+	u32 adv_frames;
+	u32 adv_own;
+	u32 adv_own_excl;
+	u32 adv_live_routes;
+	u32 adv_live_route_hosts[8];
+	u32 relayed;
+	u32 control_sent;
+};
+
+struct tbv_peer;
+
+struct tbv_rail {
+	struct list_head node;
+	struct tbv_peer *peer;
+	struct tbv_path path;
+	struct { u64 route; } key;
+	bool ready;
+	bool removing;
+	u32 link_speed;
+	u32 link_width;
+	refcount_t refcnt;
+	u32 rail_id;
+	struct tbv_route_excl_id test_id;
+};
+
+struct tbv_peer {
+	struct list_head node;
+	struct list_head rails;
+	struct tbv_state *state;
+	u32 peer_id;
+	bool remote_host_known;
+	u8 remote_host_id[16];
+};
+
+struct tbv_state {
+	struct mutex lock;
+	struct list_head peers;
+	u8 native_host_id[16];
+	struct tbv_route_state *route;
+	struct workqueue_struct *workqueue;
+	bool native_fragment_striping;
+};
+
+static bool tbv_rail_data_ready(const struct tbv_rail *rail)
+{
+	return rail && rail->ready;
+}
+
+static void tbv_rail_put(struct tbv_rail *rail)
+{
+	assert(rail->refcnt.refs > 1);
+	rail->refcnt.refs--;
+}
+
+static const u8 *g_gid;
+static u32 tbv_native_control_local_gids(u8 (*gids)[16], u32 max, bool *truncated)
+{
+	memcpy(gids[0], g_gid, 16);
+	*truncated = false;
+	return 1;
+}
+
+/* The kernel reads these from the NHI's PCI device and the XDomain. */
+static bool tbv_route_rail_excl_id_locked(const struct tbv_rail *rail,
+					  struct tbv_route_excl_id *id)
+{
+	*id = rail->test_id;
+	return rail->test_id.route != 0;
+}
+
+void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
+		      const struct tbv_native_data_header *hdr,
+		      const void *buf, u32 len);
+void tbv_relay_arm_watchdog(struct tbv_state *state);
+
+/* Logs what goes out on @path; ROUTE frames reach the far end's RX. */
+static int tbv_path_send(struct tbv_path *path, const void *data, u32 len,
+			 unsigned int flags, tbv_path_tx_done_fn done,
+			 void *done_ctx)
+{
+	struct tbv_native_data_header hdr;
+	struct tbv_native_route_adv adv;
+
+	assert(!tbv_native_data_parse_header(data, len, &hdr));
+	if (hdr.opcode != TBV_NATIVE_DATA_OP_ROUTE) {
+		path->control_sent++;
+		return 0;
+	}
+	assert(!tbv_native_route_parse(&hdr, (const u8 *)data +
+				       TBV_NATIVE_DATA_HDR_SIZE,
+				       len - TBV_NATIVE_DATA_HDR_SIZE, &adv));
+	path->adv_frames++;
+	if (!memcmp(adv.host_id, path->owner->native_host_id, 16)) {
+		path->adv_own++;
+		if (adv.flags & TBV_NATIVE_ROUTE_F_EXCLUSIVE)
+			path->adv_own_excl++;
+	} else if (adv.hops < TBV_NATIVE_ROUTE_HOPS_INFINITY) {
+		path->adv_live_route_hosts[path->adv_live_routes++ % 8] =
+			adv.node;
+	}
+	if (path->wire)
+		tbv_route_rx_adv(path->wire->owner, path->wire, &hdr, data,
+				 len);
+	return 0;
+}
+
+static int tbv_path_relay_send(struct tbv_path *path, const void *data,
+			       u32 len, u32 max, tbv_path_tx_done_fn done,
+			       tbv_path_tx_done_batch_fn done_batch,
+			       bool *congested_marked)
+{
+	path->relayed++;
+	done(path, 0);
+	return 0;
+}
+
+static bool tbv_relay_test_drop(struct tbv_route_state *rs)
+{
+	return false;
+}
+'''
+
+test = r'''
+struct host {
+	struct tbv_state st;
+	u8 id[16];
+	u8 gid[16];
+	u16 node;
+};
+
+static u32 next_peer_id;
+
+static void host_init(struct host *h, u8 tag, u16 node)
+{
+	struct tbv_route_state *rs = calloc(1, sizeof(*rs));
+
+	memset(h, 0, sizeof(*h));
+	memset(h->id, tag, 16);
+	h->gid[0] = 0xfe;
+	h->gid[15] = tag;
+	h->node = node;
+	INIT_LIST_HEAD(&h->st.peers);
+	memcpy(h->st.native_host_id, h->id, 16);
+	rs->state = &h->st;
+	rs->node_id = node;
+	INIT_LIST_HEAD(&rs->rib);
+	INIT_LIST_HEAD(&rs->rx_queue);
+	h->st.route = rs;
+}
+
+static struct tbv_rail *rail_new(struct host *h, struct tbv_peer *peer,
+				 u8 bus, u64 route)
+{
+	struct tbv_rail *r = calloc(1, sizeof(*r));
+
+	r->peer = peer;
+	r->path.rail = r;
+	r->path.owner = &h->st;
+	r->path.multihop = true;
+	r->ready = true;
+	r->link_speed = 40;
+	r->link_width = 2;
+	r->refcnt.refs = 1;
+	r->key.route = route;
+	r->test_id = (struct tbv_route_excl_id){ 0, bus, 0, 0, route };
+	/* As tbv_peer_add_rail() does. */
+	mutex_lock(&h->st.lock);
+	tbv_route_rail_added_locked(&h->st, r);
+	list_add_tail(&r->node, &peer->rails);
+	mutex_unlock(&h->st.lock);
+	return r;
+}
+
+static struct tbv_peer *peer_new(struct host *h, struct host *to)
+{
+	struct tbv_peer *p = calloc(1, sizeof(*p));
+
+	INIT_LIST_HEAD(&p->rails);
+	p->state = &h->st;
+	p->peer_id = next_peer_id++;
+	p->remote_host_known = true;
+	memcpy(p->remote_host_id, to->id, 16);
+	list_add_tail(&p->node, &h->st.peers);
+	return p;
+}
+
+/*
+ * One cable from a's NHI on PCI bus @abus, port @aroute, to b's on @bbus,
+ * @broute, with two rails (lanes). *@pa and *@pb: the first rail's ends.
+ */
+static void cable(struct host *a, u8 abus, u64 aroute, struct host *b,
+		  u8 bbus, u64 broute, struct tbv_path **pa,
+		  struct tbv_path **pb)
+{
+	struct tbv_peer *ap = peer_new(a, b);
+	struct tbv_peer *bp = peer_new(b, a);
+	int lane;
+
+	for (lane = 0; lane < 2; lane++) {
+		struct tbv_rail *ar = rail_new(a, ap, abus, aroute);
+		struct tbv_rail *br = rail_new(b, bp, bbus, broute);
+
+		ar->rail_id = br->rail_id = lane;
+		ar->path.wire = &br->path;
+		br->path.wire = &ar->path;
+		if (!lane) {
+			*pa = &ar->path;
+			*pb = &br->path;
+		}
+	}
+}
+
+static void host_free(struct host *h)
+{
+	struct tbv_route_state *rs = h->st.route;
+	struct tbv_route_entry *e, *et;
+	struct tbv_peer *p, *pt;
+	struct tbv_rail *r, *rt;
+
+	while (!list_empty(&rs->rx_queue)) {
+		struct tbv_route_rx_item *it =
+			list_first_entry(&rs->rx_queue,
+					 struct tbv_route_rx_item, node);
+
+		list_del(&it->node);
+		free(it);
+	}
+	list_for_each_entry_safe(e, et, &rs->rib, node)
+		tbv_route_entry_del(e);
+	if (rs->fib) {
+		tbv_route_fib_put_paths(rs->fib);
+		free(rs->fib);
+	}
+	list_for_each_entry_safe(p, pt, &h->st.peers, node) {
+		list_for_each_entry_safe(r, rt, &p->rails, node) {
+			assert(r->refcnt.refs == 1);
+			list_del(&r->node);
+			free(r);
+		}
+		list_del(&p->node);
+		free(p);
+	}
+	free(rs);
+}
+
+/* Every rail holds one reference plus one per FIB slot that names it. */
+static void check_refs(struct host *h)
+{
+	const struct tbv_fib *fib = h->st.route->fib;
+	struct tbv_peer *p;
+	struct tbv_rail *r;
+
+	list_for_each_entry(p, &h->st.peers, node)
+		list_for_each_entry(r, &p->rails, node) {
+			int want = 1;
+			u32 i, j;
+
+			for (i = 0; fib && i < fib->count; i++)
+				for (j = 0; j < fib->e[i].npaths; j++)
+					want += fib->e[i].paths[j] == &r->path;
+			assert(r->refcnt.refs == want);
+		}
+}
+
+static struct host *hosts[4];
+static int nhosts;
+
+static void clear_logs(void)
+{
+	int i;
+
+	for (i = 0; i < nhosts; i++) {
+		struct tbv_peer *p;
+		struct tbv_rail *r;
+
+		list_for_each_entry(p, &hosts[i]->st.peers, node)
+			list_for_each_entry(r, &p->rails, node) {
+				r->path.adv_frames = 0;
+				r->path.adv_own = 0;
+				r->path.adv_own_excl = 0;
+				r->path.adv_live_routes = 0;
+			}
+	}
+}
+
+/* Each host advertises once, then each applies what it heard. */
+static void rounds(int n)
+{
+	int k, i;
+
+	for (k = 0; k < n; k++) {
+		jiffies += 200;
+		clear_logs();
+		for (i = 0; i < nhosts; i++) {
+			struct tbv_route_state *rs = hosts[i]->st.route;
+
+			g_gid = hosts[i]->gid;
+			rs->adv_work.work.pending = 0;
+			tbv_route_adv_work(&rs->adv_work.work);
+		}
+		for (i = 0; i < nhosts; i++) {
+			struct tbv_route_state *rs = hosts[i]->st.route;
+
+			if (!rs->rx_work.pending)
+				continue;
+			rs->rx_work.pending = 0;
+			tbv_route_rx_work(&rs->rx_work);
+		}
+	}
+	for (i = 0; i < nhosts; i++)
+		check_refs(hosts[i]);
+}
+
+static void use(int n, ...)
+{
+	va_list ap;
+	int i;
+
+	va_start(ap, n);
+	nhosts = n;
+	for (i = 0; i < n; i++)
+		hosts[i] = va_arg(ap, struct host *);
+	va_end(ap);
+}
+
+static void done(void)
+{
+	int i;
+
+	for (i = 0; i < nhosts; i++)
+		host_free(hosts[i]);
+	nhosts = 0;
+}
+
+/* What debugfs route_exclusive does with a command. */
+static void excl(struct host *h, const char *cmd)
+{
+	struct tbv_route_state *rs = h->st.route;
+
+	mutex_lock(&h->st.lock);
+	assert(!tbv_route_excl_cmd(cmd, rs->excl, &rs->nexcl));
+	tbv_route_excl_apply_locked(rs);
+	mutex_unlock(&h->st.lock);
+	tbv_route_schedule_adv(rs, 0);
+	tbv_route_schedule_qp_check(rs);
+}
+
+static int next_hop(struct host *h, struct host *dst, u16 *via_node)
+{
+	u8 via[16];
+	u16 v = 0;
+	int ret;
+
+	mutex_lock(&h->st.lock);
+	ret = tbv_route_next_hop_locked(&h->st, dst->node, via, &v, NULL);
+	mutex_unlock(&h->st.lock);
+	if (via_node)
+		*via_node = v;
+	return ret;
+}
+
+static bool reachable(struct host *h, struct host *dst, struct host *via)
+{
+	bool ok;
+
+	mutex_lock(&h->st.lock);
+	ok = tbv_route_qp_reachable_locked(&h->st, dst->node, via->node);
+	mutex_unlock(&h->st.lock);
+	return ok;
+}
+
+static bool finds_gid(struct host *h, struct host *of)
+{
+	u8 host[16];
+	u16 node;
+	bool ok;
+
+	mutex_lock(&h->st.lock);
+	ok = tbv_route_find_gid_locked(&h->st, of->gid, host, &node);
+	mutex_unlock(&h->st.lock);
+	return ok;
+}
+
+static bool rib_has(struct host *h, struct host *x)
+{
+	struct tbv_route_entry *e;
+
+	list_for_each_entry(e, &h->st.route->rib, node)
+		if (!memcmp(e->host, x->id, 16))
+			return true;
+	return false;
+}
+
+static const struct tbv_fib_entry *fib_entry(struct host *h, struct host *x)
+{
+	return tbv_route_fib_find(h->st.route->fib, x->node);
+}
+
+/* Whether any FIB entry of @h, or the one for @x, lists @path. */
+static bool fib_lists(struct host *h, struct host *x, struct tbv_path *path)
+{
+	const struct tbv_fib *fib = h->st.route->fib;
+	u32 i, j;
+
+	for (i = 0; fib && i < fib->count; i++) {
+		if (x && fib->e[i].node_id != x->node)
+			continue;
+		for (j = 0; j < fib->e[i].npaths; j++)
+			if (fib->e[i].paths[j] == path)
+				return true;
+	}
+	return false;
+}
+
+/* @path carried only the own advertisement in the last round. */
+static void only_own(struct tbv_path *path, bool flagged)
+{
+	assert(path->adv_frames == 1 && path->adv_own == 1);
+	assert(path->adv_own_excl == (flagged ? 1u : 0u));
+	assert(!path->adv_live_routes);
+}
+
+static bool advertised_live(struct tbv_path *path, struct host *x)
+{
+	u32 i;
+
+	for (i = 0; i < path->adv_live_routes && i < 8; i++)
+		if (path->adv_live_route_hosts[i] == x->node)
+			return true;
+	return false;
+}
+
+/*
+ * A - B exclusive, B - C normal, set at @a_set and/or @b_set: no transit
+ * route over A - B either way, the neighbours still know each other.
+ */
+static void line(bool a_set, bool b_set)
+{
+	struct host A, B, C;
+	struct tbv_path *ab, *ba, *bc, *cb;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	use(3, &A, &B, &C);
+	if (a_set)
+		excl(&A, "add 0000:67:00.0/1");
+	if (b_set)
+		excl(&B, "add 67:00.0/0x3");
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab, &ba);
+	cable(&B, 0xc6, 2, &C, 0x63, 1, &bc, &cb);
+	assert(ab->route_exclusive == a_set && ba->route_exclusive == b_set);
+	rounds(8);
+
+	/* Each end knows the link is exclusive: its own setting or the flag. */
+	assert(tbv_route_path_exclusive(ab) && tbv_route_path_exclusive(ba));
+	assert(ab->route_exclusive_remote == b_set);
+	assert(ba->route_exclusive_remote == a_set);
+	/* Sending: only the own advertisement crosses it, flagged by a setter. */
+	only_own(ab, a_set);
+	only_own(ba, b_set);
+	assert(!advertised_live(bc, &A));
+	assert(!advertised_live(ab, &C) && !advertised_live(ba, &C));
+	/* The neighbours stay in each other's RIB; nothing beyond them does. */
+	assert(rib_has(&A, &B) && rib_has(&B, &A));
+	assert(!rib_has(&A, &C) && !rib_has(&C, &A));
+	assert(rib_has(&B, &C) && rib_has(&C, &B));
+	/* No FIB lists the exclusive rails; C - B - A has no route, nor A - C. */
+	assert(!fib_lists(&A, NULL, ab) && !fib_lists(&B, NULL, ba));
+	assert(next_hop(&A, &C, NULL) == -EHOSTUNREACH);
+	assert(next_hop(&C, &A, NULL) == -EHOSTUNREACH);
+	assert(!finds_gid(&C, &A) && !finds_gid(&A, &C));
+	assert(fib_entry(&B, &C) && fib_lists(&B, &C, bc));
+	assert(!next_hop(&C, &B, NULL));
+	/* Routed QPs through B, from either end, have no route. */
+	assert(!reachable(&A, &C, &B) && !reachable(&C, &A, &B));
+
+	/* Receiving: a route to another host over the link is not taken. */
+	{
+		struct tbv_native_route_adv adv = { 0 };
+		struct tbv_native_data_header hdr;
+		u8 buf[256];
+		int len;
+		long long before =
+			A.st.route->adv_rx_exclusive_filtered.counter;
+
+		memset(adv.host_id, 0xd0, 16);
+		adv.node = 0x0d;
+		adv.hops = 1;
+		adv.bw_mbps = 40000;
+		len = tbv_native_route_build(buf, sizeof(buf), &adv);
+		assert(len > 0);
+		assert(!tbv_native_data_parse_header(buf, len, &hdr));
+		tbv_route_rx_adv(&A.st, ab, &hdr, buf, len);
+		A.st.route->rx_work.pending = 0;
+		tbv_route_rx_work(&A.st.route->rx_work);
+		assert(A.st.route->adv_rx_exclusive_filtered.counter ==
+		       before + 1);
+		assert(A.st.route->rib.next != &A.st.route->rib);
+		{
+			struct tbv_route_entry *e;
+
+			list_for_each_entry(e, &A.st.route->rib, node)
+				assert(e->node_id != 0x0d);
+		}
+		/* The same frame over B - C is taken: the filter is per link. */
+		tbv_route_rx_adv(&C.st, cb, &hdr, buf, len);
+		C.st.route->rx_work.pending = 0;
+		tbv_route_rx_work(&C.st.route->rx_work);
+		{
+			struct tbv_route_entry *e;
+			bool seen = false;
+
+			list_for_each_entry(e, &C.st.route->rib, node)
+				seen |= e->node_id == 0x0d;
+			assert(seen);
+		}
+	}
+
+	/* Cleared at the end(s) that set it: the routes come back. */
+	if (a_set)
+		excl(&A, "del 0000:67:00.0/1");
+	if (b_set)
+		excl(&B, "clear");
+	assert(!ab->route_exclusive && !ba->route_exclusive);
+	rounds(8);
+	assert(!tbv_route_path_exclusive(ab) && !tbv_route_path_exclusive(ba));
+	assert(rib_has(&A, &C) && rib_has(&C, &A));
+	{
+		u16 via;
+
+		assert(!next_hop(&A, &C, &via) && via == B.node);
+		assert(!next_hop(&C, &A, &via) && via == B.node);
+	}
+	assert(fib_lists(&A, &C, ab) && fib_lists(&B, &A, ba));
+	assert(finds_gid(&C, &A) && finds_gid(&A, &C));
+	assert(reachable(&A, &C, &B) && reachable(&C, &A, &B));
+	assert(ab->adv_frames > 1 && ab->adv_own == 1 && !ab->adv_own_excl);
+	done();
+}
+
+/*
+ * A - B over two cables, one exclusive (set at A only), one normal; B - C
+ * normal. A and C reach each other through B over the normal cable only;
+ * the exclusive one still links A and B.
+ */
+static void mixed(void)
+{
+	struct host A, B, C;
+	struct tbv_path *ab1, *ba1, *ab2, *ba2, *bc, *cb;
+	u16 via;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	use(3, &A, &B, &C);
+	excl(&A, "set 0000:67:00.0/1");
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab1, &ba1);
+	cable(&A, 0xc6, 2, &B, 0xc6, 2, &ab2, &ba2);
+	cable(&B, 0xc7, 2, &C, 0x63, 1, &bc, &cb);
+	rounds(8);
+
+	assert(tbv_route_path_exclusive(ab1) && tbv_route_path_exclusive(ba1));
+	assert(!tbv_route_path_exclusive(ab2) && !tbv_route_path_exclusive(ba2));
+	/* The full set goes over the normal cable, only the own one over the other. */
+	only_own(ab1, true);
+	only_own(ba1, false);
+	assert(advertised_live(ab2, &C) || advertised_live(ba2, &C));
+	assert(advertised_live(bc, &A));
+	/* Transit both ways, over the normal cable only. */
+	assert(!next_hop(&A, &C, &via) && via == B.node);
+	assert(!next_hop(&C, &A, &via) && via == B.node);
+	assert(fib_lists(&A, &C, ab2) && !fib_lists(&A, NULL, ab1));
+	assert(fib_lists(&B, &A, ba2) && !fib_lists(&B, NULL, ba1));
+	assert(fib_entry(&A, &B) && fib_lists(&A, &B, ab2));
+	assert(reachable(&A, &C, &B) && reachable(&C, &A, &B));
+	mutex_lock(&A.st.lock);
+	assert(tbv_route_host_heard_locked(&A.st, B.id));
+	assert(!tbv_route_rail_heard_locked(ab1->rail));
+	assert(tbv_route_rail_heard_locked(ab2->rail));
+	mutex_unlock(&A.st.lock);
+
+	/* The normal cable goes: A and B stay neighbours, the transit goes. */
+	ab2->rail->removing = true;
+	ba2->rail->removing = true;
+	{
+		struct tbv_rail *r2 = list_entry(ab2->rail->node.next,
+						 struct tbv_rail, node);
+		struct tbv_rail *s2 = list_entry(ba2->rail->node.next,
+						 struct tbv_rail, node);
+
+		r2->removing = true;
+		s2->removing = true;
+	}
+	rounds(3);
+	assert(rib_has(&A, &B) && rib_has(&B, &A));
+	assert(next_hop(&A, &C, NULL) == -EHOSTUNREACH);
+	assert(next_hop(&C, &A, NULL) == -EHOSTUNREACH);
+	done();
+}
+
+/* A routed QP loses its route as soon as its next hop's link turns exclusive. */
+static void qp_recheck(void)
+{
+	struct host A, B, C;
+	struct tbv_path *ab, *ba, *bc, *cb;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	use(3, &A, &B, &C);
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab, &ba);
+	cable(&B, 0xc6, 2, &C, 0x63, 1, &bc, &cb);
+	rounds(8);
+	assert(reachable(&A, &C, &B));
+	A.st.route->qp_work.pending = 0;
+	A.st.route->adv_work.work.pending = 0;
+	B.st.route->qp_work.pending = 0;
+	C.st.route->qp_work.pending = 0;
+
+	excl(&A, "add 0000:67:00.0/1");
+	/* At once, before any advertisement round. */
+	assert(A.st.route->qp_work.pending);
+	assert(A.st.route->adv_work.work.pending &&
+	       A.st.route->adv_work.delay == 0);
+	assert(!reachable(&A, &C, &B));
+	assert(next_hop(&A, &C, NULL) == -EHOSTUNREACH);
+	assert(!fib_lists(&A, NULL, ab));
+	check_refs(&A);
+	/*
+	 * B hears it with A's next advertisement (here before B's own goes
+	 * out), withdraws A from C, and both re-check their QPs.
+	 */
+	rounds(1);
+	assert(ba->route_exclusive_remote && !fib_lists(&B, NULL, ba));
+	assert(B.st.route->qp_work.pending && C.st.route->qp_work.pending);
+	assert(!reachable(&C, &A, &B));
+	assert(next_hop(&C, &A, NULL) == -EHOSTUNREACH);
+	done();
+}
+
+static void fill_hdr(struct tbv_native_data_header *hdr, u8 opcode,
+		     struct host *src, struct host *dst)
+{
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->opcode = opcode;
+	hdr->routed = 1;
+	hdr->hop_limit = TBV_NATIVE_DATA_ROUTE_HOP_LIMIT;
+	hdr->route_src = src->node;
+	hdr->route_dst = dst->node;
+}
+
+static void relay(void)
+{
+	struct host A, B, C;
+	struct tbv_path *ab, *ba, *bc, *cb;
+	struct tbv_native_data_header hdr;
+	struct tbv_route_state *rs;
+	u8 buf[256] = { 0 };
+	u32 len = TBV_NATIVE_DATA_HDR_SIZE;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	use(3, &A, &B, &C);
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab, &ba);
+	cable(&B, 0xc6, 2, &C, 0x63, 1, &bc, &cb);
+	rounds(8);
+	rs = B.st.route;
+
+	/* Normal links: A to C goes through. */
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &C);
+	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
+	assert(rs->relay_fwd_data.counter == 1 && bc->relayed == 1);
+
+	/*
+	 * B - A turns exclusive while the FIB still lists it (the FIB is
+	 * replaced right after): nothing from or to C crosses it.
+	 */
+	ba->route_exclusive = true;
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &C, &A);
+	tbv_relay_forward(&B.st, cb, buf, len, &hdr, true);
+	assert(rs->relay_drop_exclusive.counter == 1);
+	assert(ba->relay_exclusive_refused.counter == 1 && !ba->relayed);
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_SEND_ACK, &C, &A);
+	tbv_relay_forward(&B.st, cb, buf, len, &hdr, false);
+	assert(rs->relay_drop_exclusive.counter == 2 && !ba->control_sent);
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &C);
+	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
+	assert(rs->relay_drop_exclusive.counter == 3 && bc->relayed == 1);
+	assert(ba->relay_exclusive_refused.counter == 3);
+	assert(!bc->relay_exclusive_refused.counter);
+	/* Between the link's two hosts it may: A back to A, B to A. */
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &A);
+	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
+	assert(ba->relayed == 1);
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &B, &A);
+	tbv_relay_forward(&B.st, cb, buf, len, &hdr, true);
+	assert(ba->relayed == 2);
+	assert(rs->relay_drop_exclusive.counter == 3);
+	/* Set by A only (the flag): the same. */
+	ba->route_exclusive = false;
+	ba->route_exclusive_remote = true;
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &C, &A);
+	tbv_relay_forward(&B.st, cb, buf, len, &hdr, true);
+	assert(rs->relay_drop_exclusive.counter == 4 && ba->relayed == 2);
+	ba->route_exclusive_remote = false;
+	done();
+}
+
+static void parse(void)
+{
+	struct tbv_route_excl_id ids[TBV_ROUTE_MAX_EXCLUSIVE];
+	struct tbv_route_excl_id id;
+	char out[48];
+	u32 n = 0;
+	int i;
+	static const char *const good[] = {
+		"0000:67:00.0/1", "67:00.0/3", "0000:c6:00.5/0x301",
+		"0001:C6:1F.7/0XABC", "ffff:ff:1f.7/ffffffffffffffff",
+	};
+	static const char *const bad[] = {
+		"", "67:00.0", "67:00.0/", "67:00.0/0", "67:00.0/0x",
+		"/1", "67/1", "1:2:3:4/1", "100:00.0/1", "67:20.0/1",
+		"67:00.8/1", "67:00.00/1", "67:00/1", "67:00.0/1/2",
+		"67:00.0/1x", "67:00.0/12345678901234567", "123456789:00:00.0/1",
+		"67:00.0 /1", "g7:00.0/1", ":67:00.0/1",
+	};
+
+	for (i = 0; i < (int)(sizeof(good) / sizeof(good[0])); i++)
+		assert(!tbv_route_excl_parse_id(good[i], strlen(good[i]), &id));
+	for (i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++)
+		assert(tbv_route_excl_parse_id(bad[i], strlen(bad[i]), &id) ==
+		       -EINVAL);
+	/* Only @len bytes count. */
+	assert(!tbv_route_excl_parse_id("67:00.0/1,junk", 9, &id));
+
+	assert(!tbv_route_excl_parse_id("0000:c6:00.5/0x301", 18, &id));
+	assert(id.pci_domain == 0 && id.bus == 0xc6 && id.slot == 0 &&
+	       id.func == 5 && id.route == 0x301);
+	tbv_route_excl_format(&id, out, sizeof(out));
+	assert(!strcmp(out, "0000:c6:00.5/301"));
+	assert(!tbv_route_excl_parse_id("ffff:ff:1f.7/ffffffffffffffff", 29, &id));
+	tbv_route_excl_format(&id, out, sizeof(out));
+	assert(!strcmp(out, "ffff:ff:1f.7/ffffffffffffffff"));
+	assert(!tbv_route_excl_parse_id(out, strlen(out), &id));
+
+	/* Lists, as the module parameter takes them. */
+	assert(tbv_route_excl_parse_list("", ids, &n) == 0 && n == 0);
+	assert(tbv_route_excl_parse_list("0000:67:00.0/1,0000:67:00.0/3", ids,
+					 &n) == 2 && n == 2);
+	assert(ids[0].route == 1 && ids[1].route == 3);
+	assert(tbv_route_excl_parse_list(" 67:00.0/1 ,\n0000:67:00.0/1\t", ids,
+					 &n) == 2 && n == 2);
+	assert(tbv_route_excl_parse_list("67:00.0/5,bad", ids, &n) == -EINVAL &&
+	       n == 2);
+	n = 0;
+	for (i = 1; i <= (int)TBV_ROUTE_MAX_EXCLUSIVE; i++) {
+		snprintf(out, sizeof(out), "67:00.0/%x", i);
+		assert(tbv_route_excl_parse_list(out, ids, &n) == 1);
+	}
+	assert(n == TBV_ROUTE_MAX_EXCLUSIVE);
+	assert(tbv_route_excl_parse_list("67:00.0/100", ids, &n) == -ENOSPC &&
+	       n == TBV_ROUTE_MAX_EXCLUSIVE);
+	assert(tbv_route_excl_parse_list("67:00.0/1", ids, &n) == 1);
+
+	/* Commands, as debugfs route_exclusive takes them. */
+	n = 0;
+	assert(!tbv_route_excl_cmd("add 0000:67:00.0/1\n", ids, &n) && n == 1);
+	assert(!tbv_route_excl_cmd("add 67:00.0/3,67:00.0/1", ids, &n) && n == 2);
+	assert(tbv_route_excl_cmd("add", ids, &n) == -EINVAL && n == 2);
+	assert(tbv_route_excl_cmd("add 67:00.0/9 bad", ids, &n) == -EINVAL &&
+	       n == 2);
+	assert(tbv_route_excl_cmd("del 67:00.0/1 67:00.0/9", ids, &n) ==
+	       -ENOENT && n == 2);
+	assert(!tbv_route_excl_cmd("del 67:00.0/1", ids, &n) && n == 1 &&
+	       ids[0].route == 3);
+	assert(!tbv_route_excl_cmd("set 67:00.0/4, 67:00.0/5\n", ids, &n) &&
+	       n == 2 && ids[0].route == 4 && ids[1].route == 5);
+	assert(tbv_route_excl_cmd("set 67:00.0/6 nope", ids, &n) == -EINVAL &&
+	       n == 2 && ids[0].route == 4);
+	assert(tbv_route_excl_cmd("clear now", ids, &n) == -EINVAL && n == 2);
+	assert(tbv_route_excl_cmd("adder 67:00.0/1", ids, &n) == -EINVAL);
+	assert(tbv_route_excl_cmd("", ids, &n) == -EINVAL && n == 2);
+	assert(!tbv_route_excl_cmd("clear\n", ids, &n) && n == 0);
+	assert(!tbv_route_excl_cmd("set", ids, &n) && n == 0);
+
+	/* The flag: only in a host's own advertisement; unknown bits fail. */
+	{
+		struct tbv_native_route_adv adv = { 0 }, got;
+		struct tbv_native_data_header hdr;
+		u8 buf[256];
+		int len;
+
+		memset(adv.host_id, 0xa0, 16);
+		adv.node = 0x0a;
+		adv.flags = TBV_NATIVE_ROUTE_F_EXCLUSIVE;
+		len = tbv_native_route_build(buf, sizeof(buf), &adv);
+		assert(len > 0 && !tbv_native_data_parse_header(buf, len, &hdr));
+		assert(!tbv_native_route_parse(&hdr, buf + TBV_NATIVE_DATA_HDR_SIZE,
+					       len - TBV_NATIVE_DATA_HDR_SIZE,
+					       &got));
+		assert(got.flags == TBV_NATIVE_ROUTE_F_EXCLUSIVE);
+		adv.hops = 1;
+		assert(tbv_native_route_build(buf, sizeof(buf), &adv) == -EINVAL);
+		buf[TBV_NATIVE_DATA_HDR_SIZE + 18] = 1;
+		assert(tbv_native_route_parse(&hdr, buf + TBV_NATIVE_DATA_HDR_SIZE,
+					      len - TBV_NATIVE_DATA_HDR_SIZE,
+					      &got) == -EINVAL);
+		buf[TBV_NATIVE_DATA_HDR_SIZE + 18] = 0;
+		buf[TBV_NATIVE_DATA_HDR_SIZE + 19] = 0x4;
+		assert(tbv_native_route_parse(&hdr, buf + TBV_NATIVE_DATA_HDR_SIZE,
+					      len - TBV_NATIVE_DATA_HDR_SIZE,
+					      &got) == -EINVAL);
+	}
+}
+
+/* A four-host line, the middle link exclusive: each side stays whole. */
+static void four(void)
+{
+	struct host A, B, C, D;
+	struct tbv_path *ab, *ba, *bc, *cb, *cd, *dc;
+	u16 via;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	host_init(&D, 0xd0, 0x0d);
+	use(4, &A, &B, &C, &D);
+	excl(&C, "add 0000:67:00.0/3");
+	cable(&A, 0xc6, 1, &B, 0xc6, 2, &ab, &ba);
+	cable(&B, 0x67, 1, &C, 0x67, 3, &bc, &cb);
+	cable(&C, 0xc6, 2, &D, 0x63, 1, &cd, &dc);
+	rounds(10);
+	assert(!next_hop(&A, &B, NULL) && !next_hop(&C, &D, NULL));
+	assert(next_hop(&A, &C, NULL) == -EHOSTUNREACH);
+	assert(next_hop(&A, &D, NULL) == -EHOSTUNREACH);
+	assert(next_hop(&B, &D, NULL) == -EHOSTUNREACH);
+	assert(next_hop(&D, &B, NULL) == -EHOSTUNREACH);
+	assert(next_hop(&D, &A, NULL) == -EHOSTUNREACH);
+	assert(rib_has(&B, &C) && rib_has(&C, &B));
+	excl(&C, "clear");
+	rounds(10);
+	assert(!next_hop(&A, &D, &via) && via == B.node);
+	assert(!next_hop(&D, &A, &via) && via == C.node);
+	done();
+}
+
+int main(void)
+{
+	/* ROUTE_EXCLUSIVE_ONLY=<name>: one scenario, as for mutant runs. */
+	const char *only = getenv("ROUTE_EXCLUSIVE_ONLY");
+
+#define RUN(name, call) do { if (!only || !strcmp(only, name)) call; } while (0)
+	RUN("parse", parse());
+	RUN("line-both", line(true, true));
+	RUN("line-near", line(true, false));
+	RUN("line-far", line(false, true));
+	RUN("mixed", mixed());
+	RUN("qp-recheck", qp_recheck());
+	RUN("relay", relay());
+	RUN("four", four());
+#undef RUN
+	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return)");
+	return 0;
+}
+'''
+
+run_c('route-exclusive', shim + route_body + '\n\n' + relay_body + test)

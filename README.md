@@ -220,6 +220,23 @@ sudo cat /sys/kernel/debug/thunderbolt_ibverbs/peers
 
 Load with `dyndbg=+p` to log rail bring-up details (works even under Secure Boot kernel lockdown).
 
+### Exclusive links
+
+A link can be kept to traffic between the two hosts at its ends: direct QPs between them stripe over it as usual, but
+no host routes through it, so a third host cannot reach one of them by way of the other over that link. A link is
+named by the PCI address of the local NHI and the XDomain route of the remote host, in hex as in the thunderbolt
+device names (`/sys/bus/thunderbolt/devices/<domain>-<route>`); all rails of the link share the setting. Setting it
+at one end is enough: the other end learns it from that host's route advertisements.
+
+```sh
+# At load time, comma-separated:
+sudo modprobe thunderbolt_ibverbs route_exclusive=0000:67:00.0/1,0000:67:00.0/3
+# At runtime (add, del, set <links>, clear); takes effect at once:
+echo 'add 0000:67:00.0/1' | sudo tee /sys/kernel/debug/thunderbolt_ibverbs/route_exclusive
+# Each rail with its state; "remote" means the other end set it:
+sudo cat /sys/kernel/debug/thunderbolt_ibverbs/route_exclusive
+```
+
 Board-specific notes for Sixunited AXB35 (Bosgame M5, GMKtec EVO-X2, etc.) and Framework Desktop are in [docs/STRIX_HALO_BOARDS.md](docs/STRIX_HALO_BOARDS.md).
 
 ---
