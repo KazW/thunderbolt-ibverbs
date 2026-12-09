@@ -24,6 +24,8 @@ struct seq_file;
  *   ctrl->setup_lock > peer->dmabuf_control_lock > peer->control_lock
  *   peer->control_lock       > state->lock
  *   state->rail_register_lock > state->lock
+ *   state->rail_register_lock > RTNL > state->ibdev_netdev_lock
+ *   tbv_ibdev.port_event_lock > state->lock
  *   dmabuf_engine.rx_lock    > state->lock
  *   dmabuf_engine.rx_lock    > dmabuf_engine.ring_lock
  *   state->lock              > path->tx_lock
@@ -47,7 +49,11 @@ struct seq_file;
  *                   reverse order was not found.
  * rail_register_lock ib_device register and unregister, deliberately kept
  *                   outside state->lock so sleeping registration cannot
- *                   invert against verbs operations.
+ *                   invert against verbs operations. Held across
+ *                   ib_register_device(), which takes RTNL: never taken
+ *                   under RTNL (the netdev notifier takes
+ *                   ibdev_netdev_lock instead).
+ * ibdev_netdev_lock state->ibdevs changes and a listed device's netdev.
  * tqp->lock         (spin, irqsave) QP lists, attributes, state and
  *                   timeouts. A leaf: no other lock is taken while it is
  *                   held.

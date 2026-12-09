@@ -13265,7 +13265,9 @@ static void tbv_ibdev_unlist_locked(struct tbv_state *state,
 {
 	lockdep_assert_held(&state->rail_register_lock);
 
+	mutex_lock(&state->ibdev_netdev_lock);
 	list_del_init(&dev->node);
+	mutex_unlock(&state->ibdev_netdev_lock);
 	mutex_lock(&state->lock);
 	dev->dying = true;
 	if (dev->rail && dev->rail->ibdev == dev)
@@ -13274,12 +13276,52 @@ static void tbv_ibdev_unlist_locked(struct tbv_state *state,
 }
 
 /*
+ * Puts @dev, just registered, on state->ibdevs, where the netdev notifier
+ * finds it (tbv_ibdev_detach_matching_netdev()). The notifier walks the
+ * list under ibdev_netdev_lock, not rail_register_lock, which is held
+ * across ib_register_device() and its RTNL. So a NETDEV_UNREGISTER or
+ * NETDEV_CHANGENAME of the netdev @dev attached in
+ * tbv_ibdev_register_one() may have run before @dev was listed, and missed
+ * it. By then the netdev is out of the name hash (unlist_netdevice() comes
+ * before the notifiers), or under another name: when the expected name no
+ * longer finds the netdev @dev holds, it is detached here, as the notifier
+ * would have. One that runs later finds @dev listed.
+ */
+static void tbv_ibdev_list_locked(struct tbv_state *state,
+				  struct tbv_ibdev *dev)
+{
+	struct net_device *ndev = NULL;
+	const char *name;
+
+	lockdep_assert_held(&state->rail_register_lock);
+
+	mutex_lock(&state->ibdev_netdev_lock);
+	list_add_tail(&dev->node, &state->ibdevs);
+	name = tbv_ibdev_netdev_name();
+	if (dev->netdev) {
+		if (name)
+			ndev = dev_get_by_name(&init_net, name);
+		if (ndev != dev->netdev) {
+			pr_info("detaching ib_device %s from netdev %s: renamed or unregistering while the device registered\n",
+				dev->name, dev->netdev->name);
+			tbv_ibdev_detach_netdev(dev);
+		}
+		if (ndev)
+			dev_put(ndev);
+	}
+	mutex_unlock(&state->ibdev_netdev_lock);
+}
+
+/*
  * ib_unregister_device() may wait for verbs ops to drain: called with no
  * lock held, once tbv_ibdev_unlist_locked() made @dev unreachable.
  */
 static void tbv_ibdev_unregister(struct tbv_ibdev *dev)
 {
+	/* Unlisted: the netdev notifier no longer reaches it. */
+	mutex_lock(&dev->state->ibdev_netdev_lock);
 	tbv_ibdev_detach_netdev(dev);
+	mutex_unlock(&dev->state->ibdev_netdev_lock);
 	ib_unregister_device(&dev->base);
 	mutex_destroy(&dev->port_event_lock);
 	ib_dealloc_device(&dev->base);
@@ -13691,7 +13733,7 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 		return ret;
 	}
 	rail->ibdev_register_deferred = false;
-	list_add_tail(&dev->node, &state->ibdevs);
+	tbv_ibdev_list_locked(state, dev);
 	mutex_lock(&state->lock);
 	WRITE_ONCE(rail->ibdev, dev);
 	mutex_unlock(&state->lock);
@@ -13800,8 +13842,14 @@ static void tbv_ibdev_detach_matching_netdev(struct tbv_state *state,
 {
 	struct tbv_ibdev *dev;
 
-	/* Every registered device, with a rail or kept without one. */
-	mutex_lock(&state->rail_register_lock);
+	/*
+	 * Every registered device, with a rail or kept without one. Under
+	 * RTNL: ibdev_netdev_lock, never rail_register_lock, which
+	 * registration holds while ib_register_device() takes RTNL
+	 * (rdma_roce_rescan_device()). A device registering now is listed
+	 * after, and checks its netdev then (tbv_ibdev_list_locked()).
+	 */
+	mutex_lock(&state->ibdev_netdev_lock);
 	list_for_each_entry(dev, &state->ibdevs, node) {
 		const char *expected_name;
 
@@ -13823,7 +13871,7 @@ static void tbv_ibdev_detach_matching_netdev(struct tbv_state *state,
 				expected_name : "");
 		tbv_ibdev_detach_netdev(dev);
 	}
-	mutex_unlock(&state->rail_register_lock);
+	mutex_unlock(&state->ibdev_netdev_lock);
 }
 
 static int tbv_ibdev_netdev_event(struct notifier_block *nb,

@@ -678,10 +678,19 @@ struct tbv_state {
 	bool register_enabled;
 	bool ibdev_netdev_nb_registered;
 	/*
-	 * Every registered ib_device (struct tbv_ibdev in ibdev.c), under
-	 * rail_register_lock: unregistration and netdev changes walk it.
+	 * Every registered ib_device (struct tbv_ibdev in ibdev.c): changed
+	 * under rail_register_lock and ibdev_netdev_lock, walked under either.
+	 * Unregistration walks it under the first, the netdev notifier under
+	 * the second.
 	 */
 	struct list_head ibdevs;
+	/*
+	 * The netdev notifier's lock, taken under RTNL: state->ibdevs changes
+	 * and each device's netdev attach and detach once it is listed. Never
+	 * held while RTNL or rail_register_lock is taken, so
+	 * rail_register_lock > RTNL (ib_register_device()) > ibdev_netdev_lock.
+	 */
+	struct mutex ibdev_netdev_lock;
 	/* Binds QPs waiting without a rail to a link that came up (ibdev.c). */
 	struct work_struct ibdev_unpark_work;
 	/*

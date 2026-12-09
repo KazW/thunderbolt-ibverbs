@@ -19,6 +19,7 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 	state->cfg = *cfg;
 	mutex_init(&state->lock);
 	mutex_init(&state->rail_register_lock);
+	mutex_init(&state->ibdev_netdev_lock);
 	INIT_LIST_HEAD(&state->peers);
 	INIT_LIST_HEAD(&state->configured_links);
 	xa_init(&state->verbs_mrs_xa);
@@ -31,6 +32,7 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 						   WQ_HIGHPRI,
 					   0);
 	if (!state->workqueue) {
+		mutex_destroy(&state->ibdev_netdev_lock);
 		mutex_destroy(&state->rail_register_lock);
 		mutex_destroy(&state->lock);
 		return -ENOMEM;
@@ -60,6 +62,7 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 err_destroy_wq:
 	destroy_workqueue(state->workqueue);
 	state->workqueue = NULL;
+	mutex_destroy(&state->ibdev_netdev_lock);
 	mutex_destroy(&state->rail_register_lock);
 	mutex_destroy(&state->lock);
 	return ret;
@@ -93,6 +96,7 @@ void tbv_core_exit(struct tbv_state *state)
 		pr_warn("unloading with live QP registry entries\n");
 	xa_destroy(&state->verbs_mrs_xa);
 	xa_destroy(&state->verbs_qps_xa);
+	mutex_destroy(&state->ibdev_netdev_lock);
 	mutex_destroy(&state->rail_register_lock);
 	mutex_destroy(&state->lock);
 }
