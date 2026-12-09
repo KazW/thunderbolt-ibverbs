@@ -1968,8 +1968,10 @@ static unsigned int tbv_path_frame_type(const void *buf, u32 len)
  * A frame behind the expected number, by no more than the credit window,
  * that was counted missing when a newer one came (rx_data_seq_lost) arrived
  * after it (frames taken from the ring out of order), and its credit went
- * back then. It counts in data_rx_reordered, comes off data_rx_lost again,
- * returns no credit and leaves the expected number alone. Moving that back
+ * back then. It counts in data_rx_reordered, returns no credit and leaves
+ * the expected number alone. data_rx_lost keeps it: that counter only goes
+ * up (the RDMA counter rx_lost_frames and rate tools read it), and the
+ * frames lost for good are data_rx_lost - data_rx_reordered. Moving that back
  * would make the next newer frame look like a gap of every frame in
  * between, and return their credits a second time. Anything else is a
  * restart (data_rx_seq_restart) and the sequence goes on from the frame: a
@@ -1997,12 +1999,9 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 		    test_bit(seq % TBV_RX_SEQ_LOST_BITS, path->rx_data_seq_lost)) {
 			__clear_bit(seq % TBV_RX_SEQ_LOST_BITS,
 				    path->rx_data_seq_lost);
-			if (state) {
+			if (state)
 				atomic64_inc(&state->data_rx_reordered);
-				atomic64_dec_if_positive(&state->data_rx_lost);
-			}
 			atomic64_inc(&path->data_rx_reordered);
-			atomic64_dec_if_positive(&path->data_rx_lost);
 			return 0;
 		}
 	}

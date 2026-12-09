@@ -3,7 +3,8 @@
 """Run the production RX ring watch and the RX path sequence check: a tail
 that comes round the ring with frames still taken is no stall, a frozen ring
 queues the ring's work instead of polling beside it, and frames taken out of
-order return no credit twice, and only frames counted lost count as
+order return no credit twice and leave data_rx_lost as it was (it never
+goes down), and only frames counted lost count as
 reordered: anything else behind restarts the sequence."""
 import re
 from smoke_support import ROOT, declaration, run_c
@@ -384,9 +385,11 @@ int main(void)
 	for (i = 10; i < 15; i++)
 		assert(rx(i) == 0);
 	assert(p.data_rx_reordered == 5 && gstate.data_rx_reordered == 5);
-	assert(!p.data_rx_lost && !gstate.data_rx_lost);
+	/* data_rx_lost never goes down: net loss is lost minus reordered. */
+	assert(p.data_rx_lost == 5 && gstate.data_rx_lost == 5);
+	assert(p.data_rx_lost - p.data_rx_reordered == 0);
 	assert(p.rx_data_seq_next == 20);
-	assert(rx(20) == 1 && !p.data_rx_lost);
+	assert(rx(20) == 1 && p.data_rx_lost == 5);
 
 	/*
 	 * The hardware pattern: a batch of 316 handed out, newer frames
@@ -403,7 +406,8 @@ int main(void)
 	for (i = 400; i < 500; i++)
 		credits += rx(i);
 	assert(credits == 499);
-	assert(!p.data_rx_lost && p.data_rx_reordered == 316);
+	assert(p.data_rx_lost == 316 && p.data_rx_reordered == 316);
+	assert(gstate.data_rx_lost == 316 && gstate.data_rx_reordered == 316);
 
 	/* A real gap is loss, and its credits go back with the next frame. */
 	reset();
@@ -425,7 +429,8 @@ int main(void)
 	assert(p.rx_data_seq_next == 1001 && !p.data_rx_seq_restart);
 	assert(rx(1000 - window) == 1 && p.data_rx_reordered == 1);
 	assert((u32)p.rx_data_seq_next == 1001 - window && p.data_rx_seq_restart == 1);
-	assert(p.data_rx_lost == window - 1 && gstate.data_rx_lost == window - 1);
+	assert(p.data_rx_lost == window && gstate.data_rx_lost == window);
+	assert(gstate.data_rx_reordered == 1 && gstate.data_rx_seq_restart == 1);
 
 	/* Across the 15-bit wrap: loss forward, reorder backward. */
 	reset();
@@ -433,13 +438,13 @@ int main(void)
 	assert(rx(0x7ffe) == 1);
 	assert(rx(2) == 4 && p.data_rx_lost == 3 && p.rx_data_seq_next == 3);
 	assert(rx(0x7fff) == 0 && rx(0) == 0 && rx(1) == 0);
-	assert(p.data_rx_reordered == 3 && !p.data_rx_lost && p.rx_data_seq_next == 3);
-	assert(rx(3) == 1 && !p.data_rx_lost);
+	assert(p.data_rx_reordered == 3 && p.data_rx_lost == 3 && p.rx_data_seq_next == 3);
+	assert(rx(3) == 1 && p.data_rx_lost == 3);
 	/* Reordered right at the wrap, from the other side. */
 	reset();
 	assert(rx(0x7ffe) == 1);
 	assert(rx(1) == 3 && p.data_rx_lost == 2);
-	assert(rx(0x7fff) == 0 && rx(0) == 0 && !p.data_rx_lost && p.data_rx_reordered == 2);
+	assert(rx(0x7fff) == 0 && rx(0) == 0 && p.data_rx_lost == 2 && p.data_rx_reordered == 2);
 	assert(p.rx_data_seq_next == 2);
 
 	/*
@@ -506,6 +511,7 @@ int main(void)
 	assert(p.rx_credit_total == 3 && p.credit_tail_lost == 3 && p.data_rx_lost == 3);
 	assert(p.rx_data_seq_next == 5 && credit_frames == 1);
 	assert(rx(2) == 0 && rx(3) == 0 && rx(4) == 0 && p.data_rx_reordered == 3);
+	assert(p.data_rx_lost == 3 && gstate.data_rx_lost == 3 && gstate.data_rx_reordered == 3);
 	assert(rx(5) == 1 && !p.data_rx_seq_restart);
 	/* Never counted lost (the request after the frames came): a restart. */
 	assert(rx(3) == 1 && p.data_rx_seq_restart == 1 && p.data_rx_reordered == 3);

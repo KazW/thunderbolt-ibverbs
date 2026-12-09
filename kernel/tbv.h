@@ -329,9 +329,12 @@ struct tbv_path {
 	atomic64_t data_rx_credit_sent;
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;
+	/* Frames counted missing from a gap in the path sequence; only goes up. */
 	atomic64_t data_rx_lost;
-	/* Frames behind the expected path sequence number, taken out of order
-	 * (tbv_path_rx_note_seq()); each was counted lost, and is no more. */
+	/*
+	 * Frames counted in data_rx_lost that came after all, out of order
+	 * (tbv_path_rx_note_seq()). Lost for good: data_rx_lost minus this.
+	 */
 	atomic64_t data_rx_reordered;
 	/*
 	 * The path sequence started again from a frame that fit neither as
