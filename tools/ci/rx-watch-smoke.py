@@ -46,7 +46,7 @@ assert not re.search(r'rx_data_seq_valid = false', path.replace(
     'rx_data_seq_valid cleared without tbv_path_rx_seq_forget()'
 
 defines = define(tbv_h, 'TBV_RX_SEQ_LOST_BITS') + "\n" + "\n".join(define(path, name) for name in (
-    'TBV_DATA_CREDIT_CONTROL_RESERVE', 'TBV_RX_WATCH_MS', 'TBV_TX_IRQ_WATCH_MS',
+    'TBV_DATA_CREDIT_CONTROL_RESERVE', 'TBV_RX_WATCH_MS', 'TBV_PATH_TX_STALE_MS', 'TBV_TX_IRQ_WATCH_MS',
     'TBV_TX_IRQ_WATCH_PERIODS', 'TBV_TX_IRQ_WATCH_MIN_FRAMES'))
 code = definitions(path, (
     'tbv_ring_desc_completed', 'tbv_path_rx_watch_stalled', 'tbv_path_rx_watch_work',
@@ -60,6 +60,7 @@ shim = r'''
 #include <stdio.h>
 #include <string.h>
 #include "proto/native_data.h"
+#include "proto/tx_liveness.h"
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
@@ -265,6 +266,27 @@ int main(void)
 	assert(TBV_TX_IRQ_WATCH_PERIODS * TBV_RX_WATCH_MS == TBV_TX_IRQ_WATCH_MS);
 	assert(TBV_TX_IRQ_WATCH_MS == 2000);
 	assert(TBV_TX_IRQ_WATCH_MIN_FRAMES * 1000 / TBV_RX_WATCH_MS == 64);
+
+	/*
+	 * TX liveness, run by the same work, keeps the old stale window's 3 s
+	 * top: the check at 0 saw the last progress, which came up to a
+	 * period before it, and the path goes stale at the check at t.
+	 */
+	{
+		tbv_live_u64 mark = 0;
+		tbv_live_u32 ticks = 0;
+		u32 t;
+
+		assert(!tbv_tx_liveness_tick(&mark, &ticks, true, 1, TBV_RX_WATCH_MS,
+					     TBV_PATH_TX_STALE_MS));
+		for (t = TBV_RX_WATCH_MS;
+		     !tbv_tx_liveness_tick(&mark, &ticks, true, 1, TBV_RX_WATCH_MS,
+					   TBV_PATH_TX_STALE_MS);
+		     t += TBV_RX_WATCH_MS)
+			assert(t < 10000);
+		/* 2.75-3 s after the progress; at 1 s and 2000 ms it was 2-3 s. */
+		assert(t == 2750 && t + TBV_RX_WATCH_MS == 3000);
+	}
 
 	/* The decision alone. */
 	assert(!tbv_path_rx_watch_stalled(false, 5, 100, true, 5, 100, &alias) && !alias);

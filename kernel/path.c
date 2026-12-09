@@ -592,8 +592,14 @@ static void tbv_path_set_state(struct tbv_path *path,
 /* How long a stalled CREDIT_SYNC path waits for credits before it asks. */
 #define TBV_CREDIT_PROBE_MS 2
 #define TBV_PATH_RX_DEAD_MS 3000
-/* Data waiting and nothing back from the remote for this long. */
-#define TBV_PATH_TX_STALE_MS 2000
+/*
+ * Data waiting and nothing back from the remote for this long, counted in
+ * whole RX watch periods (TBV_RX_WATCH_MS) from the first check that saw
+ * the last progress: the reset comes 2.75-3 s after it. At the old 1 s
+ * period a 2000 here gave 2-3 s; the 3 s top is what a remote's pause may
+ * reach without a reset.
+ */
+#define TBV_PATH_TX_STALE_MS 2750
 /* While quarantined: how often to ask the remote for its credit total. */
 #define TBV_PATH_RX_DEAD_PROBE_MS 1000
 
