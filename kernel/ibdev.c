@@ -8271,12 +8271,27 @@ static int tbv_post_recv(struct ib_qp *qp, const struct ib_recv_wr *wr,
 	return ret;
 }
 
+/*
+ * Takes the receive WQE at the head of the queue for a message RX starts
+ * to take in. None once the QP is in ERR or closing: an RX handler that
+ * passed its state check (tbv_qp_validate_native_endpoint) before the
+ * QP went to ERR may get here after the flush. A WQE it took then would
+ * be left out of the flush, which fails only what RX held when it ran,
+ * and never get a WC; and one posted in ERR, ib_drain_rq()'s marker,
+ * would never complete. The caller answers RNR as for an empty queue;
+ * what the peer sends again finds the QP in ERR and is dropped. The state
+ * is set and checked under tqp->lock, so a WQE taken here was taken
+ * before the QP went to ERR, by a handler holding rx_lock; the flush
+ * takes rx_lock before it flushes the queue, so the handler has completed
+ * that WQE, or the flush fails it as the active receive, ahead of the
+ * WQEs still queued.
+ */
 static bool tbv_qp_pop_recv(struct tbv_qp *tqp, struct tbv_recv_wqe *wqe)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&tqp->lock, flags);
-	if (!tqp->recv_count || tqp->closing) {
+	if (!tqp->recv_count || tqp->closing || tqp->state == IB_QPS_ERR) {
 		spin_unlock_irqrestore(&tqp->lock, flags);
 		return false;
 	}
