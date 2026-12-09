@@ -23,8 +23,12 @@ timeout that send a kept post again, and the workqueue that binds waiting
 QPs (tbv_qp_rebind_waiting() itself is run). The C half runs the
 decisions: tbv_unpost_send_decide(), tbv_read_requeue_decide(),
 tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
-tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked() and
-tbv_ibdev_reboot_locked(). Those are checked in the source
+tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked(),
+tbv_ibdev_reboot_locked(), and for a QP created on a kept device
+tbv_qp_creates_unbound_locked(), tbv_qp_rtr_needs_dest() and
+tbv_qp_select_dest_rail_locked() with tbv_qp_route_locked() (the routing
+table itself is a stand-in; route-exclusive-smoke runs the real one).
+tbv_create_qp() and tbv_modify_qp() asking them are checked in the source
 only, by the smoke's Python half. Mutants that would only crash the C (a
 NULL rail dereferenced) are left out: the runner counts a crash as a
 survivor; the guards they would remove are checked in the source instead.
@@ -279,6 +283,57 @@ MUTANTS = {
          "\tlist_del_init(&dev->node);\n")]),
     'publish-plain-list-add': ('kernel/ibdev.c', [
         ("\ttbv_ibdev_list_locked(state, dev);", "\tlist_add_tail(&dev->node, &state->ibdevs);")]),
+
+    # --- A QP created on a kept device (tbv_qp_creates_unbound_locked()) ---
+    'create-never-unbound': ('kernel/ibdev.c', [
+        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
+         "\treturn false && !dev->dying && dev->xdomain && !gsi &&")]),
+    'create-unbound-on-linked': ('kernel/ibdev.c', [
+        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
+         "\treturn !dev->dying && dev->xdomain && !gsi &&")]),
+    'create-unbound-dying': ('kernel/ibdev.c', [
+        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
+         "\treturn !dev->rail && dev->xdomain && !gsi &&")]),
+    'create-unbound-loopback': ('kernel/ibdev.c', [
+        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
+         "\treturn !dev->rail && !dev->dying && !gsi &&")]),
+    'create-unbound-gsi': ('kernel/ibdev.c', [
+        ("\treturn !dev->rail && !dev->dying && dev->xdomain && !gsi &&",
+         "\treturn !dev->rail && !dev->dying && dev->xdomain &&")]),
+    'create-unbound-dmabuf': ('kernel/ibdev.c', [
+        ("dev->xdomain && !gsi &&\n\t       !tbv_dmabuf_verbs_enabled();",
+         "dev->xdomain && !gsi;")]),
+    'create-qp-ignores-unbound': ('kernel/ibdev.c', [
+        ("\tif (!tqp->rail && !tbv_qp_creates_unbound_locked(dev, gsi)) {",
+         "\tif (!tqp->rail) {")]),
+    'create-qp-unbound-always': ('kernel/ibdev.c', [
+        ("\tif (!tqp->rail && !tbv_qp_creates_unbound_locked(dev, gsi)) {",
+         "\tif (!tqp->rail && !gsi && 0) {")]),
+    # At RTR (tbv_qp_rtr_needs_dest(), tbv_qp_select_dest_rail_locked()).
+    'rtr-unbound-never-refused': ('kernel/ibdev.c', [
+        ("\treturn !binds && !READ_ONCE(tqp->rail) && !tqp->last_host_known;",
+         "\treturn false;")]),
+    'rtr-refuses-waiting': ('kernel/ibdev.c', [
+        ("\treturn !binds && !READ_ONCE(tqp->rail) && !tqp->last_host_known;",
+         "\treturn !binds && !READ_ONCE(tqp->rail);")]),
+    'rtr-refuses-binding': ('kernel/ibdev.c', [
+        ("\treturn !binds && !READ_ONCE(tqp->rail) && !tqp->last_host_known;",
+         "\treturn !READ_ONCE(tqp->rail) && !tqp->last_host_known;")]),
+    'rtr-refuses-bound': ('kernel/ibdev.c', [
+        ("\treturn !binds && !READ_ONCE(tqp->rail) && !tqp->last_host_known;",
+         "\treturn !binds && !tqp->last_host_known;")]),
+    'modify-no-rtr-refusal': ('kernel/ibdev.c', [
+        ("\tif (cur_state == IB_QPS_INIT && next_state == IB_QPS_RTR &&\n\t    tbv_qp_rtr_needs_dest(tqp, route_rail)) {",
+         "\tif (0) {")]),
+    'modify-refusal-ignores-route': ('kernel/ibdev.c', [
+        ("\t    tbv_qp_rtr_needs_dest(tqp, route_rail)) {",
+         "\t    tbv_qp_rtr_needs_dest(tqp, false)) {")]),
+    'select-dest-unbound-keeps-none': ('kernel/ibdev.c', [
+        ("\tif (tqp->rail && chosen == tqp->rail->peer)\n\t\treturn 0;",
+         "\tif (!tqp->rail || chosen == tqp->rail->peer)\n\t\treturn 0;")]),
+    'select-dest-routed-unfiltered': ('kernel/ibdev.c', [
+        ("\t\t\t\t\t\t       tqp->rail_binding_counted,\n\t\t\t\t\t\t       NULL, true);",
+         "\t\t\t\t\t\t       tqp->rail_binding_counted,\n\t\t\t\t\t\t       NULL, false);")]),
 }
 
 
