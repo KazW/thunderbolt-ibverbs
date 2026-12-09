@@ -2056,7 +2056,7 @@ static void qp_lane_flip(void)
 	struct tbv_peer *b1, *b2;
 	struct tbv_qp routed, on_lane1, direct;
 	struct tbv_path *path;
-	bool counted;
+	bool counted, sel;
 
 	host_init(&A, 0xa0, 0x0a);
 	host_init(&B, 0xb0, 0x0b);
@@ -2095,6 +2095,17 @@ static void qp_lane_flip(void)
 	assert(put_on(path, b2));
 	path = tbv_select_native_data_path_for_qp_locked(&direct);
 	assert(path == &lane1->path && put_on(path, b1));
+	mutex_unlock(&B.st.lock);
+	/*
+	 * A READ request of the routed QP came in on lane 1, not flagged
+	 * here yet: A refuses routed frames on it already, so the response
+	 * takes cable 2. A direct QP's answers on lane 1.
+	 */
+	path = tbv_select_read_response_path(&B.st, &on_lane1, &lane1->path, &sel);
+	assert(sel && put_on(path, b2));
+	path = tbv_select_read_response_path(&B.st, &direct, &lane1->path, &sel);
+	assert(path == &lane1->path && !sel);
+	mutex_lock(&B.st.lock);
 	/* Lane 0 goes down: what it heard last no longer counts. */
 	ba1->rail->ready = false;
 	assert(!tbv_route_link_exclusive_locked(b1));

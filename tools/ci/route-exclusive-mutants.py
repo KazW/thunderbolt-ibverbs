@@ -197,8 +197,16 @@ MUTANTS = {
     'qp-collect-unfiltered': ('kernel/ibdev.c', [
         ("} else if ((routed && !tbv_rail_routed_ok_locked(rail)) ||", "} else if ((routed && 0) ||")]),
     'qp-read-response-unfiltered': ('kernel/ibdev.c', [(
-        "\t      tbv_qp_rail_same_host(tqp, rx_path->rail) &&\n\t      tbv_route_rail_heard_locked(rx_path->rail))))",
-        "\t      tbv_qp_rail_same_host(tqp, rx_path->rail))))")]),
+        "\t    tbv_qp_rail_same_host(tqp, rx_path->rail) &&\n\t    tbv_route_rail_heard_locked(rx_path->rail) &&\n\t    !tbv_route_link_exclusive_locked(rx_path->rail->peer)) {",
+        "\t    tbv_qp_rail_same_host(tqp, rx_path->rail)) {")]),
+    # The response takes the request's lane while another lane of its
+    # link is exclusive already (combined review finding 3).
+    'qp-read-response-lane-only': ('kernel/ibdev.c', [(
+        "\t    tbv_route_rail_heard_locked(rx_path->rail) &&\n\t    !tbv_route_link_exclusive_locked(rx_path->rail->peer)) {",
+        "\t    tbv_route_rail_heard_locked(rx_path->rail)) {")]),
+    # A routed QP's response takes the request's rail unchecked.
+    'qp-read-response-routed-shortcut': ('kernel/ibdev.c', [
+        ("\tif (usable && !routed)\n\t\treturn rx_path;", "\tif (usable)\n\t\treturn rx_path;")]),
     'qp-rebind-any-link': ('kernel/ibdev.c', [(
         "\t    !rail->peer->remote_host_known ||\n\t    !tbv_route_path_exclusive(&rail->path)) {",
         "\t    !rail->peer->remote_host_known) {")]),
@@ -297,8 +305,8 @@ MUTANTS = {
         "\trcu_read_lock();\n\trail = READ_ONCE(ctx->tqp->rail);\n\tif (rail && !refcount_inc_not_zero(&rail->refcnt))\n\t\trail = NULL;\n\trcu_read_unlock();",
         "\trail = READ_ONCE(ctx->tqp->rail);\n\tif (rail && !refcount_inc_not_zero(&rail->refcnt))\n\t\trail = NULL;")]),
     'read-response-unlocked-deref': ('kernel/ibdev.c', [(
-        "\t      tbv_qp_rail_same_host(tqp, rx_path->rail) &&",
-        "\t      !memcmp(tqp->rail->peer->remote_host_id,\n\t\t      rx_path->rail->peer->remote_host_id, 16) &&")]),
+        "\t    tbv_qp_rail_same_host(tqp, rx_path->rail) &&",
+        "\t    !memcmp(tqp->rail->peer->remote_host_id,\n\t\t    rx_path->rail->peer->remote_host_id, 16) &&")]),
 }
 
 

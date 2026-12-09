@@ -4204,26 +4204,34 @@ static struct tbv_path *
 tbv_select_read_response_path(struct tbv_state *state, struct tbv_qp *tqp,
 			      struct tbv_path *rx_path, bool *selected_ref)
 {
+	bool routed = READ_ONCE(tqp->route_dst);
 	struct tbv_path *path;
+	bool usable;
 
 	*selected_ref = false;
+	usable = rx_path && tbv_rail_data_ready(rx_path->rail) &&
+		 !rx_path->rail->removing;
+	if (usable && !routed)
+		return rx_path;
 
+	mutex_lock(&state->lock);
 	/*
 	 * A routed QP's responses take its own links: the request may have
 	 * come over a link to another host on an asymmetric route, or over
 	 * an exclusive one (an older neighbour, a frame in flight when it was
-	 * set). The rail's route state is read without state->lock, as the
-	 * relay reads it.
+	 * set). The rail it came on serves only if it carries routed frames
+	 * and no live rail of its link is exclusive: the neighbour's flag
+	 * reaches each rail with that rail's own ROUTE frame, but once it set
+	 * the link it refuses routed frames on all of them. That walks the
+	 * link's rails, under state->lock.
 	 */
-	if (rx_path && tbv_rail_data_ready(rx_path->rail) &&
-	    !rx_path->rail->removing &&
-	    (!READ_ONCE(tqp->route_dst) ||
-	     (rx_path->rail->peer->remote_host_known &&
-	      tbv_qp_rail_same_host(tqp, rx_path->rail) &&
-	      tbv_route_rail_heard_locked(rx_path->rail))))
+	if (usable && rx_path->rail->peer->remote_host_known &&
+	    tbv_qp_rail_same_host(tqp, rx_path->rail) &&
+	    tbv_route_rail_heard_locked(rx_path->rail) &&
+	    !tbv_route_link_exclusive_locked(rx_path->rail->peer)) {
+		mutex_unlock(&state->lock);
 		return rx_path;
-
-	mutex_lock(&state->lock);
+	}
 	path = tbv_select_native_data_path_for_qp_locked(tqp);
 	mutex_unlock(&state->lock);
 	if (path)
