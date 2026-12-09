@@ -1562,7 +1562,16 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work)
 			msecs_to_jiffies(TBV_RX_SUPP_POLL_DELAY_MS));
 }
 
-#define TBV_RX_WATCH_MS 1000
+/*
+ * The RX watch period (tbv_path_rx_watch_work()), which also runs the TX
+ * interrupt watch and TX liveness. It acts only when no RX frame was taken
+ * for a whole period with one waiting, which a working interrupt never
+ * allows for anywhere near this long, and then only queues the ring's own
+ * work, harmless if that was merely late. So a short period costs no false
+ * alarms, and a ring with a dead interrupt is drained within 250-500 ms,
+ * before the senders' ACK timeouts pile up.
+ */
+#define TBV_RX_WATCH_MS 250
 
 /* struct ring_desc (drivers/thunderbolt/nhi_regs.h): flags are bits 20-31 of DW2. */
 static bool tbv_ring_desc_completed(const struct tb_ring *ring, int index)
@@ -1577,16 +1586,18 @@ static bool tbv_ring_desc_completed(const struct tb_ring *ring, int index)
  * TX interrupt watchdog, run by the RX watch work. The TX poll takes the
  * completions a dead TX interrupt leaves, so the ring never fills and
  * nothing fails, but the path runs at the poll's pace. If for
- * TBV_TX_IRQ_WATCH_PERIODS periods in a row the poll took at least
- * TBV_TX_IRQ_WATCH_MIN_FRAMES frames and the interrupt took none, re-arm
- * the interrupt (tbv_ring_rearm_int()), count what was wrong and warn.
+ * TBV_TX_IRQ_WATCH_PERIODS periods in a row (TBV_TX_IRQ_WATCH_MS) the poll
+ * took at least TBV_TX_IRQ_WATCH_MIN_FRAMES frames each (64 a second) and
+ * the interrupt took none, re-arm the interrupt (tbv_ring_rearm_int()),
+ * count what was wrong and warn.
  * The warning is ratelimited, not once: a ring that loses its interrupt
  * again warns again, and tx_irq_rearmed counts every re-arm. A
  * working interrupt takes nearly every frame, as its work drains the ring
  * before the next poll comes.
  */
-#define TBV_TX_IRQ_WATCH_PERIODS 2
-#define TBV_TX_IRQ_WATCH_MIN_FRAMES 64
+#define TBV_TX_IRQ_WATCH_MS 2000
+#define TBV_TX_IRQ_WATCH_PERIODS (TBV_TX_IRQ_WATCH_MS / TBV_RX_WATCH_MS)
+#define TBV_TX_IRQ_WATCH_MIN_FRAMES (64 * TBV_RX_WATCH_MS / 1000)
 
 static void tbv_path_tx_irq_watch(struct tbv_path *path)
 {
@@ -1613,7 +1624,7 @@ static void tbv_path_tx_irq_watch(struct tbv_path *path)
 	atomic64_inc(&path->tx_irq_rearmed);
 	pr_warn_ratelimited("rail %u: TX completions came only from polling for %u ms; re-armed the TX ring interrupt (status bit %s, enable bit %s, vector %s)\n",
 			    path->rail ? path->rail->rail_id : 0,
-			    TBV_TX_IRQ_WATCH_PERIODS * TBV_RX_WATCH_MS,
+			    TBV_TX_IRQ_WATCH_MS,
 			    found & TBV_RING_REARM_STATUS ? "was set" : "clear",
 			    found & TBV_RING_REARM_ENABLE ? "was off" : "on",
 			    found & TBV_RING_REARM_VECTOR ? "was wrong" : "right");
