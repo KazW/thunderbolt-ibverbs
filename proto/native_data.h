@@ -359,8 +359,14 @@ tbv_native_data_fragment_shape(tbv_wire_u32 total_len,
  * through the receiver), bw_mbps the bottleneck link bandwidth on the
  * sender's path to it (U32_MAX for the sender itself), gids the RoCE GIDs
  * that host's verbs devices use (TBV_NATIVE_ROUTE_F_TRUNCATED: it has
- * more). Layout: host_id[16], le16 node, u8 hops, u8 flags, le32 bw_mbps,
- * le16 gid_count, le16 reserved (0), gids[gid_count][16].
+ * more). TBV_NATIVE_ROUTE_F_EXCLUSIVE, only in a host's own advertisement
+ * (hops 0): the sender keeps the link this frame came over to traffic
+ * between the two hosts at its ends, so the receiver must neither route
+ * through it nor tell other hosts about routes over it. A build that
+ * predates the flag rejects the frame, so it never hears the link and
+ * never routes over it either. Layout: host_id[16], le16 node, u8 hops,
+ * u8 flags, le32 bw_mbps, le16 gid_count, le16 reserved (0),
+ * gids[gid_count][16].
  */
 #define TBV_NATIVE_ROUTE_MAX_GIDS	10u
 #define TBV_NATIVE_ROUTE_ADV_FIXED	28u
@@ -368,6 +374,9 @@ tbv_native_data_fragment_shape(tbv_wire_u32 total_len,
 	(TBV_NATIVE_ROUTE_ADV_FIXED + (gids) * 16u)
 #define TBV_NATIVE_ROUTE_HOPS_INFINITY	16u
 #define TBV_NATIVE_ROUTE_F_TRUNCATED	0x1u
+#define TBV_NATIVE_ROUTE_F_EXCLUSIVE	0x2u
+#define TBV_NATIVE_ROUTE_F_KNOWN \
+	(TBV_NATIVE_ROUTE_F_TRUNCATED | TBV_NATIVE_ROUTE_F_EXCLUSIVE)
 
 struct tbv_native_route_adv {
 	tbv_wire_u8 host_id[16];
@@ -391,7 +400,8 @@ tbv_native_route_build(void *buf, size_t size,
 
 	if (!buf || !adv || adv->gid_count > TBV_NATIVE_ROUTE_MAX_GIDS ||
 	    !adv->node || adv->hops > TBV_NATIVE_ROUTE_HOPS_INFINITY ||
-	    (adv->flags & ~TBV_NATIVE_ROUTE_F_TRUNCATED))
+	    (adv->flags & ~TBV_NATIVE_ROUTE_F_KNOWN) ||
+	    ((adv->flags & TBV_NATIVE_ROUTE_F_EXCLUSIVE) && adv->hops))
 		return -EINVAL;
 	plen = TBV_NATIVE_ROUTE_ADV_SIZE(adv->gid_count);
 	if (size < TBV_NATIVE_DATA_HDR_SIZE + plen)
@@ -442,7 +452,8 @@ tbv_native_route_parse(const struct tbv_native_data_header *hdr,
 	adv->gid_count = count;
 	memcpy(adv->gids, p + TBV_NATIVE_ROUTE_ADV_FIXED, count * 16u);
 	if (!adv->node || adv->hops > TBV_NATIVE_ROUTE_HOPS_INFINITY ||
-	    (adv->flags & ~TBV_NATIVE_ROUTE_F_TRUNCATED))
+	    (adv->flags & ~TBV_NATIVE_ROUTE_F_KNOWN) ||
+	    ((adv->flags & TBV_NATIVE_ROUTE_F_EXCLUSIVE) && adv->hops))
 		return -EINVAL;
 	return 0;
 }
