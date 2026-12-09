@@ -39,6 +39,12 @@
  * and the reset zeroes the path's own). The routes over the rail are
  * withdrawn when the reset starts, so nothing is relayed onto it meanwhile,
  * and RX on a resetting path drops what arrives.
+ *
+ * Exclusive links (route.h) carry only frames between the two hosts at
+ * their ends. Routing keeps transit off them, so a relay should never see
+ * one coming in on or picked to go out on an exclusive rail; if one does
+ * (a FIB being replaced, a neighbour that ignores the setting), it is
+ * dropped and counted in relay_drop_exclusive and on that rail.
  */
 
 #define pr_fmt(fmt) "thunderbolt_ibverbs: " fmt
@@ -48,6 +54,7 @@
 #include <linux/random.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 #include "tbv.h"
 
@@ -180,6 +187,35 @@ static struct tbv_path *tbv_relay_pick(const struct tbv_fib_entry *fe,
 	}
 }
 
+/*
+ * Whether a frame from node @src to the host of @fe (not this host) may
+ * cross @path: any link that is not exclusive; an exclusive one only when
+ * the frame goes to the neighbour at its far end and comes from that
+ * neighbour or this host, so both its ends are the link's two hosts.
+ */
+static bool tbv_relay_exclusive_allows(const struct tbv_route_state *rs,
+				       const struct tbv_fib_entry *fe,
+				       const struct tbv_path *path, u16 src)
+{
+	const struct tbv_peer *peer = path->rail->peer;
+
+	if (!tbv_route_path_exclusive(path))
+		return true;
+	return peer && !memcmp(fe->host, peer->remote_host_id, 16) &&
+	       (src == rs->node_id || src == fe->node_id);
+}
+
+static void tbv_relay_refuse_exclusive(struct tbv_route_state *rs,
+				       struct tbv_path *path,
+				       const struct tbv_native_data_header *hdr)
+{
+	atomic64_inc(&rs->relay_drop_exclusive);
+	atomic64_inc(&path->relay_exclusive_refused);
+	pr_debug_ratelimited("relay: node 0x%04x to 0x%04x may not cross exclusive peer %u rail %u\n",
+			     hdr->route_src, hdr->route_dst,
+			     path->rail->peer->peer_id, path->rail->rail_id);
+}
+
 #ifdef TBV_DEV_PARAMS
 static uint relay_drop_one_in;
 module_param(relay_drop_one_in, uint, 0644);
@@ -242,11 +278,21 @@ void tbv_relay_forward(struct tbv_state *state, struct tbv_path *in,
 				     hdr->route_dst);
 		return;
 	}
+	if (!tbv_relay_exclusive_allows(rs, fe, in, hdr->route_src)) {
+		rcu_read_unlock();
+		tbv_relay_refuse_exclusive(rs, in, hdr);
+		return;
+	}
 	out = tbv_relay_pick(fe, hdr, consumes,
 			     state->native_fragment_striping);
 	if (!out) {
 		rcu_read_unlock();
 		atomic64_inc(&rs->relay_drop_nopath);
+		return;
+	}
+	if (!tbv_relay_exclusive_allows(rs, fe, out, hdr->route_src)) {
+		rcu_read_unlock();
+		tbv_relay_refuse_exclusive(rs, out, hdr);
 		return;
 	}
 	p[TBV_NATIVE_DATA_ROUTED_HOP_OFFSET] = hdr->hop_limit - 1;

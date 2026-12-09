@@ -1372,6 +1372,7 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 	TBV_ROUTE_SHOW(relay_drop_full);
 	TBV_ROUTE_SHOW(relay_drop_test);
 	TBV_ROUTE_SHOW(relay_drop_error);
+	TBV_ROUTE_SHOW(relay_drop_exclusive);
 	TBV_ROUTE_SHOW(relay_tx_done);
 	TBV_ROUTE_SHOW(relay_tx_canceled);
 	TBV_ROUTE_SHOW(relay_stall_cancel);
@@ -1464,7 +1465,8 @@ static const struct file_operations tbv_route_force_fops = {
 
 /*
  * route_exclusive: the links set exclusive here, then each rail with its
- * link's name and state (local: set here; remote: the neighbour set it).
+ * link's name and state (local: set here; remote: the neighbour set it)
+ * and the relayed frames refused on it.
  */
 static int tbv_route_excl_show(struct seq_file *s, void *unused)
 {
@@ -1497,17 +1499,20 @@ static int tbv_route_excl_show(struct seq_file *s, void *unused)
 				tbv_route_excl_format(&id, name, sizeof(name));
 			else
 				strscpy(name, "-", sizeof(name));
-			seq_printf(s, "  %s peer%u rail%u host %16phN %s local %u remote %u\n",
+			seq_printf(s, "  %s peer%u rail%u host %16phN %s local %u remote %u relay_refused %lld\n",
 				   name, peer->peer_id, rail->rail_id,
 				   peer->remote_host_known ?
 				   peer->remote_host_id : tbv_route_zero_host,
 				   local || remote ? "exclusive" : "normal",
-				   local, remote);
+				   local, remote,
+				   atomic64_read(&rail->path.relay_exclusive_refused));
 		}
 	}
 	mutex_unlock(&state->lock);
 	seq_printf(s, "adv_rx_exclusive_filtered: %lld\n",
 		   atomic64_read(&rs->adv_rx_exclusive_filtered));
+	seq_printf(s, "relay_drop_exclusive: %lld\n",
+		   atomic64_read(&rs->relay_drop_exclusive));
 	return 0;
 }
 

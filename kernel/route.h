@@ -30,8 +30,11 @@
  * unreachable) and stays out of the FIB, and the FIB never lists an
  * exclusive rail. So no host learns a transit route over one, and a QP to
  * a host behind one finds no route at once. A neighbour that also has a
- * normal link stays a transit hop over that link only. Either end setting
- * it is enough: the other end learns it from the flag.
+ * normal link stays a transit hop over that link only. The relay refuses,
+ * as a last check, any frame into or out of an exclusive rail whose
+ * source or destination is not one of the two hosts (relay_drop_exclusive,
+ * and per rail relay_exclusive_refused). Either end setting it is enough:
+ * the other end learns it from the flag.
  *
  * A link is named by the PCI address of the local NHI (USB4 host
  * interface) and the XDomain route of the remote host from that NHI's
@@ -175,6 +178,7 @@ struct tbv_route_state {
 	atomic64_t relay_drop_full;
 	atomic64_t relay_drop_test;
 	atomic64_t relay_drop_error;
+	atomic64_t relay_drop_exclusive;
 	atomic64_t relay_tx_done;
 	atomic64_t relay_tx_canceled;
 	atomic64_t relay_stall_cancel;
