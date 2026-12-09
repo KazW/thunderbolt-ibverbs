@@ -2,7 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0
 """Run the production routed-QP end-to-end pacing helpers and state machine."""
 import re
-from smoke_support import ROOT, functions, run_c
+from smoke_support import ROOT, declaration, functions, run_c
+
+
+def definitions(source, names):
+    # Only definitions: comments name these functions too.
+    return "\n".join(declaration(
+        source, rf"^static [^\n]*\b{name}\([^;{{]*?^\{{[\s\S]*?^\}}"
+    ) for name in names)
+
 
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 path_src = (ROOT / 'kernel/path.c').read_text()
@@ -52,7 +60,10 @@ body = functions(ibdev, (
     'tbv_qp_timeout_reap_tx',
     'tbv_qp_timeout_reap_read_resps',
     'tbv_qp_reset_locked',
-)) + '\n' + functions(path_src, ('tbv_path_relay_send',))
+)) + '\n' + functions(path_src, ('tbv_path_relay_send',)) + '\n' + definitions(ibdev, (
+    'tbv_send_fail_posted',
+    'tbv_qp_fail_unresent_on_exclusive',
+))
 
 shim = rf'''
 #include <assert.h>
@@ -98,6 +109,7 @@ typedef uint64_t u64;
 #define mutex_unlock(l) ((void)(l))
 #define WARN_ON_ONCE(c) (warn_count += !!(c), !!(c))
 #define pr_warn_ratelimited(...) ((void)0)
+#define pr_info(...) ((void)0)
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #define msecs_to_jiffies(m) ((unsigned long)(m))
 #define jiffies_to_msecs(j) ((unsigned int)(j))
@@ -181,7 +193,7 @@ struct tbv_state {{
 }};
 
 struct tbv_recv_wqe {{ u64 wr_id; }};
-struct tbv_sq_entry {{ struct list_head node; }};
+struct tbv_sq_entry {{ struct list_head node; bool is_read, done; }};
 
 struct tbv_qp {{
 	int lock;
@@ -211,6 +223,8 @@ struct tbv_qp {{
 	struct list_head held_sends;
 	struct list_head pending_reads;
 	struct list_head pending_read_resps;
+	struct list_head sq_order;
+	bool no_resend;
 	struct {{ u32 qp_num; }} base;
 	struct {{ u32 dest_qp_num, max_rd_atomic; u8 min_rnr_timer; }} attr;
 	unsigned long tx_timeout;
@@ -360,7 +374,10 @@ static void tbv_qp_schedule_timeout_now_locked(struct tbv_qp *q) {{ q->schedules
 static bool tbv_dev_force_tx_busy(void) {{ return false; }}
 static u8 tbv_qp_send_max_retries(const struct tbv_qp *q) {{ (void)q; return 7; }}
 static bool tbv_qp_resends_after_reset_locked(const struct tbv_qp *q)
-{{ (void)q; return true; }}
+{{ return !q->no_resend; }}
+/* An RC QP: flushed in ERR or closing, failed as retries exhausted otherwise. */
+static int tbv_qp_reset_loss_status_locked(const struct tbv_qp *q)
+{{ return q->state == IB_QPS_ERR || q->closing ? -ECANCELED : -ETIMEDOUT; }}
 static void tbv_pace_uncharge_locked(u32 *inflight, bool *charged, u32 nfrags);
 static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 					    struct list_head *complete);
@@ -445,6 +462,7 @@ static void init_qp(struct tbv_qp *q, struct tbv_state *st, u16 route_dst,
 	INIT_LIST_HEAD(&q->held_sends);
 	INIT_LIST_HEAD(&q->pending_reads);
 	INIT_LIST_HEAD(&q->pending_read_resps);
+	INIT_LIST_HEAD(&q->sq_order);
 	spin_lock_irqsave(&q->lock, flags);
 	tbv_qp_pace_init_locked(q, bw_mbps);
 	spin_unlock_irqrestore(&q->lock, flags);
@@ -1179,8 +1197,55 @@ static void test_relay_congested_marking(void)
 	       (TBV_NATIVE_DATA_F_LAST | TBV_NATIVE_DATA_F_CONGESTED));
 }
 
+/*
+ * A routed QP without an ACK timeout whose link turned exclusive
+ * (tbv_qp_fail_unresent_on_exclusive()), walking the posting order: its
+ * oldest send that left and is not answered fails as retries exhausted,
+ * once. One waiting out an RNR NAK was answered and its RNR timer sends
+ * it again on the new link: then nothing fails.
+ */
+static void test_fail_unresent_on_exclusive(void)
+{
+	struct tbv_state st;
+	struct tbv_qp q;
+	struct tbv_send_ctx s0, s1;
+
+	init_qp(&q, &st, 7, 10000);
+	q.no_resend = true;
+	init_send(&q, &s0, 100, 64);
+	init_send(&q, &s1, 101, 64);
+	list_add_tail(&s0.sqe.node, &q.sq_order);
+	list_add_tail(&s1.sqe.node, &q.sq_order);
+	/* A QP that sends again fails nothing. */
+	q.no_resend = false;
+	assert(!tbv_qp_fail_unresent_on_exclusive(&q));
+	q.no_resend = true;
+	/* The oldest waits out an RNR NAK: nothing fails, the next neither. */
+	s0.rnr_waiting = true;
+	assert(!tbv_qp_fail_unresent_on_exclusive(&q));
+	assert(!s0.ready && !s1.ready && !s0.completions && !s1.completions);
+	assert(!st.data_wr_timeout.counter && s0.refs == 1 && s1.refs == 1);
+	/* A later send waiting out an RNR NAK behind the oldest: the oldest fails. */
+	s0.rnr_waiting = false;
+	s1.rnr_waiting = true;
+	assert(tbv_qp_fail_unresent_on_exclusive(&q));
+	assert(s0.ready && s0.completions == 1 && s0.completion_status == -ETIMEDOUT);
+	assert(!s1.ready && !s1.completions && s1.refs == 1);
+	assert(st.data_wr_timeout.counter == 1);
+	s0.sqe.done = true;
+	/* Now the oldest not done is the one waiting: nothing more. */
+	assert(!tbv_qp_fail_unresent_on_exclusive(&q));
+	assert(!s1.completions && st.data_wr_timeout.counter == 1);
+	/* A QP in ERR flushes; this fails nothing. */
+	s1.rnr_waiting = false;
+	q.state = IB_QPS_ERR;
+	assert(!tbv_qp_fail_unresent_on_exclusive(&q));
+	assert(!s1.completions && st.data_wr_timeout.counter == 1);
+}
+
 int main(void)
 {
+	test_fail_unresent_on_exclusive();
 	test_admit_and_large_msg();
 	test_send_deferral_and_ack_release();
 	test_psn_order_sends_and_reads();
@@ -1194,7 +1259,7 @@ int main(void)
 	test_ecn_backoff_and_aimd_recovery();
 	test_relay_congested_marking();
 	assert(warn_count == 0);
-	puts("routed pacing: PASS (window admit, large-msg no-deadlock, PSN order, RNR/unpost/flush/reset, RTT/BDP, once-per-RTT backoff, ECN AIMD, relay marking)");
+	puts("routed pacing: PASS (window admit, large-msg no-deadlock, PSN order, RNR/unpost/flush/reset, RTT/BDP, once-per-RTT backoff, ECN AIMD, relay marking, exclusive-link failure skips an RNR wait)");
 	return 0;
 }
 '''

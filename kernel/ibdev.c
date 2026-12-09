@@ -8122,7 +8122,9 @@ static bool tbv_send_fail_posted(struct tbv_send_ctx *send, int status)
  * error WC moves the QP to ERR, whose flush takes the rest. Returns true
  * when it failed one; false,
  * doing nothing, for a QP that sends again, a UC QP, one in ERR, reset or
- * closing, or one with no request out. A later call finds the QP in ERR,
+ * closing, one with no request out, or one whose oldest send not answered
+ * waits out an RNR NAK: that one was answered, and its RNR timer sends it
+ * again on the new link. A later call finds the QP in ERR,
  * or that request done: one at most is failed this way.
  */
 static bool tbv_qp_fail_unresent_on_exclusive(struct tbv_qp *tqp)
@@ -8156,6 +8158,15 @@ static bool tbv_qp_fail_unresent_on_exclusive(struct tbv_qp *tqp)
 			} else {
 				send = container_of(e, struct tbv_send_ctx,
 						    sqe);
+				/*
+				 * Answered with an RNR NAK: its RNR timer
+				 * sends it again on the new link, ACK timeout
+				 * or not. Nothing is lost: fail nothing.
+				 */
+				if (send->rnr_waiting) {
+					send = NULL;
+					break;
+				}
 				if (send->ready || send->pace_deferred ||
 				    !list_empty(&send->hold_node)) {
 					send = NULL;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Undo one guard of the exclusive-link code at a time: route-exclusive-smoke
-must fail on an assertion for each.
+(or the smoke a mutant names) must fail on an assertion for each.
 
 Each mutant edits a copy of the tree (kernel/, proto/, tools/) and runs the
 smoke on it. A mutant passes when the smoke stops on a C assert() or on a
@@ -30,7 +30,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SMOKE = 'tools/ci/route-exclusive-smoke.py'
 
-# name: (file, [(old, new), ...]); every old text occurs exactly once.
+# name: (file, [(old, new), ...][, smoke]); every old text occurs exactly
+# once. The smoke is route-exclusive-smoke unless the mutant names another.
 MUTANTS = {
     # --- Advertisements sent and taken (route.c) ---
     # The full set goes over an exclusive rail.
@@ -254,6 +255,16 @@ MUTANTS = {
     # A request that never left fails as if the link had refused it.
     'qp-rebind-untimed-unsent': ('kernel/ibdev.c', [
         ("\t\t\t\tif (!read->dispatched || read->ready) {", "\t\t\t\tif (read->ready) {")]),
+    # A send waiting out an RNR NAK fails, though its RNR timer sends it
+    # again (combined review finding 1).
+    'qp-rebind-untimed-fails-rnr-wait': ('kernel/ibdev.c', [
+        ("\t\t\t\tif (send->rnr_waiting) {\n\t\t\t\t\tsend = NULL;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n", "")],
+        'tools/ci/routed-pacing-smoke.py'),
+    # It is skipped and the next one fails instead.
+    'qp-rebind-untimed-skips-rnr-wait': ('kernel/ibdev.c', [
+        ("\t\t\t\tif (send->rnr_waiting) {\n\t\t\t\t\tsend = NULL;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n",
+         "\t\t\t\tif (send->rnr_waiting) {\n\t\t\t\t\tsend = NULL;\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n")],
+        'tools/ci/routed-pacing-smoke.py'),
 
     # --- One wait for all the QPs moved (review 2 B) ---
     # The resend waits for the release: a busy QP's references never drain.
@@ -285,7 +296,8 @@ MUTANTS = {
 
 
 def run(name):
-    path, edits = MUTANTS[name]
+    path, edits, *smoke = MUTANTS[name]
+    smoke = smoke[0] if smoke else SMOKE
     with tempfile.TemporaryDirectory(prefix=f'tbv-mutant-{name}-') as tmp:
         tree = Path(tmp)
         for sub in ('kernel', 'proto', 'tools'):
@@ -297,7 +309,7 @@ def run(name):
                 return name, False, f'SETUP ERROR: found {text.count(old)} times: {old[:60]!r}'
             text = text.replace(old, new)
         target.write_text(text)
-        r = subprocess.run([sys.executable, str(tree / SMOKE)], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, str(tree / smoke)], capture_output=True, text=True)
     out = r.stdout + r.stderr
     if not r.returncode:
         return name, False, 'SURVIVED'
