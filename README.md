@@ -223,19 +223,42 @@ Load with `dyndbg=+p` to log rail bring-up details (works even under Secure Boot
 ### Exclusive links
 
 A link can be kept to traffic between the two hosts at its ends: direct QPs between them stripe over it as usual, but
-no host routes through it, so a third host cannot reach one of them by way of the other over that link. A link is
-named by the PCI address of the local NHI and the XDomain route of the remote host, in hex as in the thunderbolt
-device names (`/sys/bus/thunderbolt/devices/<domain>-<route>`); all rails of the link share the setting. Setting it
-at one end is enough: the other end learns it from that host's route advertisements.
+no host routes through it, so a third host cannot reach one of them by way of the other over that link. Transit over
+other paths still works: in a ring A-B exclusive, A-C and C-B normal, a host behind A reaches B through C.
+
+A link has two names, both in the `route_exclusive` debugfs readout:
+
+- By port: the PCI address of the local NHI and the XDomain route of the remote host, in hex as in the thunderbolt
+  device names (`/sys/bus/thunderbolt/devices/<domain>-<route>`), e.g. `0000:67:00.0/1`. It stays the same while the
+  cable stays in the same port; moved to another port, the link is no longer exclusive at this end.
+- By host: `host:<uuid>`, with the UUID of the remote host router as that device's `unique_id` shows it, e.g.
+  `host:31933804-5145-d549-ffff-ffffffffffff`. It names every link to that remote router (one per remote NHI) in any
+  port here; `host:<uuid>/<NHI PCI address>` only those on one local NHI. Linux builds the UUID from the router's
+  unique ID (the `ffff-ffffffffffff` tail shows that), so it should stay the same across reboots and reloads; check it
+  once after a reboot. (The `remote_host` id in the debugfs `peers` file is random per load: not a name.)
+
+All rails (lanes) of a link share the setting. **Set it at both ends**, preferably by host: either end is enough to
+keep transit off the link, but each end only knows its own names, and a cable moved to another port, or a name with a
+typo, leaves that end open without the other. A name that matches no link is logged as a warning (at once after a
+change, 30 s after load, then once a minute) and shown as `matches no link` in the readout.
 
 ```sh
 # At load time, comma-separated:
+sudo modprobe thunderbolt_ibverbs route_exclusive=host:31933804-5145-d549-ffff-ffffffffffff
 sudo modprobe thunderbolt_ibverbs route_exclusive=0000:67:00.0/1,0000:67:00.0/3
-# At runtime (add, del, set <links>, clear); takes effect at once:
-echo 'add 0000:67:00.0/1' | sudo tee /sys/kernel/debug/thunderbolt_ibverbs/route_exclusive
-# Each rail with its state; "remote" means the other end set it:
+# At runtime (add, del, set <names>, clear); takes effect at once:
+echo 'add host:31933804-5145-d549-ffff-ffffffffffff/0000:67:00.0' | sudo tee /sys/kernel/debug/thunderbolt_ibverbs/route_exclusive
+# The names set, the rails each matches, and each rail with its names and state ("remote": the other end set it):
 sudo cat /sys/kernel/debug/thunderbolt_ibverbs/route_exclusive
 ```
+
+`/sys/module/thunderbolt_ibverbs/parameters/route_exclusive` keeps showing the list given at load; the debugfs file
+shows the current one.
+
+A neighbour on a build that predates exclusive links cannot parse the flag this host sends over such a link: it
+counts `adv_rx_bad` once per round on each rail of the link and never routes over it. This host counts
+`adv_rx_exclusive_filtered` for the routes that neighbour still sends over the link, and ignores them. Both counters
+(in the debugfs `routes` file) grow by design in that case and are no fault.
 
 Board-specific notes for Sixunited AXB35 (Bosgame M5, GMKtec EVO-X2, etc.) and Framework Desktop are in [docs/STRIX_HALO_BOARDS.md](docs/STRIX_HALO_BOARDS.md).
 

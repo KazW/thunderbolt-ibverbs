@@ -31,30 +31,37 @@
  * best route through such a hop, so a host behind an exclusive link is
  * reached the long way round when there is one, and is advertised as
  * unreachable when there is none. The direct entry of a neighbour reached
- * only over exclusive links still gives its node id and GIDs, and direct
- * QPs between the two hosts use the link as any other. The FIB never
- * lists an exclusive rail, so no host learns a transit route over one,
- * and a QP to a host behind one finds no route at once. A neighbour that
- * also has a normal link stays a transit hop over that link only. The
- * relay refuses,
- * as a last check, any frame into or out of an exclusive rail whose
- * source or destination is not one of the two hosts (relay_drop_exclusive,
- * and per rail relay_exclusive_refused). Either end setting it is enough:
- * the other end learns it from the flag.
+ * only over exclusive links still gives its node id and GIDs. The FIB
+ * never lists an exclusive rail, so no host learns a transit route over
+ * one, and a QP to a host behind one finds no route at once. The relay
+ * refuses, as a last check, any frame into or out of an exclusive rail
+ * whose source or destination is not one of the two hosts
+ * (relay_drop_exclusive, and per rail relay_exclusive_refused). Either end
+ * setting it keeps transit off: the other end learns it from the flag. Set
+ * it at both ends all the same: each end knows only its own names.
  *
- * A link is named by the PCI address of the local NHI (USB4 host
- * interface) and the XDomain route of the remote host from that NHI's
- * host router, in hex as in the thunderbolt device names
- * (/sys/bus/thunderbolt/devices/<domain>-<route>): "0000:67:00.0/1" is
- * the host on port 1 of the router of NHI 0000:67:00.0. Both stay the
- * same across reboots and reloads while the cable stays in the same port,
- * unlike the domain number (NHI probe order) or the peer and rail ids
- * (bring-up order); every rail (lane) of the link shares the setting. Set
- * them at load time with route_exclusive=<id>[,<id>...], and at runtime
- * through debugfs route_exclusive ("add <ids>", "del <ids>", "set <ids>",
- * "clear"; reading it lists each rail with its state). A change applies
- * at once: the FIB is rebuilt, the neighbours are told, and routed QPs
- * whose next hop is now behind an exclusive link move to ERR.
+ * Links are named two ways. By port: the PCI address of the local NHI
+ * (USB4 host interface) and the XDomain route of the remote host from that
+ * NHI's host router, in hex as in the thunderbolt device names
+ * (/sys/bus/thunderbolt/devices/<domain>-<route>): "0000:67:00.0/1" is the
+ * host on port 1 of the router of NHI 0000:67:00.0; it stays the same
+ * while the cable stays in the same port. By host: "host:<uuid>" with the
+ * UUID of the remote host router as that device's unique_id shows it (one
+ * per remote NHI; Linux builds it from the router's UID, so it should
+ * survive reboots and reloads) names every link to it, in whatever port;
+ * "host:<uuid>/<NHI PCI address>" only those on one local NHI. Not the
+ * domain number (NHI probe order), the peer and rail ids (bring-up order)
+ * nor the host id that debugfs shows as remote_host (random per load).
+ * Every rail (lane) of a link shares the setting. Set them at load time
+ * with route_exclusive=<name>[,<name>...] (the parameter keeps showing
+ * that list), and at runtime through debugfs route_exclusive ("add
+ * <names>", "del <names>", "set <names>", "clear"; reading it lists the
+ * names with the rails each matches, then each rail with its names and
+ * state). A change applies at once: the FIB is rebuilt, the neighbours are
+ * told, and routed QPs whose next hop is now behind an exclusive link move
+ * to ERR. A name that matches no link is warned
+ * about, at once after a change and TBV_ROUTE_EXCL_GRACE_MS after load,
+ * then once a minute.
  *
  * Not done: a "soft" mode, where an exclusive link carries transit only
  * when no other path exists, would advertise such routes with a metric
@@ -130,13 +137,20 @@ struct tbv_route_withdrawn {
 	unsigned long until;
 };
 
-/* An exclusive link: NHI PCI address and XDomain route (see above). */
+/*
+ * A name in route_exclusive (see above): a port, local NHI PCI address and
+ * XDomain route (@host false); or a remote host router by @uuid, on any
+ * local NHI (@any_nhi) or one. For a rail, all of its names at once.
+ */
 struct tbv_route_excl_id {
+	bool host;
+	bool any_nhi;
 	u32 pci_domain;
 	u8 bus;
 	u8 slot;
 	u8 func;
 	u64 route;
+	u8 uuid[16];
 };
 
 struct tbv_route_state {
@@ -151,6 +165,8 @@ struct tbv_route_state {
 	/* Exclusive links set here: state->lock. */
 	struct tbv_route_excl_id excl[TBV_ROUTE_MAX_EXCLUSIVE];
 	u32 nexcl;
+	/* When adv_work next checks that each matches a link. */
+	unsigned long excl_warn_at;
 	/* Written under state->lock, read by relays under RCU. */
 	struct tbv_fib __rcu *fib;
 	struct delayed_work adv_work;
@@ -178,6 +194,7 @@ struct tbv_route_state {
 	atomic64_t adv_rx_bad;
 	atomic64_t adv_rx_dropped;
 	atomic64_t adv_rx_exclusive_filtered;
+	atomic64_t excl_unmatched_warnings;
 	atomic64_t fib_changes;
 	atomic64_t node_collisions;
 	atomic64_t relay_rx;

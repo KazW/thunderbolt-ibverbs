@@ -36,6 +36,11 @@
 #define TBV_ROUTE_RX_QUEUE_MAX 256u
 /* Frames one neighbour gets in a round: self, hosts, withdrawn hosts. */
 #define TBV_ROUTE_ADV_MAX_FRAMES 48u
+/* Unmatched route_exclusive names: first check after load, then repeats. */
+#define TBV_ROUTE_EXCL_GRACE_MS 30000
+#define TBV_ROUTE_EXCL_WARN_MS 60000
+/* "host:<uuid>/<NHI PCI address>" and its NUL. */
+#define TBV_ROUTE_EXCL_NAME 64
 
 static ushort route_node_id;
 module_param(route_node_id, ushort, 0444);
@@ -45,7 +50,7 @@ MODULE_PARM_DESC(route_node_id,
 static char *route_exclusive = "";
 module_param(route_exclusive, charp, 0444);
 MODULE_PARM_DESC(route_exclusive,
-		 "Links kept to traffic between the two hosts at their ends, comma-separated: <NHI PCI address>/<XDomain route, hex>, e.g. 0000:67:00.0/1 (default: none; debugfs route_exclusive changes them at runtime)");
+		 "Links kept to traffic between the two hosts at their ends, comma-separated: <NHI PCI address>/<XDomain route, hex>, e.g. 0000:67:00.0/1, or host:<remote host router UUID>[/<NHI PCI address>] (default: none; shows the list given at load: debugfs route_exclusive changes and shows the current one)");
 
 struct tbv_route_rx_item {
 	struct list_head node;
@@ -757,6 +762,8 @@ static u32 tbv_route_build_advs_locked(struct tbv_route_state *rs,
 	return n;
 }
 
+static void tbv_route_excl_check_locked(struct tbv_route_state *rs);
+
 static void tbv_route_adv_work(struct work_struct *work)
 {
 	struct tbv_route_state *rs = container_of(to_delayed_work(work),
@@ -802,6 +809,7 @@ static void tbv_route_adv_work(struct work_struct *work)
 	mutex_lock(&state->lock);
 	fib_changed = tbv_route_expire_locked(rs);
 	fib_changed = tbv_route_fib_update_locked(rs) || fib_changed;
+	tbv_route_excl_check_locked(rs);
 
 	/*
 	 * Every usable rail to every neighbour host carries ROUTE frames, so
@@ -1062,11 +1070,13 @@ bool tbv_route_qp_reachable_locked(struct tbv_state *state, u16 dst, u16 via)
 }
 
 /*
- * Exclusive links (route.h). The text form, for the module parameter and
+ * Exclusive links (route.h). The text forms, for the module parameter and
  * debugfs: "[DOMAIN:]BUS:SLOT.FUNC/ROUTE", the NHI's PCI address as lspci
  * prints it and the XDomain route as the thunderbolt device name does, in
- * hex ("0x" optional before the route). Links in a list are separated by
- * commas or white space.
+ * hex ("0x" optional before the route); and "host:UUID[/[DOMAIN:]BUS:
+ * SLOT.FUNC]", the remote host router's UUID as its unique_id shows it,
+ * with or without the dashes. Names in a list are separated by commas or
+ * white space.
  */
 static bool tbv_route_excl_sep(char c)
 {
@@ -1104,11 +1114,10 @@ static int tbv_route_excl_hex(const char **sp, const char *end, u32 digits,
 	return 0;
 }
 
-static int tbv_route_excl_parse_id(const char *s, size_t len,
-				   struct tbv_route_excl_id *id)
+/* A PCI address, all of @s up to @end, into @id. */
+static int tbv_route_excl_parse_pci(const char *s, const char *end,
+				    struct tbv_route_excl_id *id)
 {
-	const char *end = s + len;
-	const char *slash = memchr(s, '/', len);
 	const char *p = s;
 	const char *q;
 	u32 colons = 0;
@@ -1116,31 +1125,80 @@ static int tbv_route_excl_parse_id(const char *s, size_t len,
 	u64 bus;
 	u64 slot;
 	u64 func;
-	u64 route;
 
-	if (!slash)
-		return -EINVAL;
-	for (q = s; q < slash; q++)
+	for (q = s; q < end; q++)
 		colons += *q == ':';
 	if (colons < 1 || colons > 2)
 		return -EINVAL;
 	if (colons == 2 &&
-	    (tbv_route_excl_hex(&p, slash, 8, U32_MAX, &domain) || *p++ != ':'))
+	    (tbv_route_excl_hex(&p, end, 8, U32_MAX, &domain) || *p++ != ':'))
 		return -EINVAL;
-	if (tbv_route_excl_hex(&p, slash, 2, 0xff, &bus) || *p++ != ':' ||
-	    tbv_route_excl_hex(&p, slash, 2, 0x1f, &slot) || *p++ != '.' ||
-	    tbv_route_excl_hex(&p, slash, 1, 7, &func) || p != slash)
-		return -EINVAL;
-	p++;
-	if (end - p > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
-		p += 2;
-	if (tbv_route_excl_hex(&p, end, 16, U64_MAX, &route) || p != end ||
-	    !route)
+	if (tbv_route_excl_hex(&p, end, 2, 0xff, &bus) || *p++ != ':' ||
+	    tbv_route_excl_hex(&p, end, 2, 0x1f, &slot) || *p++ != '.' ||
+	    tbv_route_excl_hex(&p, end, 1, 7, &func) || p != end)
 		return -EINVAL;
 	id->pci_domain = domain;
 	id->bus = bus;
 	id->slot = slot;
 	id->func = func;
+	return 0;
+}
+
+/* A UUID, all of @s up to @end: 32 hex digits, or 36 with the 4 dashes. */
+static int tbv_route_excl_parse_uuid(const char *s, const char *end,
+				     u8 uuid[16])
+{
+	bool dashes = end - s == 36;
+	bool zero = true;
+	u32 n = 0;
+	u32 i;
+
+	if (!dashes && end - s != 32)
+		return -EINVAL;
+	for (i = 0; i < 16; i++) {
+		const char *p;
+		u64 v;
+
+		if (dashes && (n == 8 || n == 13 || n == 18 || n == 23)) {
+			if (s[n] != '-')
+				return -EINVAL;
+			n++;
+		}
+		p = s + n;
+		if (tbv_route_excl_hex(&p, s + n + 2, 2, 0xff, &v) ||
+		    p != s + n + 2)
+			return -EINVAL;
+		uuid[i] = v;
+		zero &= !v;
+		n += 2;
+	}
+	return zero ? -EINVAL : 0;
+}
+
+static int tbv_route_excl_parse_id(const char *s, size_t len,
+				   struct tbv_route_excl_id *id)
+{
+	const char *end = s + len;
+	const char *slash = memchr(s, '/', len);
+	const char *p;
+	u64 route;
+
+	memset(id, 0, sizeof(*id));
+	if (len > 5 && !strncmp(s, "host:", 5)) {
+		id->host = true;
+		if (tbv_route_excl_parse_uuid(s + 5, slash ?: end, id->uuid))
+			return -EINVAL;
+		id->any_nhi = !slash;
+		return slash ? tbv_route_excl_parse_pci(slash + 1, end, id) : 0;
+	}
+	if (!slash || tbv_route_excl_parse_pci(s, slash, id))
+		return -EINVAL;
+	p = slash + 1;
+	if (end - p > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+		p += 2;
+	if (tbv_route_excl_hex(&p, end, 16, U64_MAX, &route) || p != end ||
+	    !route)
+		return -EINVAL;
 	id->route = route;
 	return 0;
 }
@@ -1148,17 +1206,43 @@ static int tbv_route_excl_parse_id(const char *s, size_t len,
 static int tbv_route_excl_format(const struct tbv_route_excl_id *id,
 				 char *buf, size_t size)
 {
-	return snprintf(buf, size, "%04x:%02x:%02x.%x/%llx", id->pci_domain,
-			id->bus, id->slot, id->func,
-			(unsigned long long)id->route);
+	const u8 *u = id->uuid;
+	char pci[24];
+
+	snprintf(pci, sizeof(pci), "%04x:%02x:%02x.%x", id->pci_domain,
+		 id->bus, id->slot, id->func);
+	if (!id->host)
+		return snprintf(buf, size, "%s/%llx", pci,
+				(unsigned long long)id->route);
+	return snprintf(buf, size,
+			"host:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x%s%s",
+			u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8],
+			u[9], u[10], u[11], u[12], u[13], u[14], u[15],
+			id->any_nhi ? "" : "/", id->any_nhi ? "" : pci);
 }
 
 static bool tbv_route_excl_equal(const struct tbv_route_excl_id *a,
 				 const struct tbv_route_excl_id *b)
 {
-	return a->pci_domain == b->pci_domain && a->bus == b->bus &&
+	return a->host == b->host && a->any_nhi == b->any_nhi &&
+	       a->pci_domain == b->pci_domain && a->bus == b->bus &&
 	       a->slot == b->slot && a->func == b->func &&
-	       a->route == b->route;
+	       a->route == b->route && !memcmp(a->uuid, b->uuid, 16);
+}
+
+/* Whether the name @set covers a rail with the names @link. */
+static bool tbv_route_excl_matches(const struct tbv_route_excl_id *set,
+				   const struct tbv_route_excl_id *link)
+{
+	bool nhi = set->pci_domain == link->pci_domain &&
+		   set->bus == link->bus && set->slot == link->slot &&
+		   set->func == link->func;
+
+	/* A parsed UUID is never all zero, as an unknown one is. */
+	if (set->host)
+		return !memcmp(set->uuid, link->uuid, 16) &&
+		       (set->any_nhi || nhi);
+	return nhi && set->route == link->route;
 }
 
 /*
@@ -1265,13 +1349,18 @@ static int tbv_route_excl_cmd(const char *cmd, struct tbv_route_excl_id *ids,
 	return 0;
 }
 
-/* @rail's link as route_exclusive names it; false without a PCI NHI. */
+/*
+ * @rail's link as route_exclusive names it: local NHI, XDomain route and
+ * the remote host router's UUID (zero while unknown); false without a PCI
+ * NHI.
+ */
 static bool tbv_route_rail_excl_id_locked(const struct tbv_rail *rail,
 					  struct tbv_route_excl_id *id)
 {
 	const struct tb_xdomain *xd = rail->peer ? rail->peer->xd : NULL;
 	struct pci_dev *pdev;
 
+	memset(id, 0, sizeof(*id));
 	if (!xd || !xd->tb || !xd->tb->nhi || !xd->tb->nhi->dev ||
 	    !dev_is_pci(xd->tb->nhi->dev))
 		return false;
@@ -1281,6 +1370,8 @@ static bool tbv_route_rail_excl_id_locked(const struct tbv_rail *rail,
 	id->slot = PCI_SLOT(pdev->devfn);
 	id->func = PCI_FUNC(pdev->devfn);
 	id->route = rail->key.route;
+	if (xd->remote_uuid)
+		memcpy(id->uuid, xd->remote_uuid, sizeof(id->uuid));
 	return true;
 }
 
@@ -1293,7 +1384,7 @@ static bool tbv_route_rail_excl_set_locked(struct tbv_route_state *rs,
 	if (!tbv_route_rail_excl_id_locked(rail, &id))
 		return false;
 	for (i = 0; i < rs->nexcl; i++)
-		if (tbv_route_excl_equal(&rs->excl[i], &id))
+		if (tbv_route_excl_matches(&rs->excl[i], &id))
 			return true;
 	return false;
 }
@@ -1329,6 +1420,55 @@ static void tbv_route_excl_apply_locked(struct tbv_route_state *rs)
 			tbv_route_rail_added_locked(state, rail);
 	tbv_route_expire_locked(rs);
 	tbv_route_fib_update_locked(rs);
+	/* Names that match no link: warned about at the next round. */
+	rs->excl_warn_at = jiffies;
+}
+
+/* The rails, not being removed, whose link the name @set covers now. */
+static u32 tbv_route_excl_rails_locked(struct tbv_route_state *rs,
+				       const struct tbv_route_excl_id *set)
+{
+	struct tbv_route_excl_id id;
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+	u32 n = 0;
+
+	list_for_each_entry(peer, &rs->state->peers, node)
+		list_for_each_entry(rail, &peer->rails, node)
+			if (!rail->removing &&
+			    tbv_route_rail_excl_id_locked(rail, &id) &&
+			    tbv_route_excl_matches(set, &id))
+				n++;
+	return n;
+}
+
+/*
+ * Warns about each route_exclusive name that matches no link now: a typo
+ * that parses, or a cable moved to another port, leaves the link it was
+ * meant for open to transit. From adv_work; after a warning, the next
+ * check is TBV_ROUTE_EXCL_WARN_MS later.
+ */
+static void tbv_route_excl_check_locked(struct tbv_route_state *rs)
+{
+	char name[TBV_ROUTE_EXCL_NAME];
+	bool warned = false;
+	u32 i;
+
+	lockdep_assert_held(&rs->state->lock);
+	if (time_before(jiffies, rs->excl_warn_at))
+		return;
+	for (i = 0; i < rs->nexcl; i++) {
+		if (tbv_route_excl_rails_locked(rs, &rs->excl[i]))
+			continue;
+		tbv_route_excl_format(&rs->excl[i], name, sizeof(name));
+		pr_warn("route: route_exclusive %s matches no link; the link it is meant for carries transit\n",
+			name);
+		atomic64_inc(&rs->excl_unmatched_warnings);
+		warned = true;
+	}
+	if (warned)
+		rs->excl_warn_at = jiffies +
+				   msecs_to_jiffies(TBV_ROUTE_EXCL_WARN_MS);
 }
 
 static void tbv_route_show_peer_path(struct seq_file *s,
@@ -1428,6 +1568,7 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 	TBV_ROUTE_SHOW(adv_rx_bad);
 	TBV_ROUTE_SHOW(adv_rx_dropped);
 	TBV_ROUTE_SHOW(adv_rx_exclusive_filtered);
+	TBV_ROUTE_SHOW(excl_unmatched_warnings);
 	TBV_ROUTE_SHOW(fib_changes);
 	TBV_ROUTE_SHOW(node_collisions);
 	TBV_ROUTE_SHOW(relay_rx);
@@ -1532,27 +1673,31 @@ static const struct file_operations tbv_route_force_fops = {
 #endif
 
 /*
- * route_exclusive: the links set exclusive here, then each rail with its
- * link's name and state (local: set here; remote: the neighbour set it)
- * and the relayed frames refused on it.
+ * route_exclusive: the names set here, each with the rails it matches now
+ * (none: the link it is meant for carries transit), then each rail with
+ * its link's names and state (local: set here; remote: the neighbour set
+ * it) and the relayed frames refused on it.
  */
 static int tbv_route_excl_show(struct seq_file *s, void *unused)
 {
 	struct tbv_state *state = s->private;
 	struct tbv_route_state *rs = state->route;
 	struct tbv_peer *peer;
-	char name[48];
+	char name[TBV_ROUTE_EXCL_NAME];
+	char host[TBV_ROUTE_EXCL_NAME];
 	u32 i;
 
 	if (!rs)
 		return 0;
 	mutex_lock(&state->lock);
-	seq_puts(s, "set:");
+	seq_puts(s, rs->nexcl ? "set:\n" : "set: none\n");
 	for (i = 0; i < rs->nexcl; i++) {
+		u32 n = tbv_route_excl_rails_locked(rs, &rs->excl[i]);
+
 		tbv_route_excl_format(&rs->excl[i], name, sizeof(name));
-		seq_printf(s, " %s", name);
+		seq_printf(s, "  %s rails %u%s\n", name, n,
+			   n ? "" : " (matches no link)");
 	}
-	seq_puts(s, rs->nexcl ? "\n" : " none\n");
 	seq_puts(s, "rails:\n");
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
@@ -1563,12 +1708,18 @@ static int tbv_route_excl_show(struct seq_file *s, void *unused)
 			bool remote =
 				READ_ONCE(rail->path.route_exclusive_remote);
 
-			if (tbv_route_rail_excl_id_locked(rail, &id))
+			strscpy(name, "-", sizeof(name));
+			strscpy(host, "host:-", sizeof(host));
+			if (tbv_route_rail_excl_id_locked(rail, &id)) {
 				tbv_route_excl_format(&id, name, sizeof(name));
-			else
-				strscpy(name, "-", sizeof(name));
-			seq_printf(s, "  %s peer%u rail%u host %16phN %s local %u remote %u relay_refused %lld\n",
-				   name, peer->peer_id, rail->rail_id,
+				id.host = true;
+				id.any_nhi = true;
+				if (memchr_inv(id.uuid, 0, sizeof(id.uuid)))
+					tbv_route_excl_format(&id, host,
+							      sizeof(host));
+			}
+			seq_printf(s, "  %s %s peer%u rail%u host %16phN %s local %u remote %u relay_refused %lld\n",
+				   name, host, peer->peer_id, rail->rail_id,
 				   peer->remote_host_known ?
 				   peer->remote_host_id : tbv_route_zero_host,
 				   local || remote ? "exclusive" : "normal",
@@ -1581,6 +1732,8 @@ static int tbv_route_excl_show(struct seq_file *s, void *unused)
 		   atomic64_read(&rs->adv_rx_exclusive_filtered));
 	seq_printf(s, "relay_drop_exclusive: %lld\n",
 		   atomic64_read(&rs->relay_drop_exclusive));
+	seq_printf(s, "excl_unmatched_warnings: %lld\n",
+		   atomic64_read(&rs->excl_unmatched_warnings));
 	return 0;
 }
 
@@ -1662,7 +1815,7 @@ int tbv_route_init(struct tbv_state *state)
 	ret = tbv_route_excl_parse_list(route_exclusive ?: "", rs->excl,
 					&rs->nexcl);
 	if (ret < 0) {
-		pr_err("route: route_exclusive=\"%s\" is not a list of <NHI PCI address>/<XDomain route> (%d)\n",
+		pr_err("route: route_exclusive=\"%s\" is not a list of <NHI PCI address>/<XDomain route> or host:<UUID>[/<NHI PCI address>] (%d)\n",
 		       route_exclusive, ret);
 		kfree(rs);
 		return ret;
@@ -1683,6 +1836,8 @@ int tbv_route_init(struct tbv_state *state)
 			node = 1;
 	}
 	rs->node_id = node;
+	/* Links come up after load: names matching none are warned later. */
+	rs->excl_warn_at = jiffies + msecs_to_jiffies(TBV_ROUTE_EXCL_GRACE_MS);
 	state->route = rs;
 	pr_info("route: node 0x%04x, %u exclusive link(s)\n", node, rs->nexcl);
 	tbv_route_schedule_adv(rs, msecs_to_jiffies(TBV_ROUTE_ADV_MS));

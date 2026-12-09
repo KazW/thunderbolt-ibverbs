@@ -16,6 +16,8 @@ from smoke_support import ROOT, run_c
 route_h = (ROOT / 'kernel/route.h').read_text()
 route_c = (ROOT / 'kernel/route.c').read_text()
 relay_c = (ROOT / 'kernel/relay.c').read_text()
+peer_c = (ROOT / 'kernel/peer.c').read_text()
+rail_c = (ROOT / 'kernel/rail.c').read_text()
 
 
 def func(source, name):
@@ -70,12 +72,17 @@ route_body = funcs(route_c, (
     'tbv_route_neighbour_locked', 'tbv_route_next_hop_locked',
     'tbv_route_host_node_locked', 'tbv_route_rib_holds_locked',
     'tbv_route_qp_reachable_locked',
-    'tbv_route_excl_sep', 'tbv_route_excl_hex', 'tbv_route_excl_parse_id',
-    'tbv_route_excl_format', 'tbv_route_excl_equal',
+    'tbv_route_excl_sep', 'tbv_route_excl_hex', 'tbv_route_excl_parse_pci',
+    'tbv_route_excl_parse_uuid', 'tbv_route_excl_parse_id',
+    'tbv_route_excl_format', 'tbv_route_excl_equal', 'tbv_route_excl_matches',
     'tbv_route_excl_parse_list', 'tbv_route_excl_word', 'tbv_route_excl_cmd',
     'tbv_route_rail_excl_set_locked', 'tbv_route_rail_added_locked',
-    'tbv_route_excl_apply_locked',
+    'tbv_route_excl_apply_locked', 'tbv_route_excl_rails_locked',
+    'tbv_route_excl_check_locked',
 ))
+# The rail comes from production code too, so the hook that marks it is run.
+peer_body = funcs(rail_c, ('tbv_rail_key_cmp',)) + '\n\n' + \
+    funcs(peer_c, ('tbv_peer_add_rail',))
 relay_body = funcs(relay_c, (
     'tbv_relay_tx_done_batch', 'tbv_relay_tx_done', 'tbv_relay_path_usable',
     'tbv_relay_pick', 'tbv_relay_exclusive_allows',
@@ -124,6 +131,8 @@ typedef int64_t s64;
 #define kcalloc(n, size, gfp) calloc(n, size)
 #define kmalloc_array(n, size, gfp) malloc((size_t)(n) * (size))
 #define kfree free
+static int g_warns;
+#define pr_warn(...) (g_warns++)
 #define pr_warn_ratelimited(...) do { } while (0)
 #define pr_debug_ratelimited(...) do { } while (0)
 #define pr_info(...) do { } while (0)
@@ -233,6 +242,16 @@ static bool mod_delayed_work(struct workqueue_struct *wq,
 #define queue_delayed_work mod_delayed_work
 #define delayed_work_pending(dw) ((dw)->work.pending)
 
+#define ERR_PTR(e) ((void *)(long)(e))
+#define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
+struct ida { int next; };
+static int ida_alloc(struct ida *ida, int gfp) { return ida->next++; }
+static void ida_free(struct ida *ida, int id) { }
+struct completion { int done; };
+#define init_completion(c) ((c)->done = 0)
+#define refcount_set(r, n) ((r)->refs = (n))
+#define RING_FLAG_E2E 1u
+
 typedef void (*tbv_path_tx_done_fn)(void *ctx, int status);
 typedef void (*tbv_path_tx_done_batch_fn)(void *ctx, u32 frames, int status);
 #define TBV_PATH_SEND_CONTROL 1u
@@ -242,6 +261,21 @@ struct tbv_path;
 struct tbv_rail;
 
 ''' + defines + '\n\n' + structs + r'''
+
+static void tbv_route_excl_check_locked(struct tbv_route_state *rs);
+
+struct tbv_rail_key {
+	u64 route;
+	u32 local_adapter;
+	u32 remote_adapter;
+	u32 path_id;
+};
+
+struct tbv_path_config {
+	u32 tx_flags;
+	u32 rx_flags;
+	bool e2e;
+};
 
 struct tbv_path {
 	struct tbv_rail *rail;
@@ -272,14 +306,25 @@ struct tbv_rail {
 	struct list_head node;
 	struct tbv_peer *peer;
 	struct tbv_path path;
-	struct { u64 route; } key;
+	struct tbv_rail_key key;
 	bool ready;
 	bool removing;
 	u32 link_speed;
 	u32 link_width;
 	refcount_t refcnt;
 	u32 rail_id;
-	struct tbv_route_excl_id test_id;
+	/* Set by tbv_peer_add_rail(). */
+	u32 native_lane;
+	atomic_t native_qp_bind_count;
+	struct completion refs_zero;
+	bool active;
+	int remote_transmit_path;
+	int remote_tx_hop;
+	int remote_rx_hop;
+	int native_last_error;
+	u32 native_tunnel_attempts;
+	bool native_ready_sent;
+	bool native_remote_ready;
 };
 
 struct tbv_peer {
@@ -289,6 +334,11 @@ struct tbv_peer {
 	u32 peer_id;
 	bool remote_host_known;
 	u8 remote_host_id[16];
+	struct ida rail_ids;
+	u32 nr_rails;
+	/* What the kernel reads from the NHI's PCI device and the XDomain. */
+	u8 test_bus;
+	u8 test_uuid[16];
 };
 
 struct tbv_state {
@@ -325,8 +375,34 @@ static u32 tbv_native_control_local_gids(u8 (*gids)[16], u32 max, bool *truncate
 static bool tbv_route_rail_excl_id_locked(const struct tbv_rail *rail,
 					  struct tbv_route_excl_id *id)
 {
-	*id = rail->test_id;
-	return rail->test_id.route != 0;
+	memset(id, 0, sizeof(*id));
+	id->bus = rail->peer->test_bus;
+	id->route = rail->key.route;
+	memcpy(id->uuid, rail->peer->test_uuid, 16);
+	return true;
+}
+
+static void tbv_native_control_init_rail(struct tbv_rail *rail,
+					 struct tbv_peer *peer)
+{
+	rail->peer = peer;
+}
+
+static void tbv_path_default_config(struct tbv_path_config *cfg)
+{
+	memset(cfg, 0, sizeof(*cfg));
+}
+
+static bool tbv_native_e2e_enabled(struct tbv_peer *peer)
+{
+	return false;
+}
+
+static void tbv_path_init(struct tbv_path *path,
+			  const struct tbv_path_config *cfg,
+			  struct tbv_rail *rail)
+{
+	path->rail = rail;
 }
 
 void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
@@ -415,31 +491,33 @@ static void host_init(struct host *h, u8 tag, u16 node)
 	h->st.route = rs;
 }
 
+/* A rail as the kernel adds one, which also marks it exclusive or not. */
 static struct tbv_rail *rail_new(struct host *h, struct tbv_peer *peer,
-				 u8 bus, u64 route)
+				 u64 route, u32 lane)
 {
-	struct tbv_rail *r = calloc(1, sizeof(*r));
+	struct tbv_rail_key key = { .route = route, .path_id = 8 + lane };
+	struct tbv_rail *r = tbv_peer_add_rail(peer, &key, lane);
 
-	r->peer = peer;
-	r->path.rail = r;
+	assert(!IS_ERR(r) && r->peer == peer && r->path.rail == r);
 	r->path.owner = &h->st;
 	r->path.multihop = true;
 	r->ready = true;
 	r->link_speed = 40;
 	r->link_width = 2;
-	r->refcnt.refs = 1;
-	r->key.route = route;
-	r->test_id = (struct tbv_route_excl_id){ 0, bus, 0, 0, route };
-	/* As tbv_peer_add_rail() does. */
-	mutex_lock(&h->st.lock);
-	tbv_route_rail_added_locked(&h->st, r);
-	list_add_tail(&r->node, &peer->rails);
-	mutex_unlock(&h->st.lock);
 	return r;
 }
 
-static struct tbv_peer *peer_new(struct host *h, struct host *to)
+/*
+ * @h's link to @to, from @h's NHI on PCI bus @bus to @to's on @far_bus:
+ * the far host router's UUID is @to's tag and @far_bus, then as Linux
+ * builds one from a router UID.
+ */
+static struct tbv_peer *peer_new(struct host *h, struct host *to, u8 bus,
+				 u8 far_bus)
 {
+	static const u8 tail[14] = { 0x38, 0x04, 0x51, 0x45, 0xd5, 0x49,
+				     0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				     0xff, 0xff };
 	struct tbv_peer *p = calloc(1, sizeof(*p));
 
 	INIT_LIST_HEAD(&p->rails);
@@ -447,6 +525,10 @@ static struct tbv_peer *peer_new(struct host *h, struct host *to)
 	p->peer_id = next_peer_id++;
 	p->remote_host_known = true;
 	memcpy(p->remote_host_id, to->id, 16);
+	p->test_bus = bus;
+	p->test_uuid[0] = to->id[0];
+	p->test_uuid[1] = far_bus;
+	memcpy(p->test_uuid + 2, tail, sizeof(tail));
 	list_add_tail(&p->node, &h->st.peers);
 	return p;
 }
@@ -459,13 +541,13 @@ static void cable(struct host *a, u8 abus, u64 aroute, struct host *b,
 		  u8 bbus, u64 broute, struct tbv_path **pa,
 		  struct tbv_path **pb)
 {
-	struct tbv_peer *ap = peer_new(a, b);
-	struct tbv_peer *bp = peer_new(b, a);
+	struct tbv_peer *ap = peer_new(a, b, abus, bbus);
+	struct tbv_peer *bp = peer_new(b, a, bbus, abus);
 	int lane;
 
 	for (lane = 0; lane < 2; lane++) {
-		struct tbv_rail *ar = rail_new(a, ap, abus, aroute);
-		struct tbv_rail *br = rail_new(b, bp, bbus, broute);
+		struct tbv_rail *ar = rail_new(a, ap, aroute, lane);
+		struct tbv_rail *br = rail_new(b, bp, broute, lane);
 
 		ar->rail_id = br->rail_id = lane;
 		ar->path.wire = &br->path;
@@ -1054,12 +1136,15 @@ static void parse(void)
 {
 	struct tbv_route_excl_id ids[TBV_ROUTE_MAX_EXCLUSIVE];
 	struct tbv_route_excl_id id;
-	char out[48];
+	char out[64];
 	u32 n = 0;
 	int i;
 	static const char *const good[] = {
 		"0000:67:00.0/1", "67:00.0/3", "0000:c6:00.5/0x301",
 		"0001:C6:1F.7/0XABC", "ffff:ff:1f.7/ffffffffffffffff",
+		"host:31933804-5145-d549-ffff-ffffffffffff",
+		"host:31933804-5145-D549-FFFF-FFFFFFFFFFFF/0000:67:00.0",
+		"host:319338045145d549ffffffffffffffff/c6:00.5",
 	};
 	static const char *const bad[] = {
 		"", "67:00.0", "67:00.0/", "67:00.0/0", "67:00.0/0x",
@@ -1067,6 +1152,19 @@ static void parse(void)
 		"67:00.8/1", "67:00.00/1", "67:00/1", "67:00.0/1/2",
 		"67:00.0/1x", "67:00.0/12345678901234567", "123456789:00:00.0/1",
 		"67:00.0 /1", "g7:00.0/1", ":67:00.0/1",
+		"host:", "host:3193", "host:/67:00.0",
+		"host:31933804-5145-d549-ffff-fffffffffff",
+		"host:31933804-5145-d549-ffff-fffffffffffff",
+		"host:319338045-145-d549-ffff-ffffffffffff",
+		"host:31933804-5145-d549-ffff-fffffffffffg",
+		"host:319338045145d549ffffffffffffff",
+		"host:00000000-0000-0000-0000-000000000000",
+		"host:31933804-5145-d549-ffff-ffffffffffff/",
+		"host:31933804-5145-d549-ffff-ffffffffffff/1",
+		"host:31933804-5145-d549-ffff-ffffffffffff/67:00.0/1",
+		"HOST:31933804-5145-d549-ffff-ffffffffffff",
+		"host31933804-5145-d549-ffff-ffffffffffff",
+		"host:31933804-5145-d549-ffff-ffffffffffff:67:00.0",
 	};
 
 	for (i = 0; i < (int)(sizeof(good) / sizeof(good[0])); i++)
@@ -1086,6 +1184,40 @@ static void parse(void)
 	tbv_route_excl_format(&id, out, sizeof(out));
 	assert(!strcmp(out, "ffff:ff:1f.7/ffffffffffffffff"));
 	assert(!tbv_route_excl_parse_id(out, strlen(out), &id));
+	/* The host form, as unique_id shows the UUID; dashes and case. */
+	assert(!tbv_route_excl_parse_id(good[7], strlen(good[7]), &id));
+	assert(id.host && !id.any_nhi && id.bus == 0xc6 && id.func == 5 &&
+	       id.uuid[0] == 0x31 && id.uuid[7] == 0x49 && id.uuid[15] == 0xff);
+	tbv_route_excl_format(&id, out, sizeof(out));
+	assert(!strcmp(out, "host:31933804-5145-d549-ffff-ffffffffffff/0000:c6:00.5"));
+	assert(!tbv_route_excl_parse_id(good[5], strlen(good[5]), &id));
+	assert(id.host && id.any_nhi && !id.route);
+	tbv_route_excl_format(&id, out, sizeof(out));
+	assert(!strcmp(out, good[5]));
+	{
+		struct tbv_route_excl_id link = { 0 }, set;
+
+		/* Any NHI, or one; never a port name for a host name. */
+		memcpy(link.uuid, id.uuid, 16);
+		link.bus = 0x67;
+		link.route = 3;
+		assert(tbv_route_excl_matches(&id, &link));
+		assert(!tbv_route_excl_parse_id(good[6], strlen(good[6]), &set));
+		assert(tbv_route_excl_matches(&set, &link));
+		link.bus = 0x68;
+		assert(!tbv_route_excl_matches(&set, &link));
+		assert(tbv_route_excl_matches(&id, &link));
+		link.uuid[15] = 0xfe;
+		assert(!tbv_route_excl_matches(&id, &link));
+		/* An unknown UUID (zero) matches no host name. */
+		memset(link.uuid, 0, 16);
+		assert(!tbv_route_excl_matches(&id, &link));
+		assert(!tbv_route_excl_parse_id("68:00.0/3", 9, &set));
+		assert(tbv_route_excl_matches(&set, &link));
+		link.route = 1;
+		assert(!tbv_route_excl_matches(&set, &link));
+		assert(!tbv_route_excl_equal(&id, &set));
+	}
 
 	/* Lists, as the module parameter takes them. */
 	assert(tbv_route_excl_parse_list("", ids, &n) == 0 && n == 0);
@@ -1094,6 +1226,13 @@ static void parse(void)
 	assert(ids[0].route == 1 && ids[1].route == 3);
 	assert(tbv_route_excl_parse_list(" 67:00.0/1 ,\n0000:67:00.0/1\t", ids,
 					 &n) == 2 && n == 2);
+	/* Both forms in one list; a host named with and without dashes once. */
+	assert(tbv_route_excl_parse_list("host:319338045145d549ffffffffffffffff,"
+					 "67:00.0/1 host:31933804-5145-d549-ffff-ffffffffffff",
+					 ids, &n) == 3 && n == 3 && ids[2].host);
+	assert(tbv_route_excl_parse_list("host:31933804-5145-d549-ffff-ffffffffffff/67:00.0",
+					 ids, &n) == 1 && n == 4);
+	n = 2;
 	assert(tbv_route_excl_parse_list("67:00.0/5,bad", ids, &n) == -EINVAL &&
 	       n == 2);
 	n = 0;
@@ -1401,6 +1540,72 @@ static void overflow(void)
 	done();
 }
 
+/*
+ * Names by host: "host:<uuid>" covers every link to that remote host
+ * router, in any port here, so a cable moved to another port stays
+ * exclusive; "host:<uuid>/<NHI>" only those on one NHI here. A name that
+ * parses but matches no link (a wrong route, a wrong UUID) is warned about
+ * at once after the change, then once a minute while it lasts.
+ */
+static void host_id(void)
+{
+	struct host A, B, C;
+	struct tbv_path *ab1, *ba1, *ab2, *ba2, *ab3, *ba3, *ab4, *ba4, *bc, *cb;
+	struct tbv_route_state *rs;
+	int warns;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&C, 0xc0, 0x0c);
+	use(3, &A, &B, &C);
+	rs = A.st.route;
+	/* B's router on its NHI 67. */
+	excl(&A, "add host:b0673804-5145-d549-ffff-ffffffffffff");
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab1, &ba1);
+	cable(&A, 0xc6, 2, &B, 0x67, 5, &ab2, &ba2);
+	cable(&A, 0xc7, 2, &B, 0xc6, 2, &ab3, &ba3);
+	cable(&B, 0xc7, 1, &C, 0x63, 1, &bc, &cb);
+	assert(ab1->route_exclusive && ab2->route_exclusive);
+	assert(!ab3->route_exclusive);
+	rounds(8);
+	assert(ba1->route_exclusive_remote && ba2->route_exclusive_remote);
+	/* The first cable moves to another port of A's NHI 67. */
+	unplug(ab1);
+	cable(&A, 0x67, 4, &B, 0x67, 1, &ab4, &ba4);
+	assert(ab4->route_exclusive);
+	rounds(6);
+	assert(!fib_lists(&A, NULL, ab2) && !fib_lists(&A, NULL, ab4));
+	assert(fib_lists(&A, &C, ab3) && fib_lists(&B, &A, ba3));
+	assert(!fib_lists(&B, NULL, ba4) && !fib_lists(&B, NULL, ba2));
+
+	/* Only on A's NHI 67: the cable from NHI c6 is normal again. */
+	excl(&A, "set host:b0673804-5145-d549-ffff-ffffffffffff/0000:67:00.0");
+	assert(ab4->route_exclusive && !ab2->route_exclusive);
+	assert(!ab3->route_exclusive);
+	mutex_lock(&A.st.lock);
+	assert(tbv_route_excl_rails_locked(rs, &rs->excl[0]) == 2);
+	mutex_unlock(&A.st.lock);
+	warns = g_warns;
+	rounds(6);
+	assert(g_warns == warns && !rs->excl_unmatched_warnings.counter);
+	assert(fib_lists(&A, &C, ab2) || fib_lists(&A, &C, ab3));
+	assert(!fib_lists(&A, NULL, ab4));
+
+	/* Two typos that parse. */
+	excl(&A, "add 0000:67:00.0/9 host:b0663804-5145-d549-ffff-ffffffffffff");
+	rounds(1);
+	assert(g_warns == warns + 2 && rs->excl_unmatched_warnings.counter == 2);
+	rounds(10);
+	assert(g_warns == warns + 2);
+	jiffies += 60000;
+	rounds(1);
+	assert(g_warns == warns + 4);
+	excl(&A, "del 0000:67:00.0/9 host:b0663804-5145-d549-ffff-ffffffffffff");
+	rounds(1);
+	assert(g_warns == warns + 4);
+	done();
+}
+
 int main(void)
 {
 	/* ROUTE_EXCLUSIVE_ONLY=<name>: one scenario, as for mutant runs. */
@@ -1419,10 +1624,12 @@ int main(void)
 	RUN("silent", silent());
 	RUN("old-build", old_build());
 	RUN("overflow", overflow());
+	RUN("host-id", host_id());
 #undef RUN
-	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue)");
+	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing)");
 	return 0;
 }
 '''
 
-run_c('route-exclusive', shim + route_body + '\n\n' + relay_body + test)
+run_c('route-exclusive', shim + route_body + '\n\n' + relay_body + '\n\n' +
+      peer_body + test)
