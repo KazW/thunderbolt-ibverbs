@@ -1926,10 +1926,20 @@ static unsigned int tbv_path_frame_type(const void *buf, u32 len)
 }
 
 /*
- * Checks a native data frame's path sequence number and returns how many
- * frames went missing on the path before it; their data credits must be
- * returned, since they never occupied an RX buffer. Retransmission recovers
- * their messages.
+ * Checks a native data frame's path sequence number and returns the data
+ * credits it returns: its own and those of the frames that went missing on
+ * the path before it, which never occupied an RX buffer. Retransmission
+ * recovers their messages.
+ *
+ * A frame behind the expected number, by no more than the credit window,
+ * arrived after a newer one (frames taken from the ring out of order): it
+ * is one of the frames counted missing when the newer one came, and its
+ * credit went back then. It counts in data_rx_reordered, comes off
+ * data_rx_lost again, returns no credit and leaves the expected number
+ * alone. Moving that back would make the next newer frame look like a gap
+ * of every frame in between, and return their credits a second time.
+ * Farther away either way than the credit window cannot be in flight: a
+ * restart, and the sequence goes on from the frame.
  */
 static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 {
@@ -1937,25 +1947,36 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 	u16 v = tbv_wire_get_le16((const tbv_wire_u8 *)buf +
 				  TBV_NATIVE_DATA_PATH_SEQ_OFFSET);
 	u16 seq = v & TBV_NATIVE_DATA_PATH_SEQ_MASK;
+	u32 window = tbv_path_data_credit_window(path->cfg.rx_ring_size);
 	u32 lost = 0;
+	u32 behind;
 
-	if (path->rx_data_seq_valid)
+	if (path->rx_data_seq_valid) {
 		lost = (seq - path->rx_data_seq_next) &
 		       TBV_NATIVE_DATA_PATH_SEQ_MASK;
+		behind = (path->rx_data_seq_next - seq) &
+			 TBV_NATIVE_DATA_PATH_SEQ_MASK;
+		if (lost && behind <= window) {
+			if (state) {
+				atomic64_inc(&state->data_rx_reordered);
+				atomic64_dec_if_positive(&state->data_rx_lost);
+			}
+			atomic64_inc(&path->data_rx_reordered);
+			atomic64_dec_if_positive(&path->data_rx_lost);
+			return 0;
+		}
+	}
 	path->rx_data_seq_next = (seq + 1) & TBV_NATIVE_DATA_PATH_SEQ_MASK;
 	path->rx_data_seq_valid = true;
-	if (!lost)
-		return 0;
-	/* More than the credit window cannot be in flight: a restart. */
-	if (lost > tbv_path_data_credit_window(path->cfg.rx_ring_size))
-		return 0;
+	if (!lost || lost > window)
+		return 1;
 
 	if (state)
 		atomic64_add(lost, &state->data_rx_lost);
 	atomic64_add(lost, &path->data_rx_lost);
 	pr_warn_ratelimited("native RX lost %u frame(s) before path seq %u\n",
 			    lost, seq);
-	return lost;
+	return 1 + lost;
 }
 
 /*
@@ -1967,19 +1988,21 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
  * sender a credit with no RX buffer behind it, and its zero sequence
  * number would move the expected one, so the next frames would look lost
  * or restart the sequence. Frames on a path without a peer (ring loop)
- * are never numbered and each returns its credit.
+ * are never numbered and each returns its credit, without the sequence
+ * check: their numbers are all zero, so each would look reordered.
  */
 static u32 tbv_path_rx_take_credits(struct tbv_path *path, const void *buf)
 {
 	u16 v = tbv_wire_get_le16((const tbv_wire_u8 *)buf +
 				  TBV_NATIVE_DATA_PATH_SEQ_OFFSET);
 
-	if (!(v & TBV_NATIVE_DATA_PATH_SEQ_PRESENT) && path->rail &&
-	    path->rail->peer) {
+	if (!(v & TBV_NATIVE_DATA_PATH_SEQ_PRESENT)) {
+		if (!path->rail || !path->rail->peer)
+			return 1;
 		atomic64_inc(&path->data_rx_unstamped);
 		return 0;
 	}
-	return 1 + tbv_path_rx_note_seq(path, buf);
+	return tbv_path_rx_note_seq(path, buf);
 }
 
 static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,

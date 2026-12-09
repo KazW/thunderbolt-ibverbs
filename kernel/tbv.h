@@ -315,6 +315,9 @@ struct tbv_path {
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;
 	atomic64_t data_rx_lost;
+	/* Frames behind the expected path sequence number, taken out of order
+	 * (tbv_path_rx_note_seq()); each was counted lost, and is no more. */
+	atomic64_t data_rx_reordered;
 	atomic64_t data_rx_crc_error;
 	/*
 	 * Frames by type (tbv_path_frame_type()): control frames as they

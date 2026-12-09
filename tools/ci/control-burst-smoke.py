@@ -33,11 +33,13 @@ typedef uint16_t u16;
 #define lockdep_assert_held(l) ((void)(l))
 #define atomic64_inc(p) (++*(p))
 #define atomic64_add(n, p) (*(p) += (n))
+#define atomic64_dec_if_positive(p) do { if (*(p) > 0) --*(p); } while (0)
 #define pr_warn_ratelimited(...) ((void)0)
 static u64 now_ns = 1000000;
 static u64 ktime_get_ns(void) { return now_ns; }
 struct tbv_state { long data_rx_duplicate_ack, data_rx_duplicate_ack_skipped,
-		   data_rx_ack_history_miss, data_rx_lost; };
+		   data_rx_ack_history_miss, data_rx_lost,
+		   data_rx_reordered; };
 struct tbv_qp {
 	int rx_lock;
 	u32 rx_expected_psn;
@@ -50,7 +52,7 @@ struct tbv_path {
 	struct { u32 rx_ring_size; } cfg;
 	bool rx_data_seq_valid;
 	u32 rx_data_seq_next;
-	long data_rx_lost, data_rx_unstamped;
+	long data_rx_lost, data_rx_unstamped, data_rx_reordered;
 };
 struct tbv_path;
 static int acks, ack_psn[64], ack_ret;

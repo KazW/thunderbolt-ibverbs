@@ -65,6 +65,7 @@
 	C(data_rx_credit_sent) \
 	C(data_rx_credit_send_error) \
 	C(data_rx_lost) \
+	C(data_rx_reordered) \
 	C(data_rx_repost_failed) \
 	C(data_rx_bad_frame) \
 	C(data_rx_crc_error) \

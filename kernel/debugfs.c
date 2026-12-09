@@ -181,13 +181,14 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   rail->path.cfg.sof_mask,
 				   rail->path.cfg.eof_mask);
 			seq_printf(s,
-				   "    data_rx_completed=%lld data_rx_canceled=%lld data_rx_credit_sent=%lld data_rx_credit_send_error=%lld data_rx_repost_failed=%lld data_rx_lost=%lld rx_credit_pending=%u\n",
+				   "    data_rx_completed=%lld data_rx_canceled=%lld data_rx_credit_sent=%lld data_rx_credit_send_error=%lld data_rx_repost_failed=%lld data_rx_lost=%lld data_rx_reordered=%lld rx_credit_pending=%u\n",
 				   atomic64_read(&rail->path.data_rx_completed),
 				   atomic64_read(&rail->path.data_rx_canceled),
 				   atomic64_read(&rail->path.data_rx_credit_sent),
 				   atomic64_read(&rail->path.data_rx_credit_send_error),
 				   atomic64_read(&rail->path.data_rx_repost_failed),
 				   atomic64_read(&rail->path.data_rx_lost),
+				   atomic64_read(&rail->path.data_rx_reordered),
 				   rail->path.rx_data_credit_pending);
 			/* Why a path with queued frames is not sending. */
 			seq_printf(s,
