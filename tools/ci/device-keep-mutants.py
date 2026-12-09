@@ -8,13 +8,23 @@ smoke on it. A mutant passes when the smoke stops on a C assert() or on a
 Python assertion of the smoke; it fails when the smoke passes (SURVIVED),
 does not compile, or stops some other way (a sanitizer report, a crash).
 
-    python3 tools/ci/device-keep-mutants.py [--list] [-j N] [name...]
+    python3 tools/ci/device-keep-mutants.py [--list] [-j N] [--tmpdir DIR] [name...]
+
+Each mutant's tree copy and the smoke's C build go under --tmpdir, else
+$TBV_CI_TMPDIR, else .ci-tmp/ in this tree; never the system temp
+directory.
 
 Not covered, as the smoke cannot run them: the RDMA core (registration,
-ib_dispatch_event(), the GID table, rdma_cm), the PCI bus notifier and a
-real NHI unbind, RCU and memory ordering (synchronize_rcu() only counts),
-the netdev attach and detach, and the workqueue that binds waiting QPs
-(tbv_qp_rebind_waiting() itself is run). Those are checked in the source
+ib_dispatch_event(), the GID table, rdma_cm, ib_cm and the MAD layer),
+the PCI bus and reboot notifiers and a real NHI unbind or shutdown, RTNL
+and the netdev notifier, RCU and memory ordering (synchronize_rcu() only
+counts), the netdev attach and detach, the ACK timer and requester
+timeout that send a kept post again, and the workqueue that binds waiting
+QPs (tbv_qp_rebind_waiting() itself is run). The C half runs the
+decisions: tbv_unpost_send_decide(), tbv_read_requeue_decide(),
+tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
+tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked() and
+tbv_ibdev_reboot_locked(). Those are checked in the source
 only, by the smoke's Python half. Mutants that would only crash the C (a
 NULL rail dereferenced) are left out: the runner counts a crash as a
 survivor; the guards they would remove are checked in the source instead.
@@ -153,30 +163,73 @@ MUTANTS = {
     'collect-unbound-wrong-host': ('kernel/ibdev.c', [
         ("\t\thost = tqp->last_host;", "\t\thost = tqp->owner->native_host_id;")]),
 
+    # --- A post while its QP waits (finding 1) ---
+    'post-wait-not-kept': ('kernel/ibdev.c', [
+        ("\tif (waits && resends)\n\t\treturn TBV_UNPOST_POSTED;\n\tif (can_unpost)",
+         "\tif (can_unpost)")]),
+    'post-wait-kept-without-timer': ('kernel/ibdev.c', [
+        ("\tif (waits && resends)\n\t\treturn TBV_UNPOST_POSTED;", "\tif (waits)\n\t\treturn TBV_UNPOST_POSTED;")]),
+    'post-last-not-unposted': ('kernel/ibdev.c', [
+        ("\tif (can_unpost)\n\t\treturn TBV_UNPOST_DONE;\n", "")]),
+    'read-wait-not-requeued': ('kernel/ibdev.c', [
+        ("return retried || (waits && resends);", "return retried;")]),
+    'read-wait-requeued-without-timer': ('kernel/ibdev.c', [
+        ("return retried || (waits && resends);", "return retried || waits;")]),
+    'waits-wrapper-never': ('kernel/ibdev.c', [
+        ("\twaits = tbv_qp_waits_for_link_locked(tqp);\n", "\twaits = false;\n")]),
+
+    # --- A kept device's netdev and MADs (finding 2) ---
+    'gsi-kept-no-route': ('kernel/ibdev.c', [
+        ("if ((!home || home->xd) &&", "if (home && home->xd &&")]),
+    'keep-drops-netdev': ('kernel/ibdev.c', [
+        ("\tWRITE_ONCE(rail->ibdev, NULL);\n\tdev->rail = NULL;",
+         "\tWRITE_ONCE(rail->ibdev, NULL);\n\tdev->rail = NULL;\n\tdev->netdev = NULL;")]),
+
+    # --- Port events in either order (finding 3) ---
+    'report-always-sends': ('kernel/ibdev.c', [
+        ("\tif (linked != dev->port_reported_active) {", "\tif (1) {")]),
+    'report-not-remembered': ('kernel/ibdev.c', [
+        ("\t\tdev->port_reported_active = linked;\n", "")]),
+    'report-event-swapped': ('kernel/ibdev.c', [
+        ("linked ? IB_EVENT_PORT_ACTIVE :\n\t\t\t\t\t\t   IB_EVENT_PORT_ERR);",
+         "linked ? IB_EVENT_PORT_ERR :\n\t\t\t\t\t\t   IB_EVENT_PORT_ACTIVE);")]),
+
+    # --- Reboot and NHI unbind (finding 4) ---
+    'reboot-keeps-keeping': ('kernel/ibdev.c', [
+        ("\tstate->register_enabled = false;\n\treturn was;", "\treturn was;")]),
+    'next-kept-takes-linked': ('kernel/ibdev.c', [
+        ("\t\tif (!pos->rail && !dev)\n\t\t\tdev = pos;", "\t\tif (!dev)\n\t\t\tdev = pos;")]),
+    'next-kept-none': ('kernel/ibdev.c', [
+        ("\t\tif (!pos->rail && !dev)\n\t\t\tdev = pos;", "\t\tif (0 && !pos->rail && !dev)\n\t\t\tdev = pos;")]),
+    'next-kept-null-marks-gone': ('kernel/ibdev.c', [
+        ("\t\tif (nhi)\n\t\t\tpos->nhi_gone = true;", "\t\tpos->nhi_gone = true;")]),
+    'next-kept-any-nhi': ('kernel/ibdev.c', [
+        ("\t\tif (nhi && pos->nhi != nhi)\n\t\t\tcontinue;\n", "")]),
+
     # --- Checked in the source only (the smoke's Python half) ---
     'control-unbound-deref': ('kernel/ibdev.c', [
         ("\tif (!tqp->rail)\n\t\tgoto other_links;\n", "")]),
     'keep-no-port-err': ('kernel/ibdev.c', [
-        ("\t\t\t\ttbv_ibdev_port_event(dev, IB_EVENT_PORT_ERR);\n", "")]),
-    'keep-gids-stay': ('kernel/ibdev.c', [
-        ("\t\t\t\tif (ndev)\n\t\t\t\t\troce_del_all_netdev_gids(&dev->base, 1,\n\t\t\t\t\t\t\t\t ndev);\n", "")]),
+        ("\t\t\t\ttbv_ibdev_report_port(dev);\n", "")]),
+    'keep-detaches-netdev': ('kernel/ibdev.c', [
+        ("\t\t\theld = ib_device_try_get(&dev->base);\n\t\t} else if (dev) {",
+         "\t\t\theld = ib_device_try_get(&dev->base);\n\t\t\ttbv_ibdev_detach_netdev(dev);\n\t\t} else if (dev) {")]),
     'keep-event-no-ref': ('kernel/ibdev.c', [
-        ("\t\t\theld = ib_device_try_get(&dev->base);\n\t\t\tndev = dev->netdev;", "\t\t\tndev = dev->netdev;")]),
+        ("\t\t\theld = ib_device_try_get(&dev->base);\n\t\t} else if (dev) {", "\t\t} else if (dev) {")]),
     'keep-gsi-no-grace': ('kernel/ibdev.c', [
         ("\t\t\t\tsynchronize_rcu();\n\t\t\t\ttbv_rail_release_binding(rail, gsi_counted);",
          "\t\t\t\ttbv_rail_release_binding(rail, gsi_counted);")]),
     'adopt-no-port-active': ('kernel/ibdev.c', [
-        ("\t\t\ttbv_ibdev_port_event(dev, IB_EVENT_PORT_ACTIVE);\n", "")]),
-    'adopt-no-gid-rescan': ('kernel/ibdev.c', [
-        ("\t\t\tif (!ret && tbv_ibdev_netdev_name())\n\t\t\t\trdma_roce_rescan_port(&dev->base, 1);\n", "")]),
+        ("\t\tif (held) {\n\t\t\ttbv_ibdev_report_port(dev);\n", "\t\tif (held) {\n")]),
+    'adopt-attaches-netdev': ('kernel/ibdev.c', [
+        ("\t\ttbv_ibdev_adopt_locked(state, dev, rail);\n",
+         "\t\ttbv_ibdev_adopt_locked(state, dev, rail);\n\t\tret = dev->netdev ? 0 : tbv_ibdev_attach_netdev(dev);\n")]),
     'rail-up-no-unpark': ('kernel/ibdev.c', [
         ("\t\tqueue_work(state->workqueue, &state->ibdev_unpark_work);\n\treturn ret;",
          "\t\tret = ret;\n\treturn ret;")]),
     'nhi-unbind-ignored': ('kernel/ibdev.c', [
         ("if (action == BUS_NOTIFY_UNBIND_DRIVER ||\n\t    action == BUS_NOTIFY_DEL_DEVICE)",
          "if (action == BUS_NOTIFY_DEL_DEVICE)")]),
-    'nhi-unbind-keeps-kept': ('kernel/ibdev.c', [
-        ("\t\t\tif (!pos->rail && !dev)\n\t\t\t\tdev = pos;", "\t\t\tif (0 && !pos->rail && !dev)\n\t\t\t\tdev = pos;")]),
     'stop-keeps-nhi-notifier': ('kernel/ibdev.c', [
         ("\t\tbus_unregister_notifier(&pci_bus_type, &state->ibdev_nhi_nb);\n", "")]),
     'hw-stats-unlocked': ('kernel/ibdev.c', [
@@ -192,13 +245,50 @@ MUTANTS = {
     'removal-no-release': ('kernel/peer.c', [
         ("\ttbv_ibdev_release_rail_qps(state, rail);\n\t/* So does the multi-hop forwarding table. */",
          "\t/* So does the multi-hop forwarding table. */")]),
+    # Finding 1: the post paths ask whether the QP waits.
+    'post-send-no-waits': ('kernel/ibdev.c', [
+        ("bool waits = ret == -ENOTCONN && tbv_qp_waits_for_link(tqp);", "bool waits = false;")]),
+    'post-send-waits-any-error': ('kernel/ibdev.c', [
+        ("bool waits = ret == -ENOTCONN && tbv_qp_waits_for_link(tqp);", "bool waits = tbv_qp_waits_for_link(tqp);")]),
+    'read-dispatch-no-waits': ('kernel/ibdev.c', [
+        ("\t\twaits = !path && tbv_qp_waits_for_link_locked(tqp);\n", "")]),
+    'unpost-posted-not-queued': ('kernel/ibdev.c', [
+        ("\t} else if (result == TBV_UNPOST_POSTED) {\n\t\ttbv_send_mark_queued(send, jiffies);\n\t\ttbv_qp_schedule_timeout_locked(tqp);\n\t}",
+         "\t}")]),
+    # Finding 3: a new device starts reported ACTIVE.
+    'register-reported-down': ('kernel/ibdev.c', [
+        ("\tdev->port_reported_active = true;", "\tdev->port_reported_active = false;")]),
+    # Finding 4: the reboot notifier.
+    'reboot-no-unregister': ('kernel/ibdev.c', [
+        ("\ttbv_ibdev_unregister_kept(state, NULL);\n", "")]),
+    'start-no-reboot-notifier': ('kernel/ibdev.c', [
+        ("\tif (!register_reboot_notifier(&state->ibdev_reboot_nb))", "\tif (0)")]),
+    'stop-keeps-reboot-notifier': ('kernel/ibdev.c', [
+        ("\t\tunregister_reboot_notifier(&state->ibdev_reboot_nb);\n", "")]),
+    # Finding 5.
+    'device-keep-writable': ('kernel/ibdev.c', [
+        ("module_param(device_keep, bool, 0444);", "module_param(device_keep, bool, 0644);")]),
+    # Finding 6: the netdev notifier and the device list.
+    'netdev-notifier-register-lock': ('kernel/ibdev.c', [
+        ("\tmutex_lock(&state->ibdev_netdev_lock);\n\tlist_for_each_entry(dev, &state->ibdevs, node) {",
+         "\tmutex_lock(&state->rail_register_lock);\n\tlist_for_each_entry(dev, &state->ibdevs, node) {")]),
+    'list-no-netdev-recheck': ('kernel/ibdev.c', [
+        ("\t\tif (ndev != dev->netdev) {", "\t\tif (0) {")]),
+    'unlist-without-netdev-lock': ('kernel/ibdev.c', [
+        ("\tmutex_lock(&state->ibdev_netdev_lock);\n\tlist_del_init(&dev->node);\n\tmutex_unlock(&state->ibdev_netdev_lock);\n",
+         "\tlist_del_init(&dev->node);\n")]),
+    'publish-plain-list-add': ('kernel/ibdev.c', [
+        ("\ttbv_ibdev_list_locked(state, dev);", "\tlist_add_tail(&dev->node, &state->ibdevs);")]),
 }
+
+
+SCRATCH = None
 
 
 def run(name):
     path, edits, *smoke = MUTANTS[name]
     smoke = smoke[0] if smoke else SMOKE
-    with tempfile.TemporaryDirectory(prefix=f'tbv-mutant-{name}-') as tmp:
+    with tempfile.TemporaryDirectory(prefix=f'tbv-mutant-{name}-', dir=SCRATCH) as tmp:
         tree = Path(tmp)
         for sub in ('kernel', 'proto', 'tools'):
             shutil.copytree(ROOT / sub, tree / sub)
@@ -209,7 +299,9 @@ def run(name):
                 return name, False, f'SETUP ERROR: found {text.count(old)} times: {old[:60]!r}'
             text = text.replace(old, new)
         target.write_text(text)
-        r = subprocess.run([sys.executable, str(tree / smoke)], capture_output=True, text=True)
+        env = dict(os.environ, TBV_CI_TMPDIR=str(tree / '.ci-tmp'))
+        r = subprocess.run([sys.executable, str(tree / smoke)], capture_output=True, text=True,
+                           env=env)
     out = r.stdout + r.stderr
     if not r.returncode:
         return name, False, 'SURVIVED'
@@ -230,7 +322,13 @@ def main():
     ap.add_argument('names', nargs='*')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('-j', type=int, default=os.cpu_count() or 1)
+    ap.add_argument('--tmpdir', type=Path,
+                    default=Path(os.environ.get('TBV_CI_TMPDIR') or ROOT / '.ci-tmp'),
+                    help='scratch directory (default: $TBV_CI_TMPDIR, else .ci-tmp/ in the tree)')
     args = ap.parse_args()
+    global SCRATCH
+    args.tmpdir.mkdir(parents=True, exist_ok=True)
+    SCRATCH = str(args.tmpdir)
     if args.list:
         print('\n'.join(MUTANTS))
         return 0

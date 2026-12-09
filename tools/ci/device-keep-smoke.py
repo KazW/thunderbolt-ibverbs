@@ -3,13 +3,22 @@
 """Run the production decisions for an ib_device kept without a link: when
 it is kept, which kept device a rail that comes up takes, what becomes of
 the QPs of a link that goes away (moved to another link to their host,
-waiting unbound for one, or in ERR), where an unbound QP's frames go, and
-the binding of a waiting QP once a link to its host is back.
+waiting unbound for one, or in ERR), where an unbound QP's frames go, the
+binding of a waiting QP once a link to its host is back, what becomes of a
+send or READ posted while it waits, where a kept device's MADs go, which
+port event keep and adopt send in either order, and which kept devices a
+reboot or an NHI unbind unregisters.
 
 What the C below cannot run is checked in the source: the order of the
-removal (device kept, then its QPs released), the port events and GID
-calls with no lock held, the NHI unbind notifier, the work that binds
-waiting QPs, and the lockless dev->rail readers being gone.
+removal (device kept, then its QPs released), the port events with no lock
+held, the GIDs left alone by keep and adopt, the NHI unbind and reboot
+notifiers, the work that binds waiting QPs, the post paths asking whether
+their QP waits, the netdev notifier's lock, device_keep read-only, and the
+lockless dev->rail readers being gone. Those are regex checks only: they
+prove the text is there, not what it does at run time.
+
+The C is built under $TBV_CI_TMPDIR, else .ci-tmp/ in the tree
+(smoke_support.scratch_dir()), never the system temp directory.
 """
 import re
 
@@ -57,16 +66,25 @@ assert re.search(r'keep = dev && tbv_ibdev_keeps_locked\(state, dev\);\s*'
     'ibdev.c: the down edge keeps a device tbv_ibdev_keeps_locked() allows'
 keep_unlock = at(down, 'mutex_unlock(&state->rail_register_lock);', 'the down edge')
 for text in ('pr_info("ib_device %s kept without a link',
-             'held = ib_device_try_get(&dev->base);',
-             'tbv_ibdev_detach_netdev(dev);'):
+             'held = ib_device_try_get(&dev->base);'):
     assert at(down, text, 'keep') < keep_unlock, f'ibdev.c: {text} under rail_register_lock'
-for text in ('roce_del_all_netdev_gids(&dev->base, 1,',
-             'tbv_ibdev_port_event(dev, IB_EVENT_PORT_ERR);',
+for text in ('tbv_ibdev_report_port(dev);',
              'ib_device_put(&dev->base);'):
     assert at(down, text, 'keep') > keep_unlock, f'ibdev.c: {text} with no lock held'
-assert re.search(r'if \(held\) \{[^}]*tbv_ibdev_port_event\(dev, IB_EVENT_PORT_ERR\);\s*'
+assert re.search(r'if \(held\) \{\s*tbv_ibdev_report_port\(dev\);\s*'
                  r'ib_device_put\(&dev->base\);', down), \
-    'ibdev.c: PORT_ERR under the registration reference'
+    'ibdev.c: the keep reports its port under the registration reference'
+# GIDs keep their index: keep and adopt leave the netdev and GID table alone
+# (finding 2). The device's only netdev detach is the netdev notifier's and
+# the unregister's.
+for text in ('roce_del_all_netdev_gids', 'rdma_roce_rescan_port',
+             'tbv_ibdev_detach_netdev(', 'tbv_ibdev_attach_netdev(',
+             'dev_hold(', 'tbv_ibdev_port_event('):
+    assert text not in rail_event, f'ibdev.c: the rail event calls {text} (GIDs churn, or an unserialized port event)'
+for name in ('tbv_ibdev_keep_locked', 'tbv_ibdev_adopt_locked'):
+    assert 'netdev' not in func(ibdev, name), f'ibdev.c: {name}() touches the netdev'
+assert 'roce_del_all_netdev_gids' not in ibdev and 'rdma_roce_rescan_port' not in ibdev, \
+    'ibdev.c: GIDs are deleted or rescanned somewhere'
 assert re.search(r'if \(gsi_unbound\) \{\s*synchronize_rcu\(\);\s*'
                  r'tbv_rail_release_binding\(rail, gsi_counted\);', down), \
     "ibdev.c: the GSI QP's old binding goes after an RCU grace period"
@@ -83,9 +101,23 @@ for text in ('tbv_ibdev_adopt_locked(state, dev, rail);',
              'pr_info("ib_device %s has a link again',
              'held = ib_device_try_get(&dev->base);'):
     assert adopt < at(up, text, 'adoption') < up_unlock, f'ibdev.c: {text} under rail_register_lock'
-for text in ('rdma_roce_rescan_port(&dev->base, 1);',
-             'tbv_ibdev_port_event(dev, IB_EVENT_PORT_ACTIVE);'):
-    assert up_unlock < at(up, text, 'adoption'), f'ibdev.c: {text} with no lock held'
+assert up_unlock < at(up, 'tbv_ibdev_report_port(dev);', 'adoption') < \
+    at(up, 'ib_device_put(&dev->base);', 'adoption'), \
+    'ibdev.c: the adopt reports its port with no lock held, under its reference'
+# Port events (finding 3): every one goes through tbv_ibdev_report_port(),
+# under the device's port_event_lock, from the current dev->rail.
+report = func(ibdev, 'tbv_ibdev_report_port')
+assert re.search(r'mutex_lock\(&dev->port_event_lock\);\s*mutex_lock\(&dev->state->lock\);\s*'
+                 r'linked = !!dev->rail;\s*mutex_unlock\(&dev->state->lock\);', report), \
+    'ibdev.c: the port report reads the current rail under port_event_lock'
+assert len(re.findall(r'\btbv_ibdev_port_event\(dev,', ibdev)) == 1, \
+    'ibdev.c: a port event sent outside tbv_ibdev_report_port()'
+register_one = func(ibdev, 'tbv_ibdev_register_one')
+assert 'mutex_init(&dev->port_event_lock);\n\tdev->port_reported_active = true;' in register_one, \
+    'ibdev.c: a new device starts with its port reported ACTIVE'
+# New devices are listed by tbv_ibdev_list_locked() (finding 6).
+assert 'tbv_ibdev_list_locked(state, dev);' in up and 'list_add_tail(&dev->node' not in up, \
+    'ibdev.c: a new device is listed without the netdev recheck'
 # Every published or ready-again rail lets waiting QPs bind.
 wrapper = func(ibdev, 'tbv_ibdev_rail_event')
 assert re.search(r'int ret = __tbv_ibdev_rail_event\(state, rail, joined\);[\s\S]*'
@@ -103,10 +135,7 @@ assert 'action == BUS_NOTIFY_UNBIND_DRIVER' in nhi_event and \
     'tbv_ibdev_nhi_unbinding(state, data);' in nhi_event, \
     'ibdev.c: the NHI unbind notifier'
 unbinding = func(ibdev, 'tbv_ibdev_nhi_unbinding')
-assert re.search(r'pos->nhi_gone = true;\s*if \(!pos->rail && !dev\)\s*dev = pos;', unbinding) and \
-    re.search(r'tbv_ibdev_unlist_locked\(state, dev\);\s*mutex_unlock\(&state->rail_register_lock\);'
-              r'[\s\S]*tbv_ibdev_unregister\(dev\);', unbinding), \
-    'ibdev.c: an NHI unbind marks its devices and unregisters the kept ones'
+# What it marks and picks runs in the C (tbv_ibdev_next_kept_locked()).
 start = func(ibdev, 'tbv_ibdev_start')
 assert at(start, 'bus_register_notifier(&pci_bus_type, &state->ibdev_nhi_nb)', 'start') < \
     at(start, 'state->register_enabled = true;', 'start'), \
@@ -152,10 +181,79 @@ assert re.search(r'if \(tqp->rail && !tqp->rail->peer\)\s*return 0;', func(ibdev
 for name in ('tbv_cancel_send_ctx_packets', 'tbv_cancel_read_ctx_packets'):
     assert not re.search(r'READ_ONCE\((send|read)->tqp->rail\)\)\s*return;', func(ibdev, name)), \
         f'ibdev.c: {name}() cancels the frames of an unbound QP too'
+# Kept MADs (finding 2): a GSI QP without a rail resolves its destination.
+assert '(!home || home->xd) &&' in func(ibdev, 'tbv_select_gsi_path_locked'), \
+    "ibdev.c: a kept device's MADs go by destination"
+
+# A post while its QP waits (finding 1).
+post_send = func(ibdev, 'tbv_post_send_normal')
+assert re.search(r'bool waits = ret == -ENOTCONN && tbv_qp_waits_for_link\(tqp\);\s*'
+                 r'switch \(tbv_qp_unpost_send\(tqp, ctx, waits\)\)', post_send), \
+    'ibdev.c: a send that found no path asks whether its QP waits'
+unpost = func(ibdev, 'tbv_qp_unpost_send')
+assert re.search(r'result = tbv_unpost_send_decide\(\s*tbv_qp_can_unpost_locked\(tqp, &tqp->pending_sends, &send->node,\s*'
+                 r'send->psn\),\s*waits,\s*send->retryable && !tqp->closing &&\s*'
+                 r'tqp->state != IB_QPS_ERR &&\s*tbv_qp_tx_timeout_jiffies_locked\(tqp\)\);', unpost), \
+    'ibdev.c: tbv_qp_unpost_send() decides with tbv_unpost_send_decide()'
+assert re.search(r'if \(result == TBV_UNPOST_DONE\) \{\s*list_del_init\(&send->node\);', unpost) and \
+    re.search(r'\} else if \(result == TBV_UNPOST_POSTED\) \{\s*tbv_send_mark_queued\(send, jiffies\);\s*'
+              r'tbv_qp_schedule_timeout_locked\(tqp\);', unpost), \
+    'ibdev.c: a kept send is queued for its ACK timer'
+dispatch = func(ibdev, 'tbv_qp_dispatch_pending_reads')
+assert re.search(r'mutex_lock\(&tqp->owner->lock\);\s*path = tbv_select_native_data_path_for_qp_locked\(tqp\);\s*'
+                 r'waits = !path && tbv_qp_waits_for_link_locked\(tqp\);\s*mutex_unlock\(&tqp->owner->lock\);', dispatch), \
+    'ibdev.c: a READ that found no path asks whether its QP waits, under state->lock'
+assert re.search(r'if \(tbv_read_requeue_decide\(read->retries, waits,\s*'
+                 r'tbv_qp_resends_after_reset_locked\(tqp\)\) &&', dispatch), \
+    'ibdev.c: the READ requeue decides with tbv_read_requeue_decide()'
+assert dispatch.count('bool waits = false;') == 1, 'ibdev.c: waits is reset for every READ'
+
+# Shutdown (finding 4): a reboot notifier ends keeping.
+reboot = func(ibdev, 'tbv_ibdev_reboot_event')
+assert re.search(r'mutex_lock\(&state->rail_register_lock\);\s*was = tbv_ibdev_reboot_locked\(state\);\s*'
+                 r'mutex_unlock\(&state->rail_register_lock\);[\s\S]*tbv_ibdev_unregister_kept\(state, NULL\);', reboot), \
+    'ibdev.c: the reboot notifier stops keeping and unregisters the kept devices'
+assert at(start, 'register_reboot_notifier(&state->ibdev_reboot_nb)', 'start') < \
+    at(start, 'state->register_enabled = true;', 'start') and \
+    'state->ibdev_reboot_nb.notifier_call = tbv_ibdev_reboot_event;' in start, \
+    'ibdev.c: the reboot notifier is up before any device registers'
+assert at(stop, 'tbv_ibdev_unregister(dev);', 'stop') < \
+    at(stop, 'unregister_reboot_notifier(&state->ibdev_reboot_nb);', 'stop') < \
+    at(stop, 'cancel_work_sync(&state->ibdev_unpark_work);', 'stop'), \
+    'ibdev.c: unload removes the reboot notifier'
+assert 'tbv_ibdev_unregister_kept(state, nhi);' in unbinding, \
+    'ibdev.c: the NHI unbind unregisters its kept devices'
+unreg_kept = func(ibdev, 'tbv_ibdev_unregister_kept')
+assert re.search(r'dev = tbv_ibdev_next_kept_locked\(state, nhi\);\s*if \(dev\)\s*'
+                 r'tbv_ibdev_unlist_locked\(state, dev\);\s*mutex_unlock\(&state->rail_register_lock\);'
+                 r'[\s\S]*tbv_ibdev_unregister\(dev\);', unreg_kept), \
+    'ibdev.c: kept devices are unlisted under the lock and unregistered after'
+
+# device_keep is fixed at load (finding 5).
+assert 'module_param(device_keep, bool, 0444);' in ibdev, 'ibdev.c: device_keep writable at runtime'
+
+# The netdev notifier never takes rail_register_lock (finding 6).
+for name in ('tbv_ibdev_netdev_event', 'tbv_ibdev_detach_matching_netdev'):
+    assert 'rail_register_lock)' not in func(ibdev, name), \
+        f'ibdev.c: {name}() takes rail_register_lock under RTNL'
+assert re.search(r'mutex_lock\(&state->ibdev_netdev_lock\);\s*list_for_each_entry\(dev, &state->ibdevs, node\)',
+                 func(ibdev, 'tbv_ibdev_detach_matching_netdev')), \
+    'ibdev.c: the netdev notifier walks the devices under ibdev_netdev_lock'
+listing = func(ibdev, 'tbv_ibdev_list_locked')
+assert re.search(r'mutex_lock\(&state->ibdev_netdev_lock\);\s*list_add_tail\(&dev->node, &state->ibdevs\);', listing) and \
+    re.search(r'ndev = dev_get_by_name\(&init_net, name\);\s*if \(ndev != dev->netdev\) \{[\s\S]*?'
+              r'tbv_ibdev_detach_netdev\(dev\);', listing), \
+    'ibdev.c: a device listed after a netdev change detaches as the notifier would have'
+assert re.search(r'mutex_lock\(&state->ibdev_netdev_lock\);\s*list_del_init\(&dev->node\);\s*'
+                 r'mutex_unlock\(&state->ibdev_netdev_lock\);', func(ibdev, 'tbv_ibdev_unlist_locked')), \
+    'ibdev.c: a device leaves the list under ibdev_netdev_lock too'
+assert len(re.findall(r'list_(?:add_tail|del_init)\(&dev->node', ibdev)) == 2, \
+    'ibdev.c: state->ibdevs changed outside tbv_ibdev_list_locked()/tbv_ibdev_unlist_locked()'
 
 # --- Run -------------------------------------------------------------------
 
 lost_enum = re.search(r'^enum tbv_qp_link_lost \{[\s\S]*?^\};', ibdev, re.M).group(0)
+unpost_enum = re.search(r'^enum tbv_unpost \{[\s\S]*?^\};', ibdev, re.M).group(0)
 body = funcs(ibdev, (
     'tbv_to_ibdev', 'tbv_qp_rr_distance', 'tbv_ibdev_rail_publish_ready_locked',
     'tbv_rail_bindable_locked', 'tbv_select_peer_rail_locked',
@@ -173,6 +271,16 @@ body = funcs(ibdev, (
     'tbv_ibdev_port_active', 'tbv_ibdev_keeps_locked',
     'tbv_ibdev_find_kept_locked', 'tbv_ibdev_keep_locked',
     'tbv_ibdev_adopt_locked',
+    # Finding 1: a post while its QP waits.
+    'tbv_unpost_send_decide', 'tbv_read_requeue_decide',
+    'tbv_qp_waits_for_link',
+    # Finding 2: a kept device's MADs.
+    'tbv_peer_has_gid_locked', 'tbv_resolve_dest_host_locked',
+    'tbv_select_gsi_path_locked',
+    # Finding 3: port events.
+    'tbv_ibdev_report_port',
+    # Finding 4: reboot and NHI unbind.
+    'tbv_ibdev_next_kept_locked', 'tbv_ibdev_reboot_locked',
 ))
 
 shim = r'''
@@ -218,7 +326,11 @@ SHIM bool refcount_inc_not_zero(refcount_t *r)
 enum ib_qp_state { IB_QPS_RESET, IB_QPS_INIT, IB_QPS_RTR, IB_QPS_RTS,
 		   IB_QPS_SQD, IB_QPS_SQE, IB_QPS_ERR };
 enum ib_qp_type { IB_QPT_GSI = 1, IB_QPT_RC = 2 };
+enum ib_event_type { IB_EVENT_PORT_ACTIVE = 9, IB_EVENT_PORT_ERR = 10 };
+enum tbv_host_info_state { TBV_HOST_INFO_UNKNOWN, TBV_HOST_INFO_KNOWN };
+union ib_gid { u8 raw[16]; };
 struct device { int id; };
+SHIM const char *dev_name(const struct device *d) { (void)d; return "nhi"; }
 struct ib_device { int unused; };
 struct ib_qp { struct ib_device *device; u32 qp_num; };
 struct tb { int unused; };
@@ -240,6 +352,10 @@ struct tbv_peer {
 	bool remote_host_known;
 	u8 remote_host_id[16];
 	u32 native_qp_rr_rail_id;
+	u8 host_info;
+	bool host_info_truncated;
+	u8 (*remote_gids)[16];
+	u32 remote_gid_count;
 };
 struct tbv_rail;
 struct tbv_path { struct tbv_rail *rail; bool rx_dead; bool busy; };
@@ -281,7 +397,21 @@ struct tbv_ibdev {
 	bool nhi_watched;
 	bool nhi_gone;
 	char name[IB_DEVICE_NAME_MAX];
+	struct mutex port_event_lock;
+	bool port_reported_active;
+	/* Stands for the RoCE netdev: keep and adopt must leave it alone. */
+	void *netdev;
 };
+/* The events sent, in order, for tbv_ibdev_report_port(). */
+static enum ib_event_type port_events[8];
+static int nport_events;
+SHIM void tbv_ibdev_port_event(struct tbv_ibdev *dev, enum ib_event_type type)
+{
+	(void)dev;
+	assert(dev->port_event_lock.held);
+	assert(nport_events < 8);
+	port_events[nport_events++] = type;
+}
 static bool dmabuf;
 static bool device_keep = true;
 static int rcu_syncs, timeouts_now, errors;
@@ -305,6 +435,7 @@ SHIM void tbv_qp_schedule_timeout_now(struct tbv_qp *q) { (void)q; timeouts_now+
 SHIM bool tbv_qp_mark_error(struct tbv_qp *q) { q->state = IB_QPS_ERR; errors++; return true; }
 SHIM void tbv_smoke_log(const char *fmt, ...) { (void)fmt; }
 #define pr_info(...) tbv_smoke_log(__VA_ARGS__)
+#define pr_warn_ratelimited(...) tbv_smoke_log(__VA_ARGS__)
 static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
 				       struct tbv_path **paths, u32 max_paths,
 				       bool any);
@@ -346,7 +477,9 @@ static void add_dev(int i, struct tbv_rail *rail, int domain, const char *name)
 {
 	devs[i] = (struct tbv_ibdev){ .state = &state, .rail = rail,
 				      .nhi = &nhi[domain], .lane = 0,
-				      .xdomain = true, .nhi_watched = true };
+				      .xdomain = true, .nhi_watched = true,
+				      .port_reported_active = true,
+				      .netdev = &state };
 	snprintf(devs[i].name, sizeof(devs[i].name), "%s", name);
 	list_add_tail(&devs[i].node, &state.ibdevs);
 	rail->ibdev = &devs[i];
@@ -383,6 +516,7 @@ static void setup(void)
 	dmabuf = false;
 	device_keep = true;
 	rcu_syncs = timeouts_now = errors = 0;
+	nport_events = 0;
 }
 
 /* Link B goes away on this host, as tbv_peer_remove_rail() does it. */
@@ -716,6 +850,241 @@ static void test_unbound_paths(void)
 	tbv_rail_put(&rails[1]);
 }
 
+
+static void test_post_while_waiting(void)
+{
+	/*
+	 * Finding 1. The QP waits (no other link to host B); a fresh send is
+	 * last on its queue (can_unpost) and finds no path.
+	 */
+	setup();
+	rails[0].ready = false;
+	remove_link_b();
+	assert(tbv_qp_waits_for_link(&qp));
+	assert(!state.lock.held);
+	/* With an ACK timer: stays posted for the timer, not -ENOTCONN. */
+	assert(tbv_unpost_send_decide(true, true, true) == TBV_UNPOST_POSTED);
+	assert(tbv_unpost_send_decide(false, true, true) == TBV_UNPOST_POSTED);
+	/*
+	 * Without one (no timeout means no resend): the post fails at once
+	 * and is taken back, or fails as retries exhausted.
+	 */
+	assert(tbv_unpost_send_decide(true, true, false) == TBV_UNPOST_DONE);
+	assert(tbv_unpost_send_decide(false, true, false) == TBV_UNPOST_FAIL);
+	/* A READ: requeued for its requester timeout only with a timeout. */
+	assert(tbv_read_requeue_decide(false, true, true));
+	assert(!tbv_read_requeue_decide(false, true, false));
+
+	/* In ERR, or closing, it no longer waits: decided as before. */
+	qp.state = IB_QPS_ERR;
+	assert(!tbv_qp_waits_for_link(&qp));
+	qp.state = IB_QPS_RTS;
+	qp.closing = true;
+	assert(!tbv_qp_waits_for_link(&qp));
+	qp.closing = false;
+
+	/*
+	 * A bound QP that finds no path (its link resetting): unchanged. The
+	 * last send is taken back, an earlier one stays for its timer or
+	 * fails; a READ sent again is requeued, a first one is not.
+	 */
+	setup();
+	assert(!tbv_qp_waits_for_link(&qp));
+	assert(tbv_unpost_send_decide(true, false, true) == TBV_UNPOST_DONE);
+	assert(tbv_unpost_send_decide(true, false, false) == TBV_UNPOST_DONE);
+	assert(tbv_unpost_send_decide(false, false, true) == TBV_UNPOST_POSTED);
+	assert(tbv_unpost_send_decide(false, false, false) == TBV_UNPOST_FAIL);
+	assert(!tbv_read_requeue_decide(false, false, true));
+	assert(tbv_read_requeue_decide(true, false, false));
+	assert(tbv_read_requeue_decide(true, false, true));
+
+	/* Routed or DMA-BUF QPs never wait, so never keep a fresh post. */
+	setup();
+	qp.rail = NULL;
+	qp.last_host_known = true;
+	memset(qp.last_host, 0xb, 16);
+	qp.route_dst = 0x12;
+	assert(!tbv_qp_waits_for_link(&qp));
+	qp.route_dst = 0;
+	dmabuf = true;
+	assert(!tbv_qp_waits_for_link(&qp));
+	dmabuf = false;
+	assert(tbv_qp_waits_for_link(&qp));
+	qp.rail = &rails[1];
+}
+
+static void test_kept_mads(void)
+{
+	union ib_gid dgid;
+	struct tbv_path *path;
+	void *netdev;
+
+	memset(dgid.raw, 0x42, sizeof(dgid.raw));
+
+	/* Finding 2: GIDs stay; keep and adopt leave the netdev alone. */
+	setup();
+	netdev = devs[1].netdev;
+	remove_link_b();
+	assert(devs[1].netdev == netdev);
+
+	/* The kept device's GSI QP has no rail: its MAD to host B takes link A. */
+	assert(!gsi.rail);
+	mutex_lock(&state.lock);
+	path = tbv_select_gsi_path_locked(&gsi, &dgid, false);
+	assert(path == &rails[0].path && rails[0].refcnt.refs == 3);
+	mutex_unlock(&state.lock);
+	tbv_rail_put(&rails[0]);
+
+	/* Host B named by its GIDs: still link A. */
+	{
+		u8 gids[1][16];
+
+		memcpy(gids[0], dgid.raw, 16);
+		peers[0].host_info = peers[1].host_info = TBV_HOST_INFO_KNOWN;
+		peers[0].remote_gids = peers[1].remote_gids = gids;
+		peers[0].remote_gid_count = peers[1].remote_gid_count = 1;
+		mutex_lock(&state.lock);
+		path = tbv_select_gsi_path_locked(&gsi, &dgid, false);
+		assert(path == &rails[0].path);
+		mutex_unlock(&state.lock);
+		tbv_rail_put(&rails[0]);
+		/* A GID no host owns: no path, no crash. */
+		memset(dgid.raw, 0x43, sizeof(dgid.raw));
+		mutex_lock(&state.lock);
+		assert(!tbv_select_gsi_path_locked(&gsi, &dgid, false));
+		mutex_unlock(&state.lock);
+		memset(dgid.raw, 0x42, sizeof(dgid.raw));
+		peers[0].host_info = peers[1].host_info = TBV_HOST_INFO_UNKNOWN;
+		peers[0].remote_gids = peers[1].remote_gids = NULL;
+		peers[0].remote_gid_count = peers[1].remote_gid_count = 0;
+	}
+
+	/* No other link to host B: no path (the MAD fails, -ENOTCONN). */
+	setup();
+	rails[0].ready = false;
+	remove_link_b();
+	mutex_lock(&state.lock);
+	assert(!tbv_select_gsi_path_locked(&gsi, &dgid, false));
+	mutex_unlock(&state.lock);
+	assert(rails[0].refcnt.refs == 1);
+
+	/* A linked device's GSI QP: its own link, as before. */
+	setup();
+	mutex_lock(&state.lock);
+	path = tbv_select_gsi_path_locked(&gsi, &dgid, false);
+	assert(path == &rails[1].path);
+	mutex_unlock(&state.lock);
+	tbv_rail_put(&rails[1]);
+
+	/* Adopted again: the same netdev, so every GID at its index. */
+	setup();
+	remove_link_b();
+	add_peer(2, 1, 0xb);
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_adopt_locked(&state, &devs[1], &rails[2]);
+	mutex_unlock(&state.rail_register_lock);
+	assert(devs[1].netdev == netdev);
+}
+
+static void test_port_events(void)
+{
+	/* Finding 3. Keep, then adopt, each reporting in turn. */
+	setup();
+	tbv_ibdev_report_port(&devs[1]);
+	assert(nport_events == 0);	/* registered ACTIVE: nothing to say */
+	remove_link_b();
+	tbv_ibdev_report_port(&devs[1]);
+	assert(nport_events == 1 && port_events[0] == IB_EVENT_PORT_ERR);
+	assert(!devs[1].port_reported_active);
+	add_peer(2, 1, 0xb);
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_adopt_locked(&state, &devs[1], &rails[2]);
+	mutex_unlock(&state.rail_register_lock);
+	tbv_ibdev_report_port(&devs[1]);
+	assert(nport_events == 2 && port_events[1] == IB_EVENT_PORT_ACTIVE);
+	assert(!devs[1].port_event_lock.held && !state.lock.held);
+
+	/*
+	 * The race: the adopt reports first, then the keep's report arrives
+	 * late. Both read the current rail: nothing is sent, and the device
+	 * is last reported ACTIVE, as it is.
+	 */
+	setup();
+	remove_link_b();
+	add_peer(2, 1, 0xb);
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_adopt_locked(&state, &devs[1], &rails[2]);
+	mutex_unlock(&state.rail_register_lock);
+	tbv_ibdev_report_port(&devs[1]);	/* the adopt's */
+	tbv_ibdev_report_port(&devs[1]);	/* the keep's, late */
+	assert(nport_events == 0 && devs[1].port_reported_active);
+
+	/* The keep reports ERR, the adopt's report is late: ACTIVE last. */
+	setup();
+	remove_link_b();
+	tbv_ibdev_report_port(&devs[1]);
+	add_peer(2, 1, 0xb);
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_adopt_locked(&state, &devs[1], &rails[2]);
+	mutex_unlock(&state.rail_register_lock);
+	tbv_ibdev_report_port(&devs[1]);
+	tbv_ibdev_report_port(&devs[1]);
+	assert(nport_events == 2 && port_events[0] == IB_EVENT_PORT_ERR &&
+	       port_events[1] == IB_EVENT_PORT_ACTIVE);
+	/* A device kept again: ERR again. */
+	rails[2].removing = true;
+	{
+		bool gsi_counted = false;
+
+		assert(tbv_ibdev_keep_locked(&state, &devs[1], &rails[2],
+					     &gsi_counted));
+		tbv_rail_release_binding(&rails[2], gsi_counted);
+	}
+	tbv_ibdev_report_port(&devs[1]);
+	assert(nport_events == 3 && port_events[2] == IB_EVENT_PORT_ERR);
+	/* The other device never sent one. */
+	tbv_ibdev_report_port(&devs[0]);
+	assert(nport_events == 3);
+}
+
+static void test_shutdown(void)
+{
+	/* Finding 4. Device 1 kept (link A up), device 0 linked. */
+	setup();
+	remove_link_b();
+	mutex_lock(&state.rail_register_lock);
+	assert(tbv_ibdev_reboot_locked(&state));
+	assert(!state.register_enabled);
+	/* Nothing is kept from now on, linked devices included. */
+	assert(!tbv_ibdev_keeps_locked(&state, &devs[0]));
+	/* The kept device goes now; the linked one with its link. */
+	assert(tbv_ibdev_next_kept_locked(&state, NULL) == &devs[1]);
+	assert(!devs[0].nhi_gone && !devs[1].nhi_gone);
+	/* Twice (another notifier pass): no change, nothing to report. */
+	assert(!tbv_ibdev_reboot_locked(&state));
+	mutex_unlock(&state.rail_register_lock);
+
+	/* No device kept: nothing to unregister at reboot. */
+	setup();
+	mutex_lock(&state.rail_register_lock);
+	assert(tbv_ibdev_reboot_locked(&state));
+	assert(!tbv_ibdev_next_kept_locked(&state, NULL));
+	mutex_unlock(&state.rail_register_lock);
+
+	/* An NHI unbind: only that NHI's devices, all marked, kept ones go. */
+	setup();
+	remove_link_b();
+	mutex_lock(&state.rail_register_lock);
+	assert(!tbv_ibdev_next_kept_locked(&state, &nhi[0]));
+	assert(devs[0].nhi_gone && !devs[1].nhi_gone);
+	assert(!tbv_ibdev_keeps_locked(&state, &devs[0]));
+	assert(tbv_ibdev_next_kept_locked(&state, &nhi[1]) == &devs[1]);
+	assert(devs[1].nhi_gone);
+	/* The unbind does not stop keeping on other NHIs. */
+	assert(state.register_enabled);
+	mutex_unlock(&state.rail_register_lock);
+}
+
 int main(void)
 {
 	test_keep();
@@ -725,8 +1094,12 @@ int main(void)
 	test_qp_today();
 	test_adopt();
 	test_unbound_paths();
-	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links)");
+	test_post_while_waiting();
+	test_kept_mads();
+	test_port_events();
+	test_shutdown();
+	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices)");
 	return 0;
 }
 '''
-run_c('device-keep', shim + lost_enum + '\n' + body + test)
+run_c('device-keep', shim + lost_enum + '\n' + unpost_enum + '\n' + body + test)
