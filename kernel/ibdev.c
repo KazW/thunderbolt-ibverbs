@@ -3469,18 +3469,100 @@ tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
 }
 
 /*
- * Moves a QP routed to another device's link off @rail, which is going
- * away. While another link to the same host is up, the QP binds to it and
- * keeps running: it stripes over all of that host's links
+ * What becomes of a QP bound to @rail, which is going away, when no other
+ * link to its host takes it (tbv_qp_sibling_rail_locked() is tried first
+ * unless KEEP).
+ */
+enum tbv_qp_link_lost {
+	/*
+	 * Nothing now: not bound to @rail; or its device is dying, and its
+	 * destroy drops the binding; or its device's own link is going away
+	 * too, and the next pass of the removal (tbv_peer_remove_rail() asks
+	 * again until the rail's references drop) finds the device kept or
+	 * dying.
+	 */
+	TBV_QP_LOST_KEEP,
+	/* ERR, bound back to its own device's link. */
+	TBV_QP_LOST_HOME,
+	/*
+	 * Its device has no link: unbound, it waits for a link to its host
+	 * (tbv_ibdev_unpark_work()), its sends counting retries meanwhile.
+	 */
+	TBV_QP_LOST_WAIT,
+	/* Its device has no link and the QP cannot wait: ERR, unbound. */
+	TBV_QP_LOST_UNBIND,
+};
+
+/*
+ * Decides for tbv_qp_release_foreign_rail(). A device without a rail that
+ * is not dying is kept registered while its NHI is present: its QPs move,
+ * wait or fail like those of any other device, but have no link of their
+ * device to go back to. Only a plain direct data QP waits: a GSI QP binds
+ * to its device's link alone, a routed one's relay is the routing table's,
+ * a DMA-BUF transfer runs on the bound rail, the far end of a loop cable
+ * back to this host is a link of this host, and one in ERR stays there.
+ */
+static enum tbv_qp_link_lost
+tbv_qp_link_lost_locked(const struct tbv_qp *tqp, const struct tbv_ibdev *dev,
+			const struct tbv_rail *rail)
+{
+	const struct tbv_rail *home = dev->rail;
+
+	lockdep_assert_held(&tqp->owner->lock);
+
+	if (tqp->rail != rail)
+		return TBV_QP_LOST_KEEP;
+	if (home)
+		return home != rail && !home->removing ? TBV_QP_LOST_HOME :
+							 TBV_QP_LOST_KEEP;
+	if (dev->dying)
+		return TBV_QP_LOST_KEEP;
+	if (tqp->type != IB_QPT_GSI && !READ_ONCE(tqp->route_dst) &&
+	    !tbv_dmabuf_verbs_enabled() &&
+	    READ_ONCE(tqp->state) != IB_QPS_ERR && rail->peer &&
+	    rail->peer->remote_host_known &&
+	    !tbv_peer_is_self_locked(rail->peer))
+		return TBV_QP_LOST_WAIT;
+	return TBV_QP_LOST_UNBIND;
+}
+
+/*
+ * Unbinds @tqp from @rail, noting the host @rail leads to for its paths
+ * meanwhile. The caller holds post_lock and state->lock, and drops the
+ * binding (whether it was counted is returned) after an RCU grace period.
+ */
+static bool tbv_qp_unbind_lost_rail_locked(struct tbv_qp *tqp,
+					   struct tbv_rail *rail)
+{
+	bool counted = tqp->rail_binding_counted;
+
+	lockdep_assert_held(&tqp->owner->lock);
+
+	tqp->last_host_known = rail->peer && rail->peer->remote_host_known;
+	if (tqp->last_host_known)
+		memcpy(tqp->last_host, rail->peer->remote_host_id,
+		       sizeof(tqp->last_host));
+	tqp->rail_binding_counted = false;
+	WRITE_ONCE(tqp->rail, NULL);
+	return counted;
+}
+
+/*
+ * Moves a QP off @rail, which is going away: a link of another device the
+ * QP was routed to, or its own device's link when the device is kept
+ * without one. While another link to the same host is up, the QP binds to
+ * it and keeps running: it stripes over all of that host's links
  * (tbv_collect_qp_paths_locked()) and sends again what @rail lost. Such a
  * QP's data and cancel paths follow tqp->rail only under state->lock, which
  * the swap holds, so the old binding is dropped at once (the readers
  * without it, under RCU, are for routed and DMA-BUF QPs, which are not
  * moved this way).
  * Without another link (or for a routed or DMA-BUF QP,
- * tbv_qp_sibling_rail_locked()) the QP goes to ERR and binds back to its
- * own device's rail. A QP whose own device is going away too keeps the
- * binding; its destroy drops it.
+ * tbv_qp_sibling_rail_locked()) tbv_qp_link_lost_locked() decides: the QP
+ * goes to ERR and binds back to its own device's rail, or, its device
+ * having none, waits unbound for a link to its host or goes to ERR
+ * unbound. A QP whose own device is going away too keeps the binding; its
+ * destroy drops it.
  */
 static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 					struct tbv_rail *rail)
@@ -3488,6 +3570,7 @@ static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 	struct tbv_ibdev *dev = container_of(tqp->base.device,
 					     struct tbv_ibdev, base);
 	struct tbv_state *state = tqp->owner;
+	enum tbv_qp_link_lost lost;
 	struct tbv_rail *home;
 	struct tbv_rail *next = NULL;
 	u32 next_peer_id = 0, next_rail_id = 0;
@@ -3497,8 +3580,8 @@ static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 
 	mutex_lock(&tqp->post_lock);
 	mutex_lock(&state->lock);
-	home = dev->rail;
-	if (tqp->rail == rail && home && home != rail && !home->removing)
+	lost = tbv_qp_link_lost_locked(tqp, dev, rail);
+	if (lost != TBV_QP_LOST_KEEP)
 		next = tbv_qp_sibling_rail_locked(tqp, dev, rail,
 						  &next_counted);
 	if (next) {
@@ -3507,9 +3590,25 @@ static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 		counted = tqp->rail_binding_counted;
 		WRITE_ONCE(tqp->rail, next);
 		tqp->rail_binding_counted = next_counted;
+	} else if (lost == TBV_QP_LOST_WAIT) {
+		counted = tbv_qp_unbind_lost_rail_locked(tqp, rail);
 	}
 	mutex_unlock(&state->lock);
 	mutex_unlock(&tqp->post_lock);
+	if (!next && lost == TBV_QP_LOST_WAIT) {
+		pr_info("qp %u: its link (peer %u rail %u) is going away and no other link reaches its host; QP waits for one\n",
+			tqp->base.qp_num, rail->peer->peer_id, rail->rail_id);
+		/* Not routed nor DMA-BUF, but the grace period is cheap here. */
+		synchronize_rcu();
+		tbv_rail_release_binding(rail, counted);
+		/*
+		 * Its sends go again now, and on every timeout: with no path
+		 * each counts a retry, so it ends in RETRY_EXC_ERR unless a
+		 * link to its host is back first.
+		 */
+		tbv_qp_schedule_timeout_now(tqp);
+		return;
+	}
 	if (next) {
 		pr_info("qp %u: its link (peer %u rail %u) is going away; QP moved to peer %u rail %u\n",
 			tqp->base.qp_num, rail->peer->peer_id, rail->rail_id,
@@ -3520,17 +3619,29 @@ static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 		return;
 	}
 
+	if (lost == TBV_QP_LOST_KEEP)
+		return;
 	tbv_qp_mark_error(tqp);
 
 	mutex_lock(&tqp->post_lock);
 	mutex_lock(&state->lock);
-	home = dev->rail;
-	if (tqp->rail == rail && home && home != rail && !home->removing) {
+	switch (tbv_qp_link_lost_locked(tqp, dev, rail)) {
+	case TBV_QP_LOST_HOME:
+		home = dev->rail;
 		refcount_inc(&home->refcnt);
 		counted = tqp->rail_binding_counted;
 		WRITE_ONCE(tqp->rail, home);
 		tqp->rail_binding_counted = false;
 		moved = true;
+		break;
+	case TBV_QP_LOST_WAIT:
+	case TBV_QP_LOST_UNBIND:
+		/* In ERR, or on its way there: nothing to wait for. */
+		counted = tbv_qp_unbind_lost_rail_locked(tqp, rail);
+		moved = true;
+		break;
+	case TBV_QP_LOST_KEEP:
+		break;
 	}
 	mutex_unlock(&state->lock);
 	mutex_unlock(&tqp->post_lock);
@@ -3638,6 +3749,97 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 			continue;
 		}
 		tbv_qp_release_foreign_rail(found, rail);
+		tbv_qp_put(found);
+	}
+}
+
+/*
+ * Whether @tqp, unbound, waits for a link to its host (TBV_QP_LOST_WAIT):
+ * open, not in ERR, a plain direct data QP whose last host is known.
+ */
+static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *tqp)
+{
+	lockdep_assert_held(&tqp->owner->lock);
+
+	return !tqp->rail && tqp->last_host_known &&
+	       tqp->type != IB_QPT_GSI && !READ_ONCE(tqp->route_dst) &&
+	       !tbv_dmabuf_verbs_enabled() &&
+	       READ_ONCE(tqp->state) != IB_QPS_ERR && !READ_ONCE(tqp->closing);
+}
+
+/*
+ * Binds @tqp, waiting unbound for a link to its host, to one that is up
+ * now, picked as for a new binding, and sends again at once what it had
+ * out. Writers of tqp->rail hold post_lock and state->lock; the QP had no
+ * binding to drop.
+ */
+static void tbv_qp_rebind_waiting(struct tbv_qp *tqp)
+{
+	struct tbv_ibdev *dev = tbv_to_ibdev(tqp->base.device);
+	struct tbv_state *state = tqp->owner;
+	struct tbv_rail *next = NULL;
+	struct tbv_peer *peer;
+	u32 peer_id = 0, rail_id = 0;
+	bool counted = false;
+
+	mutex_lock(&tqp->post_lock);
+	mutex_lock(&state->lock);
+	if (tbv_qp_waits_for_link_locked(tqp)) {
+		peer = tbv_pick_peer_for_host_locked(state, tqp->last_host,
+						     dev->rail ?
+						     dev->rail->peer : NULL,
+						     NULL, false, NULL, false);
+		if (peer)
+			next = tbv_select_peer_rail_locked(peer, false,
+							   &counted);
+	}
+	if (next) {
+		peer_id = next->peer->peer_id;
+		rail_id = next->rail_id;
+		tqp->rail_binding_counted = counted;
+		WRITE_ONCE(tqp->rail, next);
+	}
+	mutex_unlock(&state->lock);
+	mutex_unlock(&tqp->post_lock);
+	if (!next)
+		return;
+	pr_info("qp %u: a link to its host is up; QP bound to peer %u rail %u\n",
+		tqp->base.qp_num, peer_id, rail_id);
+	tbv_qp_schedule_timeout_now(tqp);
+}
+
+/*
+ * Queued whenever a rail is published or ready again: QPs waiting unbound
+ * for a link to their host (tbv_qp_release_foreign_rail()) bind to one if
+ * it is up. From the workqueue, so the rail-up paths, which run under
+ * other locks, take no QP's post_lock.
+ */
+static void tbv_ibdev_unpark_work(struct work_struct *work)
+{
+	struct tbv_state *state = container_of(work, struct tbv_state,
+					       ibdev_unpark_work);
+	unsigned long index = 0;
+
+	for (;;) {
+		struct tbv_qp *found = NULL;
+		struct tbv_qp *tqp;
+		unsigned long flags;
+
+		xa_lock_irqsave(&state->verbs_qps_xa, flags);
+		xa_for_each_start(&state->verbs_qps_xa, index, tqp, index) {
+			if (READ_ONCE(tqp->rail) || READ_ONCE(tqp->closing))
+				continue;
+			if (refcount_inc_not_zero(&tqp->refs)) {
+				found = tqp;
+				break;
+			}
+		}
+		xa_unlock_irqrestore(&state->verbs_qps_xa, flags);
+		if (!found)
+			return;
+
+		index++;
+		tbv_qp_rebind_waiting(found);
 		tbv_qp_put(found);
 	}
 }
@@ -12917,8 +13119,8 @@ static void tbv_ibdev_unregister(struct tbv_ibdev *dev)
 	ib_dealloc_device(&dev->base);
 }
 
-int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
-			 bool joined)
+static int __tbv_ibdev_rail_event(struct tbv_state *state,
+				  struct tbv_rail *rail, bool joined)
 {
 	struct tbv_ibdev *dev;
 	char name[IB_DEVICE_NAME_MAX];
@@ -13044,6 +13246,21 @@ int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 	mutex_unlock(&state->lock);
 	mutex_unlock(&state->rail_register_lock);
 	return 0;
+}
+
+int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
+			 bool joined)
+{
+	int ret = __tbv_ibdev_rail_event(state, rail, joined);
+
+	/*
+	 * A rail published, or ready again after a reset: QPs waiting for a
+	 * link to their host may take it.
+	 */
+	if (joined && state && rail && READ_ONCE(rail->ibdev) &&
+	    state->workqueue)
+		queue_work(state->workqueue, &state->ibdev_unpark_work);
+	return ret;
 }
 
 static bool tbv_ibdev_required_netdev_registered(struct tbv_state *state,
@@ -13223,6 +13440,7 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 	int ret;
 
 	INIT_LIST_HEAD(&state->ibdevs);
+	INIT_WORK(&state->ibdev_unpark_work, tbv_ibdev_unpark_work);
 	state->register_verbs = register_verbs;
 	if (!register_verbs)
 		return 0;
@@ -13332,6 +13550,7 @@ void tbv_ibdev_stop(struct tbv_state *state)
 			tbv_ibdev_unregister(dev);
 		}
 	} while (dev);
+	cancel_work_sync(&state->ibdev_unpark_work);
 
 	if (state->workqueue)
 		flush_workqueue(state->workqueue);

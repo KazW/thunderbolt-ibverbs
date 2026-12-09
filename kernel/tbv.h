@@ -681,6 +681,8 @@ struct tbv_state {
 	 * rail_register_lock: unregistration and netdev changes walk it.
 	 */
 	struct list_head ibdevs;
+	/* Binds QPs waiting without a rail to a link that came up (ibdev.c). */
+	struct work_struct ibdev_unpark_work;
 	/* Rail removals handed to teardown_work, still waiting for refs. */
 	atomic_t deferred_rail_teardowns;
 };
