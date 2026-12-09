@@ -33,15 +33,16 @@
  * unreachable when there is none. The direct entry of a neighbour reached
  * only over exclusive links still gives its node id and GIDs. The FIB
  * never lists an exclusive rail, so no host learns a transit route over
- * one, and a QP to a host behind one finds no route at once. The relay
- * refuses, as a last check, any frame into or out of an exclusive rail
- * whose source or destination is not one of the two hosts
- * (relay_drop_exclusive, and per rail relay_exclusive_refused), and a
- * routed frame for this host that comes in on one from a third host is
- * dropped (endpoint_drop_exclusive). Either end setting it keeps transit
- * off, against a neighbour that ignores it too: the other end learns it
- * from the flag. Set
- * it at both ends all the same: each end knows only its own names.
+ * one, and a QP to a host behind one finds no route at once. Routed QPs
+ * bind to, and send every frame over, rails that carry routes only. As a
+ * last check, the relay refuses any frame that comes in on an exclusive
+ * rail and does not go between the two hosts (relay_drop_exclusive, and
+ * per rail relay_exclusive_refused) and its pick skips exclusive rails,
+ * and a routed frame for this host that comes in on one from a third host
+ * is dropped (endpoint_drop_exclusive). Either end setting it keeps
+ * transit off, against a neighbour that ignores it too: the other end
+ * learns it from the flag. Set it at both ends all the same: each end
+ * knows only its own names.
  *
  * Links are named two ways. By port: the PCI address of the local NHI
  * (USB4 host interface) and the XDomain route of the remote host from that
@@ -62,9 +63,10 @@
  * names with the rails each matches, then each rail with its names and
  * state). A change applies at once: the FIB is rebuilt, the neighbours are
  * told, and routed QPs whose next hop is now behind an exclusive link move
- * to ERR. A name that matches no link is warned
- * about, at once after a change and TBV_ROUTE_EXCL_GRACE_MS after load,
- * then once a minute.
+ * to ERR, and those bound to a link that turned exclusive to another link
+ * to their next hop, or to ERR without one. A name that matches no link is
+ * warned about, at once after a change and TBV_ROUTE_EXCL_GRACE_MS after
+ * load, then once a minute.
  *
  * Not done: a "soft" mode, where an exclusive link carries transit only
  * when no other path exists, would advertise such routes with a metric
@@ -241,8 +243,6 @@ void tbv_route_rail_down(struct tbv_state *state, struct tbv_rail *rail);
  * Caller holds state->lock.
  */
 bool tbv_route_rail_heard_locked(const struct tbv_rail *rail);
-/* Whether any link to neighbour @host may carry routed frames now. */
-bool tbv_route_host_heard_locked(struct tbv_state *state, const u8 host[16]);
 /* Whether either end set @path's link exclusive; any context. */
 bool tbv_route_path_exclusive(const struct tbv_path *path);
 /* A new rail of @rail->peer: whether its link is set exclusive here. */

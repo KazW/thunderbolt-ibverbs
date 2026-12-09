@@ -2807,11 +2807,13 @@ static bool tbv_rail_bindable_locked(struct tbv_rail *rail)
 }
 
 /*
- * The least loaded published, data-ready rail of one peer. Takes a rail
- * reference and counts the QP binding.
+ * The least loaded published, data-ready rail of one peer; for a @routed
+ * QP, among those that carry routes now (tbv_route_rail_heard_locked(),
+ * so never one of an exclusive link). Takes a rail reference and counts
+ * the QP binding.
  */
 static struct tbv_rail *
-tbv_select_peer_rail_locked(struct tbv_peer *peer, bool *counted)
+tbv_select_peer_rail_locked(struct tbv_peer *peer, bool routed, bool *counted)
 {
 	struct tbv_rail *rail;
 	struct tbv_rail *best = NULL;
@@ -2830,7 +2832,8 @@ tbv_select_peer_rail_locked(struct tbv_peer *peer, bool *counted)
 		u32 pending;
 		u32 rr_distance;
 
-		if (!tbv_rail_bindable_locked(rail))
+		if (!tbv_rail_bindable_locked(rail) ||
+		    (routed && !tbv_route_rail_heard_locked(rail)))
 			continue;
 
 		qps = max_t(int, atomic_read(&rail->native_qp_bind_count), 0);
@@ -2881,7 +2884,7 @@ tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
 
 	if (!home->peer)
 		return NULL;
-	return tbv_select_peer_rail_locked(home->peer, counted);
+	return tbv_select_peer_rail_locked(home->peer, false, counted);
 }
 
 static void tbv_rail_release_binding(struct tbv_rail *rail, bool counted)
@@ -3017,15 +3020,16 @@ static bool tbv_resolve_dest_host_locked(struct tbv_state *state,
 }
 
 /*
- * The link (peer) to @host for a QP: one with a bindable rail, those on
- * @home's NHI first, then the one with the fewest bound QPs, not counting
- * the QP's own binding (@own, @own_counted). Never @skip.
+ * The link (peer) to @host for a QP: one with a bindable rail (for a
+ * @routed QP, one that carries routes now, as tbv_select_peer_rail_locked()
+ * takes), those on @home's NHI first, then the one with the fewest bound
+ * QPs, not counting the QP's own binding (@own, @own_counted). Never @skip.
  */
 static struct tbv_peer *
 tbv_pick_peer_for_host_locked(struct tbv_state *state, const u8 host[16],
 			      const struct tbv_peer *home,
 			      const struct tbv_rail *own, bool own_counted,
-			      const struct tbv_peer *skip)
+			      const struct tbv_peer *skip, bool routed)
 {
 	struct tbv_peer *chosen = NULL;
 	bool chosen_near = false;
@@ -3046,7 +3050,8 @@ tbv_pick_peer_for_host_locked(struct tbv_state *state, const u8 host[16],
 		list_for_each_entry(rail, &pos->rails, node) {
 			qps += max_t(int,
 				     atomic_read(&rail->native_qp_bind_count), 0);
-			ready |= tbv_rail_bindable_locked(rail);
+			ready |= tbv_rail_bindable_locked(rail) &&
+				 (!routed || tbv_route_rail_heard_locked(rail));
 		}
 		if (!ready)
 			continue;
@@ -3165,17 +3170,6 @@ static bool tbv_qp_prepare_dest(struct tbv_ibdev *dev,
 }
 
 /*
- * Whether routed frames may go to @peer's host: over any link to it, as
- * the QP's frames do (tbv_collect_qp_paths_locked()). @peer's own link may
- * be exclusive while another link to the same host is not.
- */
-static bool tbv_peer_multihop_locked(const struct tbv_peer *peer)
-{
-	return peer->remote_host_known &&
-	       tbv_route_host_heard_locked(peer->state, peer->remote_host_id);
-}
-
-/*
  * When the QP's destination host has no usable direct link, or a test rule
  * sends its traffic through a neighbour (route_force in debugfs), the QP is
  * routed: bound to the links of the next hop (@via), with @dst and @via
@@ -3274,7 +3268,8 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 		dst_node = tbv_route_host_node_locked(state, host);
 
 	chosen = tbv_pick_peer_for_host_locked(state, host, home, tqp->rail,
-					       tqp->rail_binding_counted, NULL);
+					       tqp->rail_binding_counted, NULL,
+					       false);
 	ret = tbv_qp_route_locked(tqp, state, dst_node, chosen != NULL,
 				  via, route_dst, route_via, route_bw_mbps);
 	if (ret) {
@@ -3283,11 +3278,12 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 		return ret;
 	}
 	if (*route_dst) {
+		/* A link that carries routes, never an exclusive one. */
 		chosen = tbv_pick_peer_for_host_locked(state, via, home,
 						       tqp->rail,
 						       tqp->rail_binding_counted,
-						       NULL);
-		if (!chosen || !tbv_peer_multihop_locked(chosen)) {
+						       NULL, true);
+		if (!chosen) {
 			pr_warn_ratelimited("qp %u: no multi-hop link to relay host %16phN\n",
 					    tqp->base.qp_num, via);
 			*route_dst = 0;
@@ -3303,7 +3299,7 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 	if (chosen == tqp->rail->peer)
 		return 0;
 
-	rail = tbv_select_peer_rail_locked(chosen, counted);
+	rail = tbv_select_peer_rail_locked(chosen, *route_dst, counted);
 	if (!rail)
 		return -ENETUNREACH;
 	pr_debug("qp %u: bound to peer %u rail %u for host %16phN\n",
@@ -3379,10 +3375,10 @@ tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
 					     rail->peer->remote_host_id, home,
 					     rail, tqp->rail_binding_counted,
 					     tbv_loop_cable_other_end_locked(
-						     tqp->owner, rail));
+						     tqp->owner, rail), false);
 	if (!peer)
 		return NULL;
-	return tbv_select_peer_rail_locked(peer, counted);
+	return tbv_select_peer_rail_locked(peer, false, counted);
 }
 
 /*
@@ -3557,9 +3553,87 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 }
 
 /*
+ * For a routed QP whose bound link turned exclusive: a referenced, counted
+ * rail of a link to the same next hop that carries routes now, picked as
+ * for a new binding (*@lost false); or NULL with *@lost true when there is
+ * none. NULL with *@lost false: the QP keeps its binding (not routed, or
+ * its link is not exclusive).
+ */
+static struct tbv_rail *
+tbv_qp_routed_rebind_rail_locked(struct tbv_qp *tqp,
+				 const struct tbv_peer *home, bool *counted,
+				 bool *lost)
+{
+	struct tbv_rail *rail = tqp->rail;
+	struct tbv_peer *peer;
+
+	lockdep_assert_held(&tqp->owner->lock);
+
+	*counted = false;
+	*lost = false;
+	if (!READ_ONCE(tqp->route_dst) || !rail || !rail->peer ||
+	    !rail->peer->remote_host_known ||
+	    !tbv_route_path_exclusive(&rail->path))
+		return NULL;
+	peer = tbv_pick_peer_for_host_locked(tqp->owner,
+					     rail->peer->remote_host_id, home,
+					     rail, tqp->rail_binding_counted,
+					     NULL, true);
+	rail = peer ? tbv_select_peer_rail_locked(peer, true, counted) : NULL;
+	*lost = !rail;
+	return rail;
+}
+
+/*
+ * Moves a routed QP off a link that turned exclusive to another link to
+ * its next hop (its frames already keep off the old one). Returns false
+ * when there is none: the caller moves it to ERR.
+ */
+static bool tbv_qp_rebind_routed(struct tbv_qp *tqp)
+{
+	struct tbv_ibdev *dev = container_of(tqp->base.device,
+					     struct tbv_ibdev, base);
+	struct tbv_state *state = tqp->owner;
+	struct tbv_rail *old = NULL;
+	struct tbv_rail *next;
+	bool old_counted = false;
+	bool counted;
+	bool lost;
+
+	mutex_lock(&tqp->post_lock);
+	mutex_lock(&state->lock);
+	next = tbv_qp_routed_rebind_rail_locked(tqp,
+						dev->rail ? dev->rail->peer :
+						NULL, &counted, &lost);
+	if (next) {
+		old = tqp->rail;
+		old_counted = tqp->rail_binding_counted;
+		WRITE_ONCE(tqp->rail, next);
+		tqp->rail_binding_counted = counted;
+	}
+	mutex_unlock(&state->lock);
+	mutex_unlock(&tqp->post_lock);
+	if (!old)
+		return !lost;
+
+	pr_info("qp %u: its link (peer %u rail %u) is exclusive now; routed QP moved to peer %u rail %u\n",
+		tqp->base.qp_num, old->peer->peer_id, old->rail_id,
+		next->peer->peer_id, next->rail_id);
+	/* RX and post paths read tqp->rail without locks: let them finish. */
+	wait_event_timeout(tqp->refs_wait, refcount_read(&tqp->refs) <= 2,
+			   msecs_to_jiffies(1000));
+	tbv_rail_release_binding(old, old_counted);
+	/* What it had queued on the old link goes again on the new one. */
+	tbv_qp_schedule_timeout_now(tqp);
+	return true;
+}
+
+/*
  * After the routing table changed: routed QPs whose relay is no longer a
  * neighbour, or whose destination is no longer reachable, go to ERR, so
- * their work requests fail now instead of after their retries.
+ * their work requests fail now instead of after their retries. Those
+ * bound to a link that turned exclusive move to another link to their
+ * relay, or go to ERR without one.
  */
 void tbv_ibdev_check_routed_qps(struct tbv_state *state)
 {
@@ -3590,6 +3664,8 @@ void tbv_ibdev_check_routed_qps(struct tbv_state *state)
 						   READ_ONCE(found->route_dst),
 						   READ_ONCE(found->route_via));
 		mutex_unlock(&state->lock);
+		if (ok)
+			ok = tbv_qp_rebind_routed(found);
 		if (!ok && tbv_qp_mark_error(found)) {
 			if (state->route)
 				atomic64_inc(&state->route->qp_route_lost);
@@ -3813,7 +3889,7 @@ tbv_select_gsi_path_locked(struct tbv_qp *tqp, const union ib_gid *dgid,
 	    tbv_resolve_dest_host_locked(tqp->owner, dgid, local, home, host,
 					 &gid_missed)) {
 		peer = tbv_pick_peer_for_host_locked(tqp->owner, host, home,
-						     NULL, false, NULL);
+						     NULL, false, NULL, false);
 		if (peer && peer != home)
 			list_for_each_entry(rail, &peer->rails, node) {
 				/* MADs are taken in by the rail's ib_device. */
@@ -3854,11 +3930,18 @@ static void tbv_native_control_path_score(struct tbv_path *path,
 			 U32_MAX : (u32)control_pending;
 }
 
+/*
+ * A rail of the QP's own link for its ACKs, NAKs, RNRs and other control
+ * frames: the least loaded ready one; for a routed QP, among those that
+ * carry routes now (these frames carry the route header too, and never
+ * cross an exclusive link). Returns a referenced path.
+ */
 static struct tbv_path *
 tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 					     struct tbv_path *rx_path)
 {
 	struct tbv_peer *peer = tqp->rail->peer;
+	bool routed = READ_ONCE(tqp->route_dst);
 	struct tbv_rail *rail;
 	struct tbv_rail *best = NULL;
 	u32 best_data_score = U32_MAX;
@@ -3870,7 +3953,8 @@ tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 		u32 data_score;
 		u32 control_score;
 
-		if (!tbv_rail_get_data_ready_locked(rail))
+		if ((routed && !tbv_route_rail_heard_locked(rail)) ||
+		    !tbv_rail_get_data_ready_locked(rail))
 			continue;
 
 		tbv_native_control_path_score(&rail->path, &data_score,
@@ -3893,7 +3977,7 @@ tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 	if (best)
 		return &best->path;
 
-	/* No rail of this link is ready: use the host's other links. */
+	/* No rail of this link will do: use the host's other links. */
 	{
 		struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS];
 		u32 count;
@@ -3970,14 +4054,18 @@ tbv_select_read_response_path(struct tbv_state *state, struct tbv_qp *tqp,
 
 	/*
 	 * A routed QP's responses take its own links: the request may have
-	 * come over a link to another host on an asymmetric route.
+	 * come over a link to another host on an asymmetric route, or over
+	 * an exclusive one (an older neighbour, a frame in flight when it was
+	 * set). The rail's route state is read without state->lock, as the
+	 * relay reads it.
 	 */
 	if (rx_path && tbv_rail_data_ready(rx_path->rail) &&
 	    !rx_path->rail->removing &&
 	    (!READ_ONCE(tqp->route_dst) ||
 	     (rx_path->rail->peer->remote_host_known &&
 	      !memcmp(rx_path->rail->peer->remote_host_id,
-		      tqp->rail->peer->remote_host_id, 16))))
+		      tqp->rail->peer->remote_host_id, 16) &&
+	      tbv_route_rail_heard_locked(rx_path->rail))))
 		return rx_path;
 
 	mutex_lock(&state->lock);

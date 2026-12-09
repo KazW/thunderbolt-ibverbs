@@ -155,11 +155,6 @@ static u32 tbv_route_link_bw_locked(struct tbv_state *state, const u8 host[16],
 	return min_t(u64, bw, U32_MAX - 1);
 }
 
-bool tbv_route_host_heard_locked(struct tbv_state *state, const u8 host[16])
-{
-	return tbv_route_link_bw_locked(state, host, true);
-}
-
 /*
  * Neighbour @host's "last transit heard" time: the latest ROUTE frame heard
  * on a rail of a link to it that is not set exclusive at either end and is

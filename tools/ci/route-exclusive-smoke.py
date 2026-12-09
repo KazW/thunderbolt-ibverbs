@@ -18,6 +18,7 @@ route_c = (ROOT / 'kernel/route.c').read_text()
 relay_c = (ROOT / 'kernel/relay.c').read_text()
 peer_c = (ROOT / 'kernel/peer.c').read_text()
 rail_c = (ROOT / 'kernel/rail.c').read_text()
+ibdev_c = (ROOT / 'kernel/ibdev.c').read_text()
 
 
 def func(source, name):
@@ -57,7 +58,7 @@ route_body = funcs(route_c, (
     'tbv_route_path_exclusive', 'tbv_route_rail_live_locked',
     'tbv_route_rail_heard_locked', 'tbv_route_peer_is_self_locked',
     'tbv_route_peer_to_locked', 'tbv_route_link_bw_locked',
-    'tbv_route_host_heard_locked', 'tbv_route_transit_heard_at_locked',
+    'tbv_route_transit_heard_at_locked',
     'tbv_route_transit_heard_locked', 'tbv_route_entry_del',
     'tbv_route_pick_locked', 'tbv_route_best_locked',
     'tbv_route_best_transit_locked', 'tbv_route_is_best_locked',
@@ -84,6 +85,25 @@ route_body = funcs(route_c, (
 # The rail comes from production code too, so the hook that marks it is run.
 peer_body = funcs(rail_c, ('tbv_rail_key_cmp',)) + '\n\n' + \
     funcs(peer_c, ('tbv_peer_add_rail',))
+
+# How a QP binds and which rails its frames take (ibdev.c).
+ibdev_body = funcs(ibdev_c, (
+    'tbv_rail_get_data_ready_locked', 'tbv_rail_pending_data_frames',
+    'tbv_qp_rr_distance', 'tbv_rail_bindable_locked',
+    'tbv_select_peer_rail_locked', 'tbv_peer_is_self_locked',
+    'tbv_peer_same_nhi', 'tbv_pick_peer_for_host_locked',
+    'tbv_qp_routed_rebind_rail_locked', 'tbv_collect_peer_data_paths_locked',
+    'tbv_collect_native_data_paths_for_qp_locked',
+    'tbv_collect_qp_paths_locked', 'tbv_pick_least_loaded_path',
+    'tbv_select_native_data_path_for_qp_locked',
+    'tbv_native_control_path_score',
+    'tbv_select_native_control_path_for_qp_locked',
+    'tbv_select_read_response_path',
+))
+# A routed QP bound to a link that turned exclusive moves (ibdev.c).
+assert re.search(r'if \(ok\)\s*ok = tbv_qp_rebind_routed\(found\);',
+                 func(ibdev_c, 'tbv_ibdev_check_routed_qps')), \
+    'ibdev.c: tbv_ibdev_check_routed_qps() must rebind routed QPs'
 
 # What the C below cannot run, checked in the source: RX hands a routed
 # frame for this host to the verbs layer only past the exclusive check.
@@ -133,6 +153,8 @@ typedef int64_t s64;
 #define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define struct_size(p, m, n) (sizeof(*(p)) + (size_t)(n) * sizeof((p)->m[0]))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define TBV_NATIVE_MAX_DATA_PATHS 8
 #define GFP_KERNEL 0
 #define GFP_ATOMIC 0
 #define kzalloc(size, gfp) calloc(1, size)
@@ -224,6 +246,13 @@ static int atomic_xchg(atomic_t *v, int n)
 #define atomic64_add(n, v) ((v)->counter += (n))
 typedef struct { int refs; } refcount_t;
 #define refcount_inc(r) ((r)->refs++)
+static bool refcount_inc_not_zero(refcount_t *r)
+{
+	if (!r->refs)
+		return false;
+	r->refs++;
+	return true;
+}
 typedef int spinlock_t;
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
@@ -298,6 +327,14 @@ struct tbv_path {
 	atomic_t relay_queued;
 	u32 tx_data_queued;
 	u32 tx_control_queued;
+	/* What ibdev.c weighs paths by. */
+	bool rx_dead;
+	atomic64_t data_tx_enqueued;
+	atomic64_t data_tx_completed;
+	atomic64_t control_tx_enqueued;
+	atomic64_t control_tx_completed;
+	spinlock_t tx_lock;
+	u32 tx_claimed;
 	/* The fake fabric: the far end, and what left here. */
 	struct tbv_path *wire;
 	struct tbv_state *owner;
@@ -311,6 +348,9 @@ struct tbv_path {
 };
 
 struct tbv_peer;
+struct tbv_ibdev { int unused; };
+struct tb { int unused; };
+struct tb_xdomain { struct tb *tb; };
 
 struct tbv_rail {
 	struct list_head node;
@@ -335,6 +375,7 @@ struct tbv_rail {
 	u32 native_tunnel_attempts;
 	bool native_ready_sent;
 	bool native_remote_ready;
+	struct tbv_ibdev *ibdev;
 };
 
 struct tbv_peer {
@@ -346,6 +387,8 @@ struct tbv_peer {
 	u8 remote_host_id[16];
 	struct ida rail_ids;
 	u32 nr_rails;
+	struct tb_xdomain *xd;
+	u32 native_qp_rr_rail_id;
 	/* What the kernel reads from the NHI's PCI device and the XDomain. */
 	u8 test_bus;
 	u8 test_uuid[16];
@@ -366,6 +409,33 @@ static bool tbv_rail_data_ready(const struct tbv_rail *rail)
 {
 	return rail && rail->ready;
 }
+
+/* What ibdev.c binds and sends with. */
+struct tbv_qp {
+	struct tbv_state *owner;
+	struct tbv_rail *rail;
+	u16 route_dst;
+	bool rail_binding_counted;
+};
+
+static bool tbv_dmabuf_verbs_enabled(void)
+{
+	return false;
+}
+
+static bool tbv_dmabuf_rail_ready(struct tbv_rail *rail)
+{
+	return true;
+}
+
+static bool tbv_path_tx_busy(struct tbv_path *path)
+{
+	return false;
+}
+
+static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
+				       struct tbv_path **paths, u32 max_paths,
+				       bool any);
 
 static void tbv_rail_put(struct tbv_rail *rail)
 {
@@ -477,6 +547,8 @@ static bool tbv_relay_test_drop(struct tbv_route_state *rs)
 test = r'''
 struct host {
 	struct tbv_state st;
+	/* One per NHI (PCI bus). */
+	struct tb nhi[256];
 	u8 id[16];
 	u8 gid[16];
 	u16 node;
@@ -515,6 +587,7 @@ static struct tbv_rail *rail_new(struct host *h, struct tbv_peer *peer,
 	r->ready = true;
 	r->link_speed = 40;
 	r->link_width = 2;
+	r->ibdev = (struct tbv_ibdev *)&h->nhi[0];
 	return r;
 }
 
@@ -537,6 +610,8 @@ static struct tbv_peer *peer_new(struct host *h, struct host *to, u8 bus,
 	p->remote_host_known = true;
 	memcpy(p->remote_host_id, to->id, 16);
 	p->test_bus = bus;
+	p->xd = calloc(1, sizeof(*p->xd));
+	p->xd->tb = &h->nhi[bus];
 	p->test_uuid[0] = to->id[0];
 	p->test_uuid[1] = far_bus;
 	memcpy(p->test_uuid + 2, tail, sizeof(tail));
@@ -598,6 +673,7 @@ static void host_free(struct host *h)
 			free(r);
 		}
 		list_del(&p->node);
+		free(p->xd);
 		free(p);
 	}
 	free(rs);
@@ -1010,7 +1086,6 @@ static void mixed(void)
 	assert(fib_entry(&A, &B) && fib_lists(&A, &B, ab2));
 	assert(reachable(&A, &C, &B) && reachable(&C, &A, &B));
 	mutex_lock(&A.st.lock);
-	assert(tbv_route_host_heard_locked(&A.st, B.id));
 	assert(!tbv_route_rail_heard_locked(ab1->rail));
 	assert(tbv_route_rail_heard_locked(ab2->rail));
 	mutex_unlock(&A.st.lock);
@@ -1678,6 +1753,117 @@ static void local_drop(void)
 	done();
 }
 
+static void unbind(struct tbv_rail *rail, bool counted)
+{
+	if (counted)
+		atomic_dec(&rail->native_qp_bind_count);
+	tbv_rail_put(rail);
+}
+
+/* @path was returned referenced: whether it is a rail of @peer. */
+static bool put_on(struct tbv_path *path, struct tbv_peer *peer)
+{
+	bool on = path && path->rail->peer == peer;
+
+	if (path)
+		tbv_rail_put(path->rail);
+	return on;
+}
+
+/*
+ * As the MS-S1 pair with a PX13: A - B over an exclusive cable (set at A)
+ * on B's NHI 67, where B's verbs device is, and a normal cable on NHI c6;
+ * P behind A. On B, a direct QP to A may bind to and send over either
+ * cable; a QP routed to P through A binds to the normal one only, and its
+ * control frames, data and READ responses never take the exclusive one,
+ * even when it was bound there before the cable turned exclusive, until
+ * it moves. Without the normal cable it has nowhere to go (ERR).
+ */
+static void qp_paths(void)
+{
+	struct host A, B, P;
+	struct tbv_path *ab1, *ba1, *ab2, *ba2, *pa, *ap;
+	struct tbv_peer *b1, *b2;
+	struct tbv_qp routed, direct, routed2;
+	struct tbv_path *path;
+	struct tbv_rail *rail;
+	bool counted, lost, sel;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&P, 0xe0, 0x0e);
+	use(3, &A, &B, &P);
+	excl(&A, "add 0000:67:00.0/1");
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab1, &ba1);
+	cable(&A, 0xc6, 2, &B, 0xc6, 2, &ab2, &ba2);
+	cable(&P, 0x63, 1, &A, 0xc7, 2, &pa, &ap);
+	rounds(8);
+	assert(reachable(&B, &P, &A));
+	b1 = ba1->rail->peer;
+	b2 = ba2->rail->peer;
+	routed = (struct tbv_qp){ .owner = &B.st, .rail = ba1->rail,
+				  .route_dst = P.node };
+	direct = (struct tbv_qp){ .owner = &B.st, .rail = ba1->rail };
+	routed2 = (struct tbv_qp){ .owner = &B.st, .rail = ba2->rail,
+				   .route_dst = P.node };
+
+	mutex_lock(&B.st.lock);
+	/* Binding: the near cable for a direct QP, the normal one if routed. */
+	assert(tbv_pick_peer_for_host_locked(&B.st, A.id, b1, NULL, false,
+					     NULL, false) == b1);
+	assert(tbv_pick_peer_for_host_locked(&B.st, A.id, b1, NULL, false,
+					     NULL, true) == b2);
+	assert(!tbv_select_peer_rail_locked(b1, true, &counted) && !counted);
+	rail = tbv_select_peer_rail_locked(b2, true, &counted);
+	assert(rail && rail->peer == b2 && counted);
+	unbind(rail, counted);
+	rail = tbv_select_peer_rail_locked(b1, false, &counted);
+	assert(rail && rail->peer == b1 && counted);
+	unbind(rail, counted);
+	/* Control frames (ACK, NAK, RNR) and data of a QP bound to cable 1. */
+	path = tbv_select_native_control_path_for_qp_locked(&routed, ba1);
+	assert(put_on(path, b2));
+	path = tbv_select_native_control_path_for_qp_locked(&direct, ba1);
+	assert(put_on(path, b1));
+	path = tbv_select_native_data_path_for_qp_locked(&routed);
+	assert(put_on(path, b2));
+	path = tbv_select_native_data_path_for_qp_locked(&direct);
+	assert(path == ba1 && put_on(path, b1));
+	/* It moves to cable 2; a direct QP, or one on cable 2, stays. */
+	rail = tbv_qp_routed_rebind_rail_locked(&routed, b1, &counted, &lost);
+	assert(rail && rail->peer == b2 && counted && !lost);
+	unbind(rail, counted);
+	assert(!tbv_qp_routed_rebind_rail_locked(&direct, b1, &counted, &lost) &&
+	       !lost && !counted);
+	assert(!tbv_qp_routed_rebind_rail_locked(&routed2, b1, &counted,
+						 &lost) && !lost);
+	mutex_unlock(&B.st.lock);
+
+	/* READ responses to a request that came in on cable 1. */
+	path = tbv_select_read_response_path(&B.st, &routed, ba1, &sel);
+	assert(sel && put_on(path, b2));
+	path = tbv_select_read_response_path(&B.st, &direct, ba1, &sel);
+	assert(path == ba1 && !sel);
+	path = tbv_select_read_response_path(&B.st, &routed, ba2, &sel);
+	assert(path == ba2 && !sel);
+
+	/* Cable 2 goes: nothing left for the routed QP. */
+	unplug(ba2);
+	mutex_lock(&B.st.lock);
+	assert(!tbv_pick_peer_for_host_locked(&B.st, A.id, b1, NULL, false,
+					      NULL, true));
+	assert(!tbv_qp_routed_rebind_rail_locked(&routed, b1, &counted,
+						 &lost) && lost && !counted);
+	assert(!tbv_select_native_control_path_for_qp_locked(&routed, ba1));
+	assert(!tbv_select_native_data_path_for_qp_locked(&routed));
+	path = tbv_select_native_control_path_for_qp_locked(&direct, NULL);
+	assert(put_on(path, b1));
+	mutex_unlock(&B.st.lock);
+	path = tbv_select_read_response_path(&B.st, &routed, ba1, &sel);
+	assert(!path && !sel);
+	done();
+}
+
 int main(void)
 {
 	/* ROUTE_EXCLUSIVE_ONLY=<name>: one scenario, as for mutant runs. */
@@ -1698,11 +1884,12 @@ int main(void)
 	RUN("overflow", overflow());
 	RUN("host-id", host_id());
 	RUN("local-drop", local_drop());
+	RUN("qp-paths", qp_paths());
 #undef RUN
-	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing, local delivery over an exclusive link)");
+	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing, local delivery over an exclusive link, routed QP binding and control paths)");
 	return 0;
 }
 '''
 
 run_c('route-exclusive', shim + route_body + '\n\n' + relay_body + '\n\n' +
-      peer_body + test)
+      peer_body + '\n\n' + ibdev_body + test)
