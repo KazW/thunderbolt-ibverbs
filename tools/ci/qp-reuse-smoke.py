@@ -248,7 +248,9 @@ static int tbv_validate_modify_qp_locked(struct tbv_qp *q, struct ib_qp_attr *a,
 { *cur = q->state; *next = (mask & IB_QP_STATE) ? a->qp_state : q->state; return 0; }
 static void tbv_rail_release_binding(struct tbv_rail *r, bool c) { (void)r; (void)c; }
 static void tbv_qp_flush_error(struct tbv_qp *q, u32 g) { (void)g; q->flushes++; }
-static void tbv_qp_reset_finish(struct tbv_qp *q) { q->resets++; }
+static u32 reset_finish_gen;
+static void tbv_qp_reset_finish(struct tbv_qp *q, u32 g)
+{ q->resets++; reset_finish_gen = g; }
 static void tbv_qp_advertise_recv_credits(struct tbv_qp *q) { q->adverts++; }
 '''
 test = r'''
@@ -408,6 +410,23 @@ int main(void)
 	qp.remote_recv_credits = 0;
 	tbv_qp_return_remote_recv_credit(&qp, credit_gen);
 	assert(qp.remote_recv_credits == 0);
+
+	/*
+	 * modify_qp(RESET) finishes the reset for the generation it
+	 * started, so a newer reset meanwhile is left alone.
+	 */
+	{
+		struct ib_qp_attr attr = { .qp_state = IB_QPS_RESET };
+		u32 before = qp.reset_gen;
+
+		INIT_LIST_HEAD(&qp.pending_sends);
+		INIT_LIST_HEAD(&qp.pending_reads);
+		INIT_LIST_HEAD(&qp.pending_read_resps);
+		qp.state = IB_QPS_RTS;
+		assert(!tbv_modify_qp(&qp.base, &attr, IB_QP_STATE, NULL));
+		assert(qp.resets == 1 && qp.reset_gen == before + 1 &&
+		       reset_finish_gen == before + 1);
+	}
 
 	test_rdma_read_reset_gen();
 	test_modify_qp_dest_qpn_early_credits();

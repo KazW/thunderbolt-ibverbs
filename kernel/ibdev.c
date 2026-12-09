@@ -749,7 +749,7 @@ static void tbv_rx_fail_active_write_locked(struct tbv_state *state,
 						enum ib_wc_status status);
 static void tbv_qp_flush_error(struct tbv_qp *tqp, u32 gen);
 static void tbv_qp_recv_flush_work(struct work_struct *work);
-static void tbv_qp_reset_finish(struct tbv_qp *tqp);
+static void tbv_qp_reset_finish(struct tbv_qp *tqp, u32 reset_gen);
 static void tbv_qp_flush_sq(struct tbv_qp *tqp);
 static void tbv_rx_drop_reorder_msg_locked(struct tbv_state *state,
 					   struct tbv_qp *tqp,
@@ -4846,7 +4846,7 @@ out_unlock:
 	if (flush_error)
 		tbv_qp_flush_error(tqp, gen);
 	if (reset)
-		tbv_qp_reset_finish(tqp);
+		tbv_qp_reset_finish(tqp, gen);
 	if (attr_mask & (IB_QP_STATE | IB_QP_DEST_QPN))
 		tbv_qp_advertise_recv_credits(tqp);
 	return 0;
@@ -9424,8 +9424,13 @@ static void tbv_qp_recv_flush_work(struct work_struct *work)
  * without WCs, the message it was taking, the out-of-order ones it held,
  * the ACKs it remembered for duplicates and those it sent them again
  * (reack): none belongs to the QP used again.
+ * @reset_gen is the generation this reset started. A newer reset (another
+ * modify_qp at once, a caller's error) runs all of this itself, after it
+ * started its generation, and the QP may be in use again in it by now:
+ * the flushes and the wipe are left to that reset then, and checked again
+ * under rx_lock, as a reset can start while they run.
  */
-static void tbv_qp_reset_finish(struct tbv_qp *tqp)
+static void tbv_qp_reset_finish(struct tbv_qp *tqp, u32 reset_gen)
 {
 	bool error_canceled = cancel_work_sync(&tqp->error_work);
 	bool flush_canceled = cancel_work_sync(&tqp->recv_flush_work);
@@ -9436,17 +9441,21 @@ static void tbv_qp_reset_finish(struct tbv_qp *tqp)
 
 	wake_up_all(&tqp->credit_wait);
 	mutex_lock(&tqp->flush_mutex);
-	/* A DMA-BUF receive armed before the reset ends first (no WC). */
-	tbv_dmabuf_cancel_recv(tqp);
-	tbv_qp_flush_sq(tqp);
+	if (reset_gen == tbv_qp_reset_gen(tqp)) {
+		/* A DMA-BUF receive armed before the reset ends (no WC). */
+		tbv_dmabuf_cancel_recv(tqp);
+		tbv_qp_flush_sq(tqp);
 
-	mutex_lock(&tqp->rx_lock);
-	tbv_qp_flush_active_rx(tqp);
-	tbv_qp_flush_reorder(tqp);
-	memset(tqp->ack_history, 0, sizeof(tqp->ack_history));
-	memset(tqp->reack, 0, sizeof(tqp->reack));
-	tqp->rx_rnr_active = false;
-	mutex_unlock(&tqp->rx_lock);
+		mutex_lock(&tqp->rx_lock);
+		if (reset_gen == tbv_qp_reset_gen(tqp)) {
+			tbv_qp_flush_active_rx(tqp);
+			tbv_qp_flush_reorder(tqp);
+			memset(tqp->ack_history, 0, sizeof(tqp->ack_history));
+			memset(tqp->reack, 0, sizeof(tqp->reack));
+			tqp->rx_rnr_active = false;
+		}
+		mutex_unlock(&tqp->rx_lock);
+	}
 	mutex_unlock(&tqp->flush_mutex);
 
 	/*

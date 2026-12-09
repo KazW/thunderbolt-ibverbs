@@ -259,7 +259,7 @@ static void modify(enum ib_qp_state state)
 	if (flush)
 		tbv_qp_flush_error(&qp, gen);
 	if (reset)
-		tbv_qp_reset_finish(&qp);
+		tbv_qp_reset_finish(&qp, gen);
 }
 
 static void post_recv(u64 wr_id)
@@ -418,7 +418,7 @@ static void test_reset_during_flush(void)
 	assert(!list_empty(&qp.rx_reorder));
 	/* The reset's own call goes on once the flush let go. */
 	assert(!qp.flush_mutex.held);
-	tbv_qp_reset_finish(&qp);
+	tbv_qp_reset_finish(&qp, tbv_qp_reset_gen(&qp));
 	assert(rcq.count == 0);
 	qp.recv_count = 0;
 	qp.recv_tail = 0;
@@ -457,10 +457,55 @@ static void test_post_racing_reset(void)
 	assert(qp.send_psn == 300 && list_empty(&qp.sq_order));
 }
 
+/*
+ * Two resets at once (a caller's error): A's modify_qp(RESET) has run
+ * tbv_qp_reset_locked() but not tbv_qp_reset_finish() when B resets the
+ * QP again, finishes, and uses it in the newer generation. A's finish,
+ * late, must leave that generation alone: no send queue flush, and RX's
+ * message, out-of-order ones and ACK history kept. B's finish already
+ * cleared what A's reset left.
+ */
+static void test_late_finish_newer_gen(void)
+{
+	u32 a_gen;
+
+	setup();
+	connect(100);
+	post_recv(1);
+	dirty_rx(40);
+	/* A: tbv_qp_reset_locked() under the lock, its finish not yet. */
+	qp.state = IB_QPS_RESET;
+	tbv_qp_reset_locked(&qp);
+	a_gen = tbv_qp_reset_gen(&qp);
+	/* B: INIT, then a reset of its own, finished; then used again. */
+	modify(IB_QPS_INIT);
+	modify(IB_QPS_RESET);
+	assert(tbv_qp_reset_gen(&qp) == a_gen + 1);
+	assert(qp.flushes_sq == 1);
+	assert_clean();
+	connect(500);
+	post_recv(11);
+	dirty_rx(70);
+	/* A's finish, late. */
+	tbv_qp_reset_finish(&qp, a_gen);
+	assert(qp.flushes_sq == 1 && rcq.count == 0);
+	assert(qp.state == IB_QPS_RTS && qp.recv_count == 1);
+	assert(qp.rx_msg.active && qp.rx_msg.psn == 70 && qp.rx_write.active);
+	assert(!list_empty(&qp.rx_reorder) && qp.rx_reorder_count == 1);
+	assert(qp.ack_history[70 % TBV_ACK_HISTORY_SIZE].valid);
+	assert(qp.reack[70 % TBV_REACK_SLOTS].psn == 70 && qp.rx_rnr_active);
+	assert(!qp.flush_mutex.held && !qp.rx_lock.held && qp.refs == 1);
+	/* The current generation's reset still clears everything. */
+	modify(IB_QPS_RESET);
+	assert(qp.flushes_sq == 2);
+	assert_clean();
+}
+
 int main(void)
 {
 	test_reuse_cycle();
 	test_reset_during_flush();
+	test_late_finish_newer_gen();
 	test_post_racing_reset();
 	puts("qp-reset smoke passed");
 	return 0;
