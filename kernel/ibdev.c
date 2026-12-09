@@ -2923,9 +2923,8 @@ tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
 	lockdep_assert_held(&dev->state->lock);
 
 	*counted = false;
-	if (WARN_ON_ONCE(!home))
-		return NULL;
-	if (home->removing)
+	/* A device without a link takes no new QP, as one that is resetting. */
+	if (!home || home->removing)
 		return NULL;
 
 	if (gsi) {
@@ -3205,8 +3204,7 @@ static bool tbv_qp_routes_by_dest(const struct tbv_qp *tqp,
 				  const struct rdma_ah_attr *ah)
 {
 	return tqp->type != IB_QPT_GSI &&
-	       (rdma_ah_get_ah_flags(ah) & IB_AH_GRH) &&
-	       dev->rail && dev->rail->peer && dev->rail->peer->xd;
+	       (rdma_ah_get_ah_flags(ah) & IB_AH_GRH) && dev->xdomain;
 }
 
 /*
@@ -4265,7 +4263,6 @@ static void tbv_kick_paths(struct tbv_path **paths, u32 path_count)
 
 static bool tbv_ibdev_port_active(struct tbv_ibdev *dev)
 {
-	struct tbv_rail *rail = dev->rail;
 	bool active;
 
 	/*
@@ -4273,9 +4270,10 @@ static bool tbv_ibdev_port_active(struct tbv_ibdev *dev)
 	 * never aggregate over sibling rails. Otherwise a device pinned to a
 	 * dead lane could report ACTIVE because some other lane on the same
 	 * backend is still up, which lies to userspace and to RCCL/UCX.
+	 * dev->rail changes under state->lock.
 	 */
 	mutex_lock(&dev->state->lock);
-	active = tbv_ibdev_rail_publish_ready_locked(dev->state, rail);
+	active = tbv_ibdev_rail_publish_ready_locked(dev->state, dev->rail);
 	mutex_unlock(&dev->state->lock);
 	return active;
 }
@@ -4344,15 +4342,17 @@ static int tbv_get_hw_stats(struct ib_device *ibdev,
 			    struct rdma_hw_stats *stats, u32 port, int index)
 {
 	struct tbv_ibdev *dev = container_of(ibdev, struct tbv_ibdev, base);
-	struct tbv_rail *rail = READ_ONCE(dev->rail);
 	struct tbv_path *path;
 
-	if (!rail) {
+	/* The rail may go away, and the device take another: under the lock. */
+	mutex_lock(&dev->state->lock);
+	if (!dev->rail) {
+		mutex_unlock(&dev->state->lock);
 		memset(stats->value, 0,
 		       sizeof(stats->value[0]) * stats->num_counters);
 		return stats->num_counters;
 	}
-	path = &rail->path;
+	path = &dev->rail->path;
 	stats->value[TBV_HW_STAT_TX_BYTES] = atomic64_read(&path->tx_bytes);
 	stats->value[TBV_HW_STAT_RX_BYTES] = atomic64_read(&path->rx_bytes);
 	stats->value[TBV_HW_STAT_TX_FRAMES] =
@@ -4362,6 +4362,7 @@ static int tbv_get_hw_stats(struct ib_device *ibdev,
 		atomic64_read(&path->data_rx_completed);
 	stats->value[TBV_HW_STAT_RX_LOST_FRAMES] =
 		atomic64_read(&path->data_rx_lost);
+	mutex_unlock(&dev->state->lock);
 	return stats->num_counters;
 }
 
@@ -4827,10 +4828,13 @@ static int tbv_destroy_qp(struct ib_qp *qp, struct ib_udata *udata)
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	tbv_dmabuf_cancel_recv(tqp);
 
-	if (tqp->type == IB_QPT_GSI && tqp->rail && tqp->rail->ibdev) {
+	/* Its own device: its rail may be gone, or another device's now. */
+	if (tqp->type == IB_QPT_GSI && tqp->owner) {
+		struct tbv_ibdev *dev = tbv_to_ibdev(qp->device);
+
 		mutex_lock(&tqp->owner->lock);
-		if (tqp->rail->ibdev->gsi_qp == tqp)
-			tqp->rail->ibdev->gsi_qp = NULL;
+		if (dev->gsi_qp == tqp)
+			dev->gsi_qp = NULL;
 		mutex_unlock(&tqp->owner->lock);
 	}
 
