@@ -11,6 +11,12 @@ typedef long long atomic64_t;
 #define atomic64_inc(p) (++*(p))
 #define atomic64_add(n,p) (*(p)+=(n))
 #define atomic64_dec_if_positive(p) do{if(*(p)>0)--*(p);}while(0)
+#define TBV_RX_SEQ_LOST_BITS 1024
+#define BITS_PER_LONG (8*(int)sizeof(long))
+#define __set_bit(b,a) ((a)[(b)/BITS_PER_LONG]|=1UL<<((b)%BITS_PER_LONG))
+#define __clear_bit(b,a) ((a)[(b)/BITS_PER_LONG]&=~(1UL<<((b)%BITS_PER_LONG)))
+#define test_bit(b,a) (!!((a)[(b)/BITS_PER_LONG]&(1UL<<((b)%BITS_PER_LONG))))
+#define bitmap_zero(a,bits) memset((a),0,(bits)/8)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define pr_warn_ratelimited(...) ((void)0)
 #define DMA_FROM_DEVICE 0
@@ -27,7 +33,7 @@ struct tbv_state {
  bool verbs_registered;
  atomic64_t data_rx_canceled,data_rx_completed,data_rx_bad_frame,data_rx_crc_error,data_rx_overrun;
  atomic64_t data_rx_raw_poisoned,data_rx_raw_poison_drop,data_rx_bad_header,data_rx_bad_header_len;
- atomic64_t data_rx_bad_header_path_credit,data_rx_repost_failed,data_rx_lost,data_rx_reordered;
+ atomic64_t data_rx_bad_header_path_credit,data_rx_repost_failed,data_rx_lost,data_rx_reordered,data_rx_seq_restart;
 };
 struct peer {int unused;};
 struct tbv_rail {struct peer *peer;struct {u32 path_id;}key;};
@@ -39,7 +45,8 @@ struct tbv_path {
  bool rx_raw_pending,rx_raw_poisoned,rx_data_seq_valid;
  u16 rx_data_seq_next;int state;
  struct {u32 rx_ring_size;}cfg;
- atomic64_t data_rx_canceled,data_rx_completed,rx_bytes,data_rx_repost_failed,data_rx_lost,data_rx_reordered;
+ atomic64_t data_rx_canceled,data_rx_completed,rx_bytes,data_rx_repost_failed,data_rx_lost,data_rx_reordered,data_rx_seq_restart;
+ unsigned long rx_data_seq_lost[TBV_RX_SEQ_LOST_BITS/BITS_PER_LONG];
 };
 struct tbv_data_frame {struct ring_frame frame;struct tbv_path *path;u8 *buf;u64 dma;};
 static struct tbv_state state;

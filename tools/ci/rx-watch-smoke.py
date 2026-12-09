@@ -3,7 +3,8 @@
 """Run the production RX ring watch and the RX path sequence check: a tail
 that comes round the ring with frames still taken is no stall, a frozen ring
 queues the ring's work instead of polling beside it, and frames taken out of
-order return no credit twice."""
+order return no credit twice, and only frames counted lost count as
+reordered: anything else behind restarts the sequence."""
 import re
 from smoke_support import ROOT, declaration, run_c
 
@@ -21,6 +22,7 @@ def define(source, name):
 
 path = (ROOT / 'kernel/path.c').read_text()
 debugfs = (ROOT / 'kernel/debugfs.c').read_text()
+tbv_h = (ROOT / 'kernel/tbv.h').read_text()
 
 # The debugfs lines show the new counters.
 irq_line = re.search(r'"    rx_ring_irq [^"]*"[^;]*;', debugfs)
@@ -29,15 +31,23 @@ assert 'rail->path.rx_watch_alias' in irq_line[0], 'rx_ring_irq line does not pr
 rx_line = re.search(r'"    data_rx_completed=[^"]*"[^;]*;', debugfs)
 assert rx_line and 'data_rx_reordered=%lld' in rx_line[0], 'data_rx line lacks data_rx_reordered'
 assert 'rail->path.data_rx_reordered' in rx_line[0]
-assert re.search(r'^\tC\(data_rx_reordered\) \\$',
-                 (ROOT / 'kernel/counters.h').read_text(), re.M), 'no global data_rx_reordered'
+assert 'data_rx_seq_restart=%lld' in rx_line[0], 'data_rx line lacks data_rx_seq_restart'
+assert 'rail->path.data_rx_seq_restart' in rx_line[0]
+counters = (ROOT / 'kernel/counters.h').read_text()
+for name in ('data_rx_reordered', 'data_rx_seq_restart'):
+    assert re.search(rf'^\tC\({name}\) \\$', counters, re.M), f'no global {name}'
+# Every place that forgets the sequence forgets what was lost with it.
+assert not re.search(r'rx_data_seq_valid = false', path.replace(
+    declaration(path, r'^static void tbv_path_rx_seq_forget\([^;{]*?^\{[\s\S]*?^\}'), '')), \
+    'rx_data_seq_valid cleared without tbv_path_rx_seq_forget()'
 
-defines = "\n".join(define(path, name) for name in (
+defines = define(tbv_h, 'TBV_RX_SEQ_LOST_BITS') + "\n" + "\n".join(define(path, name) for name in (
     'TBV_DATA_CREDIT_CONTROL_RESERVE', 'TBV_RX_WATCH_MS', 'TBV_TX_IRQ_WATCH_MS',
     'TBV_TX_IRQ_WATCH_PERIODS', 'TBV_TX_IRQ_WATCH_MIN_FRAMES'))
 code = definitions(path, (
     'tbv_ring_desc_completed', 'tbv_path_rx_watch_stalled', 'tbv_path_rx_watch_work',
-    'tbv_path_data_credit_window', 'tbv_path_rx_note_seq', 'tbv_path_rx_take_credits'))
+    'tbv_path_data_credit_window', 'tbv_path_rx_seq_mark_lost', 'tbv_path_rx_seq_forget',
+    'tbv_path_answer_credit_request', 'tbv_path_rx_note_seq', 'tbv_path_rx_take_credits'))
 
 shim = r'''
 #include <assert.h>
@@ -56,6 +66,12 @@ typedef long long atomic64_t;
 #define atomic64_inc(p) (++*(p))
 #define atomic64_add(n, p) (*(p) += (n))
 #define atomic64_dec_if_positive(p) do { if (*(p) > 0) --*(p); } while (0)
+#define BITS_PER_LONG (8 * (int)sizeof(long))
+#define DECLARE_BITMAP(name, bits) unsigned long name[(bits) / BITS_PER_LONG]
+#define __set_bit(b, a) ((a)[(b) / BITS_PER_LONG] |= 1UL << ((b) % BITS_PER_LONG))
+#define __clear_bit(b, a) ((a)[(b) / BITS_PER_LONG] &= ~(1UL << ((b) % BITS_PER_LONG)))
+#define test_bit(b, a) (!!((a)[(b) / BITS_PER_LONG] & (1UL << ((b) % BITS_PER_LONG))))
+#define bitmap_zero(a, bits) memset((a), 0, (bits) / 8)
 #define READ_ONCE(x) (x)
 #define le32_to_cpu(x) (x)
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
@@ -96,7 +112,8 @@ struct tb_ring {
 };
 struct tbv_peer { int unused; };
 struct tbv_rail { u32 rail_id; struct tbv_peer *peer; };
-struct tbv_state { atomic64_t data_rx_lost, data_rx_reordered; };
+struct tbv_state { atomic64_t data_rx_lost, data_rx_reordered, data_rx_seq_restart,
+			     data_rx_credit_send_error, data_rx_credit_sent; };
 struct tbv_ring_ops { struct ring_frame *(*poll)(struct tb_ring *ring); };
 struct tbv_path {
 	struct tbv_rail *rail;
@@ -115,9 +132,17 @@ struct tbv_path {
 	atomic64_t rx_irq_rearm_why[3];
 	atomic64_t rx_poll_reaped;
 	atomic64_t data_rx_completed;
-	atomic64_t data_rx_lost, data_rx_reordered, data_rx_unstamped;
+	atomic64_t data_rx_lost, data_rx_reordered, data_rx_unstamped, data_rx_seq_restart;
 	bool rx_data_seq_valid;
 	u16 rx_data_seq_next;
+	DECLARE_BITMAP(rx_data_seq_lost, TBV_RX_SEQ_LOST_BITS);
+	/* tbv_path_answer_credit_request() */
+	spinlock_t tx_lock;
+	bool credit_sync;
+	u32 rx_data_credit_pending;
+	u64 rx_credit_total;
+	atomic64_t credit_requests_ignored, credit_requests_answered, credit_tail_lost;
+	atomic64_t data_rx_credit_send_error, data_rx_credit_sent;
 };
 
 static struct tbv_state gstate;
@@ -157,6 +182,12 @@ static void tbv_path_rx_progress_queue(struct tbv_path *p, unsigned long d, bool
 	(void)p; (void)d; assert(now); progress_wakes++;
 }
 static void tbv_path_tx_irq_watch(struct tbv_path *p) { (void)p; tx_watches++; }
+static int credit_frames;
+__attribute__((unused))
+static int tbv_path_send_credit_frame(struct tbv_path *p, int flags, u32 n)
+{
+	(void)p; (void)flags; (void)n; credit_frames++; return 0;
+}
 static void tbv_path_tx_watch(struct tbv_path *p) { (void)p; }
 static void tbv_path_queue_delayed_work(struct tbv_path *p, struct delayed_work *w,
 					unsigned long delay)
@@ -186,7 +217,7 @@ static void reset(void)
 	p.cfg.rx_ring_size = RING;
 	ring.running = true;
 	ring.work.pending = 0;
-	polls = schedules = rearms = progress_wakes = requeues = warns = 0;
+	polls = schedules = rearms = progress_wakes = requeues = warns = credit_frames = 0;
 	stop_on_rearm = false;
 }
 
@@ -383,15 +414,18 @@ int main(void)
 	assert(rx(105 + 1 + window) == 1 + window && p.data_rx_lost == 3 + window);
 	assert(rx(2000 + 105 + 1 + window + 1) == 1 && p.data_rx_lost == 3 + window);
 
-	/* Behind by exactly the window: reordered; one more: a restart. */
+	/*
+	 * Counted lost and behind by exactly the window: reordered; one
+	 * more, though counted lost too: a restart.
+	 */
 	reset();
-	assert(rx(1000) == 1);
+	assert(rx(999 - window) == 1);
+	assert(rx(1000) == 1 + window && p.data_rx_lost == window);
 	assert(rx(1001 - window) == 0 && p.data_rx_reordered == 1);
-	assert(p.rx_data_seq_next == 1001);
+	assert(p.rx_data_seq_next == 1001 && !p.data_rx_seq_restart);
 	assert(rx(1000 - window) == 1 && p.data_rx_reordered == 1);
-	assert((u32)p.rx_data_seq_next == 1001 - window && !p.data_rx_lost);
-	/* data_rx_lost never goes below zero. */
-	assert(!gstate.data_rx_lost);
+	assert((u32)p.rx_data_seq_next == 1001 - window && p.data_rx_seq_restart == 1);
+	assert(p.data_rx_lost == window - 1 && gstate.data_rx_lost == window - 1);
 
 	/* Across the 15-bit wrap: loss forward, reorder backward. */
 	reset();
@@ -407,6 +441,74 @@ int main(void)
 	assert(rx(1) == 3 && p.data_rx_lost == 2);
 	assert(rx(0x7fff) == 0 && rx(0) == 0 && !p.data_rx_lost && p.data_rx_reordered == 2);
 	assert(p.rx_data_seq_next == 2);
+
+	/*
+	 * Behind but never counted lost: a remote that numbers from 0 again
+	 * without a path reset here (a reload without the rail-down
+	 * capability). Before the record each of its first 500 frames
+	 * looked reordered and returned no credit, lost for good.
+	 */
+	reset();
+	assert(rx(500) == 1);
+	assert(rx(0) == 1 && p.data_rx_seq_restart == 1 && gstate.data_rx_seq_restart == 1);
+	assert(!p.data_rx_reordered && !p.data_rx_lost && p.rx_data_seq_next == 1);
+	assert(rx(1) == 1 && p.data_rx_seq_restart == 1);
+	reset();
+	credits = 0;
+	for (i = 0; i < 500; i++)
+		credits += rx(i);
+	for (i = 0; i < 500; i++)
+		credits += rx(i);
+	assert(credits == 1000 && p.data_rx_seq_restart == 1 && !p.data_rx_reordered);
+	/* The first frame of a path is a start, not a restart. */
+	reset();
+	assert(rx(42) == 1 && !p.data_rx_seq_restart);
+	/* A duplicate of a frame taken in order is no reordered frame. */
+	reset();
+	assert(rx(5) == 1 && rx(6) == 1);
+	assert(rx(5) == 1 && p.data_rx_seq_restart == 1 && !p.data_rx_reordered);
+	/* A reordered frame counts once; a second copy is a restart. */
+	reset();
+	assert(rx(10) == 1 && rx(13) == 3);
+	assert(rx(11) == 0 && p.data_rx_reordered == 1);
+	assert(rx(11) == 1 && p.data_rx_reordered == 1 && p.data_rx_seq_restart == 1);
+	/*
+	 * A restart forgets what the old sequence lost: 1035 shares 11's
+	 * slot and is 16 behind, but the new sequence never lost it.
+	 */
+	reset();
+	assert(rx(10) == 1 && rx(13) == 3);
+	assert(rx(1050) == 1 && p.data_rx_seq_restart == 1);
+	assert(rx(1035) == 1 && !p.data_rx_reordered && p.data_rx_seq_restart == 2);
+	/* So does a path reset. */
+	reset();
+	assert(rx(10) == 1 && rx(13) == 3);
+	tbv_path_rx_seq_forget(&p);
+	assert(!p.rx_data_seq_valid);
+	assert(rx(1050) == 1 && !p.data_rx_seq_restart);
+	assert(rx(1035) == 1 && !p.data_rx_reordered && p.data_rx_seq_restart == 1);
+	/* A slot is taken over by the number a ring later: in order, not lost. */
+	reset();
+	assert(rx(10) == 1 && rx(13) == 3);
+	for (i = 14; i < 14 + TBV_RX_SEQ_LOST_BITS; i++)
+		assert(rx(i) == 1);
+	assert(rx(11 + TBV_RX_SEQ_LOST_BITS) == 1 && p.data_rx_seq_restart == 1);
+	assert(!p.data_rx_reordered);
+
+	/*
+	 * Lost at the tail of a burst: the answer to the credit request
+	 * returns their credits, so when they come late they return none.
+	 */
+	reset();
+	p.credit_sync = true;
+	assert(rx(0) == 1 && rx(1) == 1);
+	tbv_path_answer_credit_request(&p, 5);
+	assert(p.rx_credit_total == 3 && p.credit_tail_lost == 3 && p.data_rx_lost == 3);
+	assert(p.rx_data_seq_next == 5 && credit_frames == 1);
+	assert(rx(2) == 0 && rx(3) == 0 && rx(4) == 0 && p.data_rx_reordered == 3);
+	assert(rx(5) == 1 && !p.data_rx_seq_restart);
+	/* Never counted lost (the request after the frames came): a restart. */
+	assert(rx(3) == 1 && p.data_rx_seq_restart == 1 && p.data_rx_reordered == 3);
 
 	/* A credit-free frame still returns nothing and keeps the sequence. */
 	reset();

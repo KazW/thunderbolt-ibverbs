@@ -9,7 +9,8 @@ ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 credit = re.search(r'^static bool\ntbv_native_data_valid_path_credit\([^;{]*?^\{[\s\S]*?^\}', path, re.M)
 assert credit
 helpers = functions(path, ['tbv_frame_len', 'tbv_path_data_credit_window',
-                          'tbv_native_data_consumes_rx_credit', 'tbv_path_rx_note_seq'])
+                          'tbv_native_data_consumes_rx_credit', 'tbv_path_rx_seq_mark_lost',
+                          'tbv_path_rx_seq_forget', 'tbv_path_rx_note_seq'])
 helpers += '\n' + credit[0] + '\n' + functions(ibdev, ['tbv_ibdev_rx_frame'])
 helpers += '\n' + functions(path, ['tbv_path_rx_complete'])
 source = (ROOT / 'tools/ci/rx-error-gate.c').read_text().replace('#include "helpers.c"', helpers)

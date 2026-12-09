@@ -635,6 +635,10 @@ static void tbv_path_rx_alive(struct tbv_path *path)
 		path->rail ? path->rail->rail_id : 0);
 }
 
+/* rx_data_seq_lost covers the credit window and wraps with the sequence. */
+static_assert(TBV_NATIVE_RING_SIZE <= TBV_RX_SEQ_LOST_BITS);
+static_assert((TBV_NATIVE_DATA_PATH_SEQ_MASK + 1) % TBV_RX_SEQ_LOST_BITS == 0);
+
 static u32 tbv_path_data_credit_window(u32 rx_ring_size)
 {
 	u32 credits;
@@ -907,6 +911,23 @@ tbv_native_data_valid_credit_request(const struct tbv_native_data_header *hdr)
 }
 
 /*
+ * Records path sequence numbers @from to @from + @n - 1 as counted lost
+ * (rx_data_seq_lost), so that they count as reordered if they come late.
+ */
+static void tbv_path_rx_seq_mark_lost(struct tbv_path *path, u16 from, u32 n)
+{
+	for (; n; n--, from = (from + 1) & TBV_NATIVE_DATA_PATH_SEQ_MASK)
+		__set_bit(from % TBV_RX_SEQ_LOST_BITS, path->rx_data_seq_lost);
+}
+
+/* The remote's path sequence is unknown again: forget what was lost. */
+static void tbv_path_rx_seq_forget(struct tbv_path *path)
+{
+	path->rx_data_seq_valid = false;
+	bitmap_zero(path->rx_data_seq_lost, TBV_RX_SEQ_LOST_BITS);
+}
+
+/*
  * A stalled sender asked for the credit total. @next_seq is the sequence
  * number its next data frame will carry; every frame before it entered the
  * TX ring ahead of the request, so whatever of them has not arrived by now
@@ -937,6 +958,8 @@ static void tbv_path_answer_credit_request(struct tbv_path *path, u32 next_seq)
 		if (lost > tbv_path_data_credit_window(path->cfg.rx_ring_size))
 			lost = 0;
 		if (lost) {
+			tbv_path_rx_seq_mark_lost(path, path->rx_data_seq_next,
+						  lost);
 			path->rx_data_seq_next = next_seq &
 						 TBV_NATIVE_DATA_PATH_SEQ_MASK;
 			if (state)
@@ -1943,14 +1966,17 @@ static unsigned int tbv_path_frame_type(const void *buf, u32 len)
  * recovers their messages.
  *
  * A frame behind the expected number, by no more than the credit window,
- * arrived after a newer one (frames taken from the ring out of order): it
- * is one of the frames counted missing when the newer one came, and its
- * credit went back then. It counts in data_rx_reordered, comes off
- * data_rx_lost again, returns no credit and leaves the expected number
- * alone. Moving that back would make the next newer frame look like a gap
- * of every frame in between, and return their credits a second time.
- * Farther away either way than the credit window cannot be in flight: a
- * restart, and the sequence goes on from the frame.
+ * that was counted missing when a newer one came (rx_data_seq_lost) arrived
+ * after it (frames taken from the ring out of order), and its credit went
+ * back then. It counts in data_rx_reordered, comes off data_rx_lost again,
+ * returns no credit and leaves the expected number alone. Moving that back
+ * would make the next newer frame look like a gap of every frame in
+ * between, and return their credits a second time. Anything else is a
+ * restart (data_rx_seq_restart) and the sequence goes on from the frame: a
+ * frame farther away either way than the credit window cannot be in
+ * flight, and one behind that was never counted lost is from a remote
+ * that started numbering again (a reload without a path reset here) or a
+ * duplicate, whose credit was never returned.
  */
 static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 {
@@ -1967,7 +1993,10 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 		       TBV_NATIVE_DATA_PATH_SEQ_MASK;
 		behind = (path->rx_data_seq_next - seq) &
 			 TBV_NATIVE_DATA_PATH_SEQ_MASK;
-		if (lost && behind <= window) {
+		if (lost && behind <= window &&
+		    test_bit(seq % TBV_RX_SEQ_LOST_BITS, path->rx_data_seq_lost)) {
+			__clear_bit(seq % TBV_RX_SEQ_LOST_BITS,
+				    path->rx_data_seq_lost);
 			if (state) {
 				atomic64_inc(&state->data_rx_reordered);
 				atomic64_dec_if_positive(&state->data_rx_lost);
@@ -1977,9 +2006,23 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 			return 0;
 		}
 	}
+	if (!path->rx_data_seq_valid || lost > window) {
+		if (path->rx_data_seq_valid) {
+			if (state)
+				atomic64_inc(&state->data_rx_seq_restart);
+			atomic64_inc(&path->data_rx_seq_restart);
+		}
+		/* A new incarnation: nothing of it was counted lost yet. */
+		bitmap_zero(path->rx_data_seq_lost, TBV_RX_SEQ_LOST_BITS);
+		path->rx_data_seq_next = (seq + 1) &
+					 TBV_NATIVE_DATA_PATH_SEQ_MASK;
+		path->rx_data_seq_valid = true;
+		return 1;
+	}
+	tbv_path_rx_seq_mark_lost(path, path->rx_data_seq_next, lost);
+	__clear_bit(seq % TBV_RX_SEQ_LOST_BITS, path->rx_data_seq_lost);
 	path->rx_data_seq_next = (seq + 1) & TBV_NATIVE_DATA_PATH_SEQ_MASK;
-	path->rx_data_seq_valid = true;
-	if (!lost || lost > window)
+	if (!lost)
 		return 1;
 
 	if (state)
@@ -2054,7 +2097,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 	 * first frame after the window.
 	 */
 	if (unlikely(READ_ONCE(path->rx_reset_drop))) {
-		path->rx_data_seq_valid = false;
+		tbv_path_rx_seq_forget(path);
 		path->rx_raw_pending = false;
 		atomic64_inc(&path->data_rx_reset_dropped);
 		goto repost;
@@ -4297,7 +4340,7 @@ int tbv_path_reset(struct tbv_path *path)
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 	/* The rings are stopped: nothing runs RX completion now. */
 	path->rx_data_seq_next = 0;
-	path->rx_data_seq_valid = false;
+	tbv_path_rx_seq_forget(path);
 	path->rx_raw_pending = false;
 	path->rx_raw_poisoned = false;
 	WRITE_ONCE(path->rx_dead, false);
