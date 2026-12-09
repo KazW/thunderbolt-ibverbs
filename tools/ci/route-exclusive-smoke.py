@@ -418,8 +418,9 @@ static int tbv_path_send(struct tbv_path *path, const void *data, u32 len,
 	struct tbv_native_data_header hdr;
 	struct tbv_native_route_adv adv;
 
-	assert(!tbv_native_data_parse_header(data, len, &hdr));
-	if (hdr.opcode != TBV_NATIVE_DATA_OP_ROUTE) {
+	/* Relayed control frames here carry a bare test header. */
+	if (tbv_native_data_parse_header(data, len, &hdr) ||
+	    hdr.opcode != TBV_NATIVE_DATA_OP_ROUTE) {
 		path->control_sent++;
 		return 0;
 	}
@@ -1077,7 +1078,7 @@ static void fill_hdr(struct tbv_native_data_header *hdr, u8 opcode,
 static void relay(void)
 {
 	struct host A, B, C;
-	struct tbv_path *ab, *ba, *bc, *cb;
+	struct tbv_path *ab, *ba, *ba1, *bc, *cb;
 	struct tbv_native_data_header hdr;
 	struct tbv_route_state *rs;
 	u8 buf[256] = { 0 };
@@ -1091,6 +1092,8 @@ static void relay(void)
 	cable(&B, 0xc6, 2, &C, 0x63, 1, &bc, &cb);
 	rounds(8);
 	rs = B.st.route;
+	ba1 = &list_entry(ba->rail->node.next, struct tbv_rail, node)->path;
+	assert(fib_lists(&B, &A, ba) && fib_lists(&B, &A, ba1));
 
 	/* Normal links: A to C goes through. */
 	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &C);
@@ -1098,36 +1101,48 @@ static void relay(void)
 	assert(rs->relay_fwd_data.counter == 1 && bc->relayed == 1);
 
 	/*
-	 * B - A turns exclusive while the FIB still lists it (the FIB is
-	 * replaced right after): nothing from or to C crosses it.
+	 * Lane 0 of B - A turns exclusive while the FIB still lists it (the
+	 * FIB is replaced right after): the pick takes lane 1, for data and
+	 * control alike, and nothing is refused.
 	 */
 	ba->route_exclusive = true;
 	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &C, &A);
 	tbv_relay_forward(&B.st, cb, buf, len, &hdr, true);
-	assert(rs->relay_drop_exclusive.counter == 1);
-	assert(ba->relay_exclusive_refused.counter == 1 && !ba->relayed);
+	assert(ba1->relayed == 1 && !ba->relayed);
 	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_SEND_ACK, &C, &A);
 	tbv_relay_forward(&B.st, cb, buf, len, &hdr, false);
-	assert(rs->relay_drop_exclusive.counter == 2 && !ba->control_sent);
-	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &C);
-	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
-	assert(rs->relay_drop_exclusive.counter == 3 && bc->relayed == 1);
-	assert(ba->relay_exclusive_refused.counter == 3);
-	assert(!bc->relay_exclusive_refused.counter);
-	/* Between the link's two hosts it may: A back to A, B to A. */
-	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &A);
-	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
-	assert(ba->relayed == 1);
-	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &B, &A);
-	tbv_relay_forward(&B.st, cb, buf, len, &hdr, true);
-	assert(ba->relayed == 2);
-	assert(rs->relay_drop_exclusive.counter == 3);
-	/* Set by A only (the flag): the same. */
-	ba->route_exclusive = false;
-	ba->route_exclusive_remote = true;
+	assert(ba1->control_sent == 1 && !ba->control_sent);
+	assert(!rs->relay_drop_exclusive.counter &&
+	       !rs->relay_drop_nopath.counter);
+	/* Lane 1 too, set by A (the flag): nothing from C crosses it. */
+	ba1->route_exclusive_remote = true;
 	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &C, &A);
 	tbv_relay_forward(&B.st, cb, buf, len, &hdr, true);
-	assert(rs->relay_drop_exclusive.counter == 4 && ba->relayed == 2);
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_SEND_ACK, &C, &A);
+	tbv_relay_forward(&B.st, cb, buf, len, &hdr, false);
+	assert(rs->relay_drop_nopath.counter == 2);
+	assert(cable_relayed(ba) == 1 && ba1->control_sent == 1);
+	/* Nor anything for C that comes in on it, on either lane. */
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &C);
+	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
+	tbv_relay_forward(&B.st, ba1, buf, len, &hdr, true);
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_SEND_ACK, &A, &C);
+	tbv_relay_forward(&B.st, ba1, buf, len, &hdr, false);
+	assert(rs->relay_drop_exclusive.counter == 3);
+	assert(ba->relay_exclusive_refused.counter == 1 &&
+	       ba1->relay_exclusive_refused.counter == 2);
+	assert(cable_relayed(bc) == 1 && !bc->control_sent &&
+	       !bc->relay_exclusive_refused.counter);
+	/* From A back to A it may come in; no path takes it out. */
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &A);
+	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
+	assert(rs->relay_drop_exclusive.counter == 3 &&
+	       rs->relay_drop_nopath.counter == 3);
+	/* With lane 1 normal again, it goes out on it. */
+	ba1->route_exclusive_remote = false;
+	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
+	assert(ba1->relayed == 2 && !ba->relayed);
+	ba->route_exclusive = false;
 	ba->route_exclusive_remote = false;
 	done();
 }

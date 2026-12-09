@@ -42,9 +42,11 @@
  *
  * Exclusive links (route.h) carry only frames between the two hosts at
  * their ends. Routing keeps transit off them, so a relay should never see
- * one coming in on or picked to go out on an exclusive rail; if one does
- * (a FIB being replaced, a neighbour that ignores the setting), it is
- * dropped and counted in relay_drop_exclusive and on that rail.
+ * one come in on an exclusive rail; one that does (a neighbour that
+ * ignores the setting, a frame in flight when it was set) is dropped and
+ * counted in relay_drop_exclusive and on that rail. No FIB lists an
+ * exclusive rail, and the pick skips any that one being replaced still
+ * lists.
  */
 
 #define pr_fmt(fmt) "thunderbolt_ibverbs: " fmt
@@ -88,12 +90,16 @@ static void tbv_relay_tx_done(void *ctx, int status)
 	tbv_relay_tx_done_batch(ctx, 1, status);
 }
 
+/*
+ * Ready, multi-hop, and not exclusive: no FIB lists an exclusive rail, but
+ * one being replaced may still, and the entry's other paths take the frame.
+ */
 static bool tbv_relay_path_usable(struct tbv_path *path)
 {
 	struct tbv_rail *rail = path->rail;
 
 	return tbv_rail_data_ready(rail) && !READ_ONCE(rail->removing) &&
-	       READ_ONCE(path->multihop);
+	       READ_ONCE(path->multihop) && !tbv_route_path_exclusive(path);
 }
 
 /*
@@ -189,9 +195,10 @@ static struct tbv_path *tbv_relay_pick(const struct tbv_fib_entry *fe,
 
 /*
  * Whether a frame from node @src to the host of @fe (not this host) may
- * cross @path: any link that is not exclusive; an exclusive one only when
- * the frame goes to the neighbour at its far end and comes from that
- * neighbour or this host, so both its ends are the link's two hosts.
+ * have come in over @path: any link that is not exclusive; an exclusive
+ * one only when the frame goes back to the neighbour at its far end and
+ * comes from that neighbour or this host, so both its ends are the link's
+ * two hosts.
  */
 static bool tbv_relay_exclusive_allows(const struct tbv_route_state *rs,
 				       const struct tbv_fib_entry *fe,
@@ -205,6 +212,7 @@ static bool tbv_relay_exclusive_allows(const struct tbv_route_state *rs,
 	       (src == rs->node_id || src == fe->node_id);
 }
 
+/* Under rcu_read_lock(), as for any path a FIB may hold. */
 static void tbv_relay_refuse_exclusive(struct tbv_route_state *rs,
 				       struct tbv_path *path,
 				       const struct tbv_native_data_header *hdr)
@@ -213,7 +221,8 @@ static void tbv_relay_refuse_exclusive(struct tbv_route_state *rs,
 	atomic64_inc(&path->relay_exclusive_refused);
 	pr_debug_ratelimited("relay: node 0x%04x to 0x%04x may not cross exclusive peer %u rail %u\n",
 			     hdr->route_src, hdr->route_dst,
-			     path->rail->peer->peer_id, path->rail->rail_id);
+			     path->rail->peer ? path->rail->peer->peer_id :
+			     U32_MAX, path->rail->rail_id);
 }
 
 #ifdef TBV_DEV_PARAMS
@@ -279,8 +288,8 @@ void tbv_relay_forward(struct tbv_state *state, struct tbv_path *in,
 		return;
 	}
 	if (!tbv_relay_exclusive_allows(rs, fe, in, hdr->route_src)) {
-		rcu_read_unlock();
 		tbv_relay_refuse_exclusive(rs, in, hdr);
+		rcu_read_unlock();
 		return;
 	}
 	out = tbv_relay_pick(fe, hdr, consumes,
@@ -288,11 +297,6 @@ void tbv_relay_forward(struct tbv_state *state, struct tbv_path *in,
 	if (!out) {
 		rcu_read_unlock();
 		atomic64_inc(&rs->relay_drop_nopath);
-		return;
-	}
-	if (!tbv_relay_exclusive_allows(rs, fe, out, hdr->route_src)) {
-		rcu_read_unlock();
-		tbv_relay_refuse_exclusive(rs, out, hdr);
 		return;
 	}
 	p[TBV_NATIVE_DATA_ROUTED_HOP_OFFSET] = hdr->hop_limit - 1;

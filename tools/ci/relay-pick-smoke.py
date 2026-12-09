@@ -58,6 +58,12 @@ static bool tbv_rail_data_ready(const struct tbv_rail *rail)
 {{
 	return rail && rail->ready;
 }}
+
+/* Exclusive links: route-exclusive-smoke.py. */
+static bool tbv_route_path_exclusive(const struct tbv_path *path)
+{{
+	return false;
+}}
 '''
 
 test = r'''
