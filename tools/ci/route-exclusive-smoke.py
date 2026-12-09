@@ -100,7 +100,14 @@ ibdev_body = funcs(ibdev_c, (
     'tbv_select_native_control_path_for_qp_locked',
     'tbv_select_read_response_path',
 ))
-# A routed QP bound to a link that turned exclusive moves (ibdev.c).
+# What the C below cannot run, checked in the source: a routed QP binds to
+# a link and rail that carry routes, and one bound to a link that turned
+# exclusive moves (ibdev.c).
+select_dest = func(ibdev_c, 'tbv_qp_select_dest_rail_locked')
+assert re.search(r'tbv_pick_peer_for_host_locked\(state, via, home,[^;]*NULL, true\);',
+                 select_dest) and \
+    'tbv_select_peer_rail_locked(chosen, *route_dst, counted)' in select_dest, \
+    'ibdev.c: a routed QP must bind as routed'
 assert re.search(r'if \(ok\)\s*ok = tbv_qp_rebind_routed\(found\);',
                  func(ibdev_c, 'tbv_ibdev_check_routed_qps')), \
     'ibdev.c: tbv_ibdev_check_routed_qps() must rebind routed QPs'
@@ -1130,6 +1137,7 @@ static void qp_recheck(void)
 
 	excl(&A, "add 0000:67:00.0/1");
 	/* At once, before any advertisement round. */
+	assert(!rib_has(&A, &C) && rib_has(&A, &B));
 	assert(A.st.route->qp_work.pending);
 	assert(A.st.route->adv_work.work.pending &&
 	       A.st.route->adv_work.delay == 0);
@@ -1213,15 +1221,18 @@ static void relay(void)
 	tbv_relay_forward(&B.st, ba1, buf, len, &hdr, true);
 	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_SEND_ACK, &A, &C);
 	tbv_relay_forward(&B.st, ba1, buf, len, &hdr, false);
-	assert(rs->relay_drop_exclusive.counter == 3);
-	assert(ba->relay_exclusive_refused.counter == 1 &&
+	/* Nor C's frame back to A: it is not between the link's hosts. */
+	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &C, &A);
+	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
+	assert(rs->relay_drop_exclusive.counter == 4);
+	assert(ba->relay_exclusive_refused.counter == 2 &&
 	       ba1->relay_exclusive_refused.counter == 2);
 	assert(cable_relayed(bc) == 1 && !bc->control_sent &&
 	       !bc->relay_exclusive_refused.counter);
 	/* From A back to A it may come in; no path takes it out. */
 	fill_hdr(&hdr, TBV_NATIVE_DATA_OP_RDMA_WRITE, &A, &A);
 	tbv_relay_forward(&B.st, ba, buf, len, &hdr, true);
-	assert(rs->relay_drop_exclusive.counter == 3 &&
+	assert(rs->relay_drop_exclusive.counter == 4 &&
 	       rs->relay_drop_nopath.counter == 3);
 	/* With lane 1 normal again, it goes out on it. */
 	ba1->route_exclusive_remote = false;
@@ -1265,6 +1276,7 @@ static void parse(void)
 		"HOST:31933804-5145-d549-ffff-ffffffffffff",
 		"host31933804-5145-d549-ffff-ffffffffffff",
 		"host:31933804-5145-d549-ffff-ffffffffffff:67:00.0",
+		"host:31933804x5145-d549-ffff-ffffffffffff",
 	};
 
 	for (i = 0; i < (int)(sizeof(good) / sizeof(good[0])); i++)
@@ -1700,9 +1712,13 @@ static void host_id(void)
 	jiffies += 60000;
 	rounds(1);
 	assert(g_warns == warns + 4);
-	excl(&A, "del 0000:67:00.0/9 host:b0663804-5145-d549-ffff-ffffffffffff");
+	/* A change is checked at once, whenever the last warning was. */
+	excl(&A, "add 0000:67:00.0/a");
 	rounds(1);
-	assert(g_warns == warns + 4);
+	assert(g_warns == warns + 7);
+	excl(&A, "del 0000:67:00.0/9 0000:67:00.0/a host:b0663804-5145-d549-ffff-ffffffffffff");
+	rounds(1);
+	assert(g_warns == warns + 7);
 	done();
 }
 
