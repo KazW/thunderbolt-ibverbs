@@ -29,6 +29,12 @@
 #define TBV_NATIVE_MAX_LANES 4
 /* Rails one QP may spread data over: those of every link to its host. */
 #define TBV_NATIVE_MAX_DATA_PATHS (2 * TBV_NATIVE_MAX_LANES)
+/*
+ * Path sequence numbers remembered as counted lost (struct tbv_path
+ * rx_data_seq_lost): a power of two dividing the 15-bit sequence space, at
+ * least the RX ring size and so more than its credit window.
+ */
+#define TBV_RX_SEQ_LOST_BITS 1024
 #define TBV_DATA_PDF_FRAME_START 1
 #define TBV_DATA_PDF_FRAME_END 3
 #define TBV_NATIVE_PRTCID 1
@@ -183,6 +189,15 @@ struct tbv_path {
 	u16 rx_data_seq_next;
 	bool rx_data_seq_valid;
 	/*
+	 * Which path sequence numbers of the remote's current incarnation
+	 * were counted lost (bit seq % TBV_RX_SEQ_LOST_BITS), so that only
+	 * those count as reordered when they come late
+	 * (tbv_path_rx_note_seq()). Holds the last TBV_RX_SEQ_LOST_BITS
+	 * numbers, more than the credit window; cleared with
+	 * rx_data_seq_valid. Written only by RX completion.
+	 */
+	DECLARE_BITMAP(rx_data_seq_lost, TBV_RX_SEQ_LOST_BITS);
+	/*
 	 * Cumulative credit return (TBV_NATIVE_WIRE_CAP_CREDIT_SYNC at both
 	 * ends): rx_credit_total counts the credits this end has returned,
 	 * tx_credit_seen the total last heard from the remote receiver.
@@ -250,11 +265,19 @@ struct tbv_path {
 	struct delayed_work rx_supp_poll_work;
 	/*
 	 * RX interrupt watchdog (hardware rings): a completed frame at the
-	 * same ring tail a whole period apart means no interrupt runs.
+	 * same ring tail a whole period apart, with data_rx_completed
+	 * (rx_watch_completed a period ago) not moved, means nothing takes
+	 * the ring's frames. rx_watch_alias: the tail and a completed frame
+	 * matched but frames were taken, so the tail went round the ring.
+	 * rx_watch_work_late: a stall, but the ring's work was still pending
+	 * (the interrupt ran, the work had not), so no re-arm.
 	 */
 	struct delayed_work rx_watch_work;
 	int rx_watch_tail;
 	bool rx_watch_seen;
+	u64 rx_watch_completed;
+	atomic64_t rx_watch_alias;
+	atomic64_t rx_watch_work_late;
 	/*
 	 * Ring interrupt accounting (debugfs). tx_irq_reaped: TX frames taken
 	 * in runs the TX ring's interrupt started; the TX poll's are
@@ -325,7 +348,19 @@ struct tbv_path {
 	atomic64_t data_rx_credit_sent;
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;
+	/* Frames counted missing from a gap in the path sequence; only goes up. */
 	atomic64_t data_rx_lost;
+	/*
+	 * Frames counted in data_rx_lost that came after all, out of order
+	 * (tbv_path_rx_note_seq()). Lost for good: data_rx_lost minus this.
+	 */
+	atomic64_t data_rx_reordered;
+	/*
+	 * The path sequence started again from a frame that fit neither as
+	 * the next one, a gap within the credit window, nor a frame counted
+	 * lost (a remote that reloaded, or a duplicate).
+	 */
+	atomic64_t data_rx_seq_restart;
 	atomic64_t data_rx_crc_error;
 	/*
 	 * Frames by type (tbv_path_frame_type()): control frames as they

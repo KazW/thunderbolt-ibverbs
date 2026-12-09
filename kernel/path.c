@@ -592,8 +592,14 @@ static void tbv_path_set_state(struct tbv_path *path,
 /* How long a stalled CREDIT_SYNC path waits for credits before it asks. */
 #define TBV_CREDIT_PROBE_MS 2
 #define TBV_PATH_RX_DEAD_MS 3000
-/* Data waiting and nothing back from the remote for this long. */
-#define TBV_PATH_TX_STALE_MS 2000
+/*
+ * Data waiting and nothing back from the remote for this long, counted in
+ * whole RX watch periods (TBV_RX_WATCH_MS) from the first check that saw
+ * the last progress: the reset comes 2.75-3 s after it. At the old 1 s
+ * period a 2000 here gave 2-3 s; the 3 s top is what a remote's pause may
+ * reach without a reset.
+ */
+#define TBV_PATH_TX_STALE_MS 2750
 /* While quarantined: how often to ask the remote for its credit total. */
 #define TBV_PATH_RX_DEAD_PROBE_MS 1000
 
@@ -634,6 +640,10 @@ static void tbv_path_rx_alive(struct tbv_path *path)
 	pr_info_ratelimited("rail %u: credits come back again; data uses the link again\n",
 		path->rail ? path->rail->rail_id : 0);
 }
+
+/* rx_data_seq_lost covers the credit window and wraps with the sequence. */
+static_assert(TBV_NATIVE_RING_SIZE <= TBV_RX_SEQ_LOST_BITS);
+static_assert((TBV_NATIVE_DATA_PATH_SEQ_MASK + 1) % TBV_RX_SEQ_LOST_BITS == 0);
 
 static u32 tbv_path_data_credit_window(u32 rx_ring_size)
 {
@@ -907,6 +917,23 @@ tbv_native_data_valid_credit_request(const struct tbv_native_data_header *hdr)
 }
 
 /*
+ * Records path sequence numbers @from to @from + @n - 1 as counted lost
+ * (rx_data_seq_lost), so that they count as reordered if they come late.
+ */
+static void tbv_path_rx_seq_mark_lost(struct tbv_path *path, u16 from, u32 n)
+{
+	for (; n; n--, from = (from + 1) & TBV_NATIVE_DATA_PATH_SEQ_MASK)
+		__set_bit(from % TBV_RX_SEQ_LOST_BITS, path->rx_data_seq_lost);
+}
+
+/* The remote's path sequence is unknown again: forget what was lost. */
+static void tbv_path_rx_seq_forget(struct tbv_path *path)
+{
+	path->rx_data_seq_valid = false;
+	bitmap_zero(path->rx_data_seq_lost, TBV_RX_SEQ_LOST_BITS);
+}
+
+/*
  * A stalled sender asked for the credit total. @next_seq is the sequence
  * number its next data frame will carry; every frame before it entered the
  * TX ring ahead of the request, so whatever of them has not arrived by now
@@ -937,6 +964,8 @@ static void tbv_path_answer_credit_request(struct tbv_path *path, u32 next_seq)
 		if (lost > tbv_path_data_credit_window(path->cfg.rx_ring_size))
 			lost = 0;
 		if (lost) {
+			tbv_path_rx_seq_mark_lost(path, path->rx_data_seq_next,
+						  lost);
 			path->rx_data_seq_next = next_seq &
 						 TBV_NATIVE_DATA_PATH_SEQ_MASK;
 			if (state)
@@ -1562,7 +1591,16 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work)
 			msecs_to_jiffies(TBV_RX_SUPP_POLL_DELAY_MS));
 }
 
-#define TBV_RX_WATCH_MS 1000
+/*
+ * The RX watch period (tbv_path_rx_watch_work()), which also runs the TX
+ * interrupt watch and TX liveness. It acts only when no RX frame was taken
+ * for a whole period with one waiting, which a working interrupt never
+ * allows for anywhere near this long, and then only queues the ring's own
+ * work, harmless if that was merely late. So a short period costs no false
+ * alarms, and a ring with a dead interrupt is drained within 250-500 ms,
+ * before the senders' ACK timeouts pile up.
+ */
+#define TBV_RX_WATCH_MS 250
 
 /* struct ring_desc (drivers/thunderbolt/nhi_regs.h): flags are bits 20-31 of DW2. */
 static bool tbv_ring_desc_completed(const struct tb_ring *ring, int index)
@@ -1577,16 +1615,18 @@ static bool tbv_ring_desc_completed(const struct tb_ring *ring, int index)
  * TX interrupt watchdog, run by the RX watch work. The TX poll takes the
  * completions a dead TX interrupt leaves, so the ring never fills and
  * nothing fails, but the path runs at the poll's pace. If for
- * TBV_TX_IRQ_WATCH_PERIODS periods in a row the poll took at least
- * TBV_TX_IRQ_WATCH_MIN_FRAMES frames and the interrupt took none, re-arm
- * the interrupt (tbv_ring_rearm_int()), count what was wrong and warn.
+ * TBV_TX_IRQ_WATCH_PERIODS periods in a row (TBV_TX_IRQ_WATCH_MS) the poll
+ * took at least TBV_TX_IRQ_WATCH_MIN_FRAMES frames each (64 a second) and
+ * the interrupt took none, re-arm the interrupt (tbv_ring_rearm_int()),
+ * count what was wrong and warn.
  * The warning is ratelimited, not once: a ring that loses its interrupt
  * again warns again, and tx_irq_rearmed counts every re-arm. A
  * working interrupt takes nearly every frame, as its work drains the ring
  * before the next poll comes.
  */
-#define TBV_TX_IRQ_WATCH_PERIODS 2
-#define TBV_TX_IRQ_WATCH_MIN_FRAMES 64
+#define TBV_TX_IRQ_WATCH_MS 2000
+#define TBV_TX_IRQ_WATCH_PERIODS (TBV_TX_IRQ_WATCH_MS / TBV_RX_WATCH_MS)
+#define TBV_TX_IRQ_WATCH_MIN_FRAMES (64 * TBV_RX_WATCH_MS / 1000)
 
 static void tbv_path_tx_irq_watch(struct tbv_path *path)
 {
@@ -1613,7 +1653,7 @@ static void tbv_path_tx_irq_watch(struct tbv_path *path)
 	atomic64_inc(&path->tx_irq_rearmed);
 	pr_warn_ratelimited("rail %u: TX completions came only from polling for %u ms; re-armed the TX ring interrupt (status bit %s, enable bit %s, vector %s)\n",
 			    path->rail ? path->rail->rail_id : 0,
-			    TBV_TX_IRQ_WATCH_PERIODS * TBV_RX_WATCH_MS,
+			    TBV_TX_IRQ_WATCH_MS,
 			    found & TBV_RING_REARM_STATUS ? "was set" : "clear",
 			    found & TBV_RING_REARM_ENABLE ? "was off" : "on",
 			    found & TBV_RING_REARM_VECTOR ? "was wrong" : "right");
@@ -1673,32 +1713,64 @@ static void tbv_path_tx_watch(struct tbv_path *path)
 }
 
 /*
- * Every second: if the RX ring holds a completed frame at the same tail as
- * a second ago, the ring's interrupt did not run in between (its status bit
- * stuck on an NHI without auto-clear, see tbv_ring_clear_int()). The ring
- * then fills and stops taking frames, and no new interrupt can come.
- * Re-arm the interrupt (tbv_ring_rearm_int(): clear the status, and set
- * the enable bit and vector if they were lost), take the completed frames
- * by polling, as the interrupt work would have, and let the next frame
- * raise an interrupt again. With working interrupts the tail moves within
- * microseconds, so this never polls beside the interrupt work. With
- * native_rx_progress the worker takes the frames instead, so the ring
- * keeps a single consumer.
+ * Whether the RX watch should act, from what it saw a period ago (@seen: a
+ * completed frame waited at the ring's tail; @last_tail, @last_completed:
+ * that tail and data_rx_completed) and what it sees now (@done, @tail,
+ * @completed). Only if the same completed frame still waits and no frame
+ * was taken in between. The tail runs modulo the ring size, so at a high
+ * frame rate it is back at the same index by chance about once per ring
+ * size of checks, and with the receiver the bottleneck a completed frame
+ * nearly always waits: that alone, without data_rx_completed frozen, is an
+ * alias (*alias set), not a stall.
+ */
+static bool tbv_path_rx_watch_stalled(bool seen, int last_tail,
+				      u64 last_completed, bool done, int tail,
+				      u64 completed, bool *alias)
+{
+	*alias = false;
+	if (!done || !seen || tail != last_tail)
+		return false;
+	if (completed != last_completed) {
+		*alias = true;
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Every period: if the RX ring holds a completed frame at the same tail as
+ * a period ago and no frame was taken in between (data_rx_completed did
+ * not move), the ring's interrupt did not run (its status bit stuck on an
+ * NHI without auto-clear, see tbv_ring_clear_int()). The ring then fills
+ * and stops taking frames, and no new interrupt can come. Re-arm the
+ * interrupt (tbv_ring_rearm_int(): clear the status, and set the enable
+ * bit and vector if they were lost) and queue the ring's own work, as the
+ * interrupt would have, so that work stays the only consumer of the ring:
+ * frames taken here beside a batch it is still handing out would reach
+ * tbv_path_rx_note_seq() out of order. The next frame raises an interrupt
+ * again. With native_rx_progress the worker takes the frames instead, for
+ * the same reason. If the ring's work is still pending, the interrupt did
+ * run and only the work is late: counted in rx_watch_work_late, with no
+ * re-arm and no warning.
  */
 static void tbv_path_rx_watch_work(struct work_struct *work)
 {
 	struct tbv_path *path = container_of(to_delayed_work(work),
 					     struct tbv_path, rx_watch_work);
 	struct tb_ring *ring = READ_ONCE(path->rx_ring);
-	struct ring_frame *frame;
 	unsigned long flags;
+	bool queued = false;
+	bool stalled;
+	bool running;
 	bool done = false;
+	bool alias;
 	int tail = -1;
-	u32 n = 0;
+	u64 completed;
 
 	if (!ring || (path->state != TBV_PATH_RING_STARTED &&
 		      path->state != TBV_PATH_TUNNEL_ENABLED))
 		return;
+	completed = atomic64_read(&path->data_rx_completed);
 	spin_lock_irqsave(&ring->lock, flags);
 	if (ring->running && ring->head != ring->tail) {
 		tail = ring->tail;
@@ -1706,7 +1778,19 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 	}
 	spin_unlock_irqrestore(&ring->lock, flags);
 
-	if (done && path->rx_watch_seen && tail == path->rx_watch_tail) {
+	stalled = tbv_path_rx_watch_stalled(path->rx_watch_seen,
+					    path->rx_watch_tail,
+					    path->rx_watch_completed, done,
+					    tail, completed, &alias);
+	if (stalled && !path->rx_progress_use && work_pending(&ring->work)) {
+		/*
+		 * The interrupt ran and queued the ring's work, which has not
+		 * run yet (its CPU busy for a whole period): nothing to re-arm
+		 * and nothing to warn about.
+		 */
+		atomic64_inc(&path->rx_watch_work_late);
+		done = false;
+	} else if (stalled) {
 		/* A start_poll ring masks its own interrupt while polled. */
 		tbv_ring_count_rearm(path->rx_irq_rearm_why,
 				     tbv_ring_rearm_int(ring,
@@ -1719,21 +1803,31 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 					    path->rail ? path->rail->rail_id : 0,
 					    TBV_RX_WATCH_MS);
 		} else {
-			while (n < path->rx_frame_count &&
-			       (frame = path->ring_ops->poll(ring))) {
-				if (frame->callback)
-					frame->callback(ring, frame, false);
-				n++;
-			}
-			atomic64_add(n, &path->rx_poll_reaped);
-			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; re-armed it and took %u frames by polling\n",
-					    path->rail ? path->rail->rail_id : 0,
-					    TBV_RX_WATCH_MS, n);
+			/*
+			 * Under the ring's lock, as the interrupt queues it:
+			 * tb_ring_stop() clears running under it and then
+			 * flushes the work, and the path's teardown cancels
+			 * this watch before it frees the ring.
+			 */
+			spin_lock_irqsave(&ring->lock, flags);
+			running = ring->running;
+			if (running)
+				queued = schedule_work(&ring->work);
+			spin_unlock_irqrestore(&ring->lock, flags);
+			/* Already queued: the work, not the interrupt, is late. */
+			if (running)
+				pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; re-armed it and %s the ring's work\n",
+						    path->rail ? path->rail->rail_id : 0,
+						    TBV_RX_WATCH_MS,
+						    queued ? "queued" : "found already queued");
 		}
 		done = false;
+	} else if (alias) {
+		atomic64_inc(&path->rx_watch_alias);
 	}
 	path->rx_watch_seen = done;
 	path->rx_watch_tail = tail;
+	path->rx_watch_completed = completed;
 	tbv_path_tx_irq_watch(path);
 	tbv_path_tx_watch(path);
 	tbv_path_queue_delayed_work(path, &path->rx_watch_work,
@@ -1885,10 +1979,25 @@ static unsigned int tbv_path_frame_type(const void *buf, u32 len)
 }
 
 /*
- * Checks a native data frame's path sequence number and returns how many
- * frames went missing on the path before it; their data credits must be
- * returned, since they never occupied an RX buffer. Retransmission recovers
- * their messages.
+ * Checks a native data frame's path sequence number and returns the data
+ * credits it returns: its own and those of the frames that went missing on
+ * the path before it, which never occupied an RX buffer. Retransmission
+ * recovers their messages.
+ *
+ * A frame behind the expected number, by no more than the credit window,
+ * that was counted missing when a newer one came (rx_data_seq_lost) arrived
+ * after it (frames taken from the ring out of order), and its credit went
+ * back then. It counts in data_rx_reordered, returns no credit and leaves
+ * the expected number alone. data_rx_lost keeps it: that counter only goes
+ * up (the RDMA counter rx_lost_frames and rate tools read it), and the
+ * frames lost for good are data_rx_lost - data_rx_reordered. Moving that back
+ * would make the next newer frame look like a gap of every frame in
+ * between, and return their credits a second time. Anything else is a
+ * restart (data_rx_seq_restart) and the sequence goes on from the frame: a
+ * frame farther away either way than the credit window cannot be in
+ * flight, and one behind that was never counted lost is from a remote
+ * that started numbering again (a reload without a path reset here) or a
+ * duplicate, whose credit was never returned.
  */
 static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 {
@@ -1896,25 +2005,50 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 	u16 v = tbv_wire_get_le16((const tbv_wire_u8 *)buf +
 				  TBV_NATIVE_DATA_PATH_SEQ_OFFSET);
 	u16 seq = v & TBV_NATIVE_DATA_PATH_SEQ_MASK;
+	u32 window = tbv_path_data_credit_window(path->cfg.rx_ring_size);
 	u32 lost = 0;
+	u32 behind;
 
-	if (path->rx_data_seq_valid)
+	if (path->rx_data_seq_valid) {
 		lost = (seq - path->rx_data_seq_next) &
 		       TBV_NATIVE_DATA_PATH_SEQ_MASK;
+		behind = (path->rx_data_seq_next - seq) &
+			 TBV_NATIVE_DATA_PATH_SEQ_MASK;
+		if (lost && behind <= window &&
+		    test_bit(seq % TBV_RX_SEQ_LOST_BITS, path->rx_data_seq_lost)) {
+			__clear_bit(seq % TBV_RX_SEQ_LOST_BITS,
+				    path->rx_data_seq_lost);
+			if (state)
+				atomic64_inc(&state->data_rx_reordered);
+			atomic64_inc(&path->data_rx_reordered);
+			return 0;
+		}
+	}
+	if (!path->rx_data_seq_valid || lost > window) {
+		if (path->rx_data_seq_valid) {
+			if (state)
+				atomic64_inc(&state->data_rx_seq_restart);
+			atomic64_inc(&path->data_rx_seq_restart);
+		}
+		/* A new incarnation: nothing of it was counted lost yet. */
+		bitmap_zero(path->rx_data_seq_lost, TBV_RX_SEQ_LOST_BITS);
+		path->rx_data_seq_next = (seq + 1) &
+					 TBV_NATIVE_DATA_PATH_SEQ_MASK;
+		path->rx_data_seq_valid = true;
+		return 1;
+	}
+	tbv_path_rx_seq_mark_lost(path, path->rx_data_seq_next, lost);
+	__clear_bit(seq % TBV_RX_SEQ_LOST_BITS, path->rx_data_seq_lost);
 	path->rx_data_seq_next = (seq + 1) & TBV_NATIVE_DATA_PATH_SEQ_MASK;
-	path->rx_data_seq_valid = true;
 	if (!lost)
-		return 0;
-	/* More than the credit window cannot be in flight: a restart. */
-	if (lost > tbv_path_data_credit_window(path->cfg.rx_ring_size))
-		return 0;
+		return 1;
 
 	if (state)
 		atomic64_add(lost, &state->data_rx_lost);
 	atomic64_add(lost, &path->data_rx_lost);
 	pr_warn_ratelimited("native RX lost %u frame(s) before path seq %u\n",
 			    lost, seq);
-	return lost;
+	return 1 + lost;
 }
 
 /*
@@ -1926,19 +2060,21 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
  * sender a credit with no RX buffer behind it, and its zero sequence
  * number would move the expected one, so the next frames would look lost
  * or restart the sequence. Frames on a path without a peer (ring loop)
- * are never numbered and each returns its credit.
+ * are never numbered and each returns its credit, without the sequence
+ * check: their numbers are all zero, so each would look reordered.
  */
 static u32 tbv_path_rx_take_credits(struct tbv_path *path, const void *buf)
 {
 	u16 v = tbv_wire_get_le16((const tbv_wire_u8 *)buf +
 				  TBV_NATIVE_DATA_PATH_SEQ_OFFSET);
 
-	if (!(v & TBV_NATIVE_DATA_PATH_SEQ_PRESENT) && path->rail &&
-	    path->rail->peer) {
+	if (!(v & TBV_NATIVE_DATA_PATH_SEQ_PRESENT)) {
+		if (!path->rail || !path->rail->peer)
+			return 1;
 		atomic64_inc(&path->data_rx_unstamped);
 		return 0;
 	}
-	return 1 + tbv_path_rx_note_seq(path, buf);
+	return tbv_path_rx_note_seq(path, buf);
 }
 
 static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
@@ -1979,7 +2115,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 	 * first frame after the window.
 	 */
 	if (unlikely(READ_ONCE(path->rx_reset_drop))) {
-		path->rx_data_seq_valid = false;
+		tbv_path_rx_seq_forget(path);
 		path->rx_raw_pending = false;
 		atomic64_inc(&path->data_rx_reset_dropped);
 		goto repost;
@@ -4227,7 +4363,7 @@ int tbv_path_reset(struct tbv_path *path)
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 	/* The rings are stopped: nothing runs RX completion now. */
 	path->rx_data_seq_next = 0;
-	path->rx_data_seq_valid = false;
+	tbv_path_rx_seq_forget(path);
 	path->rx_raw_pending = false;
 	path->rx_raw_poisoned = false;
 	WRITE_ONCE(path->rx_dead, false);

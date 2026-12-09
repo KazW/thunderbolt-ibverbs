@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="tbv-smoke-") as directory:
         subprocess.run([binary], check=True)
 for name in ("rail-sibling", "rail-removal", "qp-reuse", "qp-drain", "source-layout", "provider-patches", "verbs-control-state", "verbs-control-lifetime",
              "verbs-dma-wait", "verbs-post", "verbs-rx-state", "host-credit-peek", "bench-helpers", "profiling", "framework-desktop", "rx-error-recovery",
-             "native-build-backpressure", "verbs-dmabuf-cancel", "read-request-busy", "control-burst",
+             "native-build-backpressure", "verbs-dmabuf-cancel", "read-request-busy", "control-burst", "rx-watch",
              "sq-order", "qp-reset", "dmabuf-reset", "relay-pick", "routed-pacing", "legacy-route-match", "recv-drain",
              "recv-err-drop", "qp-put", "route-exclusive", "qp-ack-timeout"):
     subprocess.run([sys.executable, str(ROOT / f"tools/ci/{name}-smoke.py")], check=True)

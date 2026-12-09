@@ -14,12 +14,13 @@ def definitions(source, names):
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 path = (ROOT / 'kernel/path.c').read_text()
 reack = functions(ibdev, ('tbv_psn_delta', 'tbv_rx_reack_duplicate_locked'))
-credit = definitions(path, ('tbv_path_data_credit_window', 'tbv_path_rx_note_seq',
-                          'tbv_path_rx_take_credits'))
+credit = definitions(path, ('tbv_path_data_credit_window', 'tbv_path_rx_seq_mark_lost',
+                          'tbv_path_rx_note_seq', 'tbv_path_rx_take_credits'))
 shim = r'''
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
 #include "proto/native_data.h"
 typedef uint64_t u64;
 typedef uint32_t u32;
@@ -33,11 +34,19 @@ typedef uint16_t u16;
 #define lockdep_assert_held(l) ((void)(l))
 #define atomic64_inc(p) (++*(p))
 #define atomic64_add(n, p) (*(p) += (n))
+#define atomic64_dec_if_positive(p) do { if (*(p) > 0) --*(p); } while (0)
+#define TBV_RX_SEQ_LOST_BITS 1024
+#define BITS_PER_LONG (8 * (int)sizeof(long))
+#define __set_bit(b, a) ((a)[(b) / BITS_PER_LONG] |= 1UL << ((b) % BITS_PER_LONG))
+#define __clear_bit(b, a) ((a)[(b) / BITS_PER_LONG] &= ~(1UL << ((b) % BITS_PER_LONG)))
+#define test_bit(b, a) (!!((a)[(b) / BITS_PER_LONG] & (1UL << ((b) % BITS_PER_LONG))))
+#define bitmap_zero(a, bits) memset((a), 0, (bits) / 8)
 #define pr_warn_ratelimited(...) ((void)0)
 static u64 now_ns = 1000000;
 static u64 ktime_get_ns(void) { return now_ns; }
 struct tbv_state { long data_rx_duplicate_ack, data_rx_duplicate_ack_skipped,
-		   data_rx_ack_history_miss, data_rx_lost; };
+		   data_rx_ack_history_miss, data_rx_lost,
+		   data_rx_reordered, data_rx_seq_restart; };
 struct tbv_qp {
 	int rx_lock;
 	u32 rx_expected_psn;
@@ -50,7 +59,8 @@ struct tbv_path {
 	struct { u32 rx_ring_size; } cfg;
 	bool rx_data_seq_valid;
 	u32 rx_data_seq_next;
-	long data_rx_lost, data_rx_unstamped;
+	long data_rx_lost, data_rx_unstamped, data_rx_reordered, data_rx_seq_restart;
+	unsigned long rx_data_seq_lost[TBV_RX_SEQ_LOST_BITS / BITS_PER_LONG];
 };
 struct tbv_path;
 static int acks, ack_psn[64], ack_ret;

@@ -181,13 +181,15 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   rail->path.cfg.sof_mask,
 				   rail->path.cfg.eof_mask);
 			seq_printf(s,
-				   "    data_rx_completed=%lld data_rx_canceled=%lld data_rx_credit_sent=%lld data_rx_credit_send_error=%lld data_rx_repost_failed=%lld data_rx_lost=%lld rx_credit_pending=%u\n",
+				   "    data_rx_completed=%lld data_rx_canceled=%lld data_rx_credit_sent=%lld data_rx_credit_send_error=%lld data_rx_repost_failed=%lld data_rx_lost=%lld data_rx_reordered=%lld data_rx_seq_restart=%lld rx_credit_pending=%u\n",
 				   atomic64_read(&rail->path.data_rx_completed),
 				   atomic64_read(&rail->path.data_rx_canceled),
 				   atomic64_read(&rail->path.data_rx_credit_sent),
 				   atomic64_read(&rail->path.data_rx_credit_send_error),
 				   atomic64_read(&rail->path.data_rx_repost_failed),
 				   atomic64_read(&rail->path.data_rx_lost),
+				   atomic64_read(&rail->path.data_rx_reordered),
+				   atomic64_read(&rail->path.data_rx_seq_restart),
 				   rail->path.rx_data_credit_pending);
 			/* Why a path with queued frames is not sending. */
 			seq_printf(s,
@@ -242,7 +244,7 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   atomic64_read(&rail->path.tx_irq_rearm_why[1]),
 				   atomic64_read(&rail->path.tx_irq_rearm_why[2]));
 			seq_printf(s,
-				   "    rx_ring_irq vector=%d irq=%d irq_reaped=%lld poll_reaped=%lld rearmed=%lld rearm_status=%lld rearm_enable=%lld rearm_vector=%lld\n",
+				   "    rx_ring_irq vector=%d irq=%d irq_reaped=%lld poll_reaped=%lld rearmed=%lld rearm_status=%lld rearm_enable=%lld rearm_vector=%lld watch_alias=%lld work_late=%lld\n",
 				   rail->path.rx_ring_vector,
 				   rail->path.rx_ring_irq,
 				   atomic64_read(&rail->path.data_rx_completed) -
@@ -251,7 +253,9 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   atomic64_read(&rail->path.rx_irq_rearmed),
 				   atomic64_read(&rail->path.rx_irq_rearm_why[0]),
 				   atomic64_read(&rail->path.rx_irq_rearm_why[1]),
-				   atomic64_read(&rail->path.rx_irq_rearm_why[2]));
+				   atomic64_read(&rail->path.rx_irq_rearm_why[2]),
+				   atomic64_read(&rail->path.rx_watch_alias),
+				   atomic64_read(&rail->path.rx_watch_work_late));
 		}
 	}
 	mutex_unlock(&state->lock);
