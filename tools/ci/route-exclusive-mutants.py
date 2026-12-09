@@ -206,7 +206,7 @@ MUTANTS = {
         "\t    tbv_route_rail_heard_locked(rx_path->rail)) {")]),
     # A routed QP's response takes the request's rail unchecked.
     'qp-read-response-routed-shortcut': ('kernel/ibdev.c', [
-        ("\tif (usable && !routed)\n\t\treturn rx_path;", "\tif (usable)\n\t\treturn rx_path;")]),
+        ("\tif (usable && !routed)\n\t\treturn rx_path;", "\tif (usable && (!routed || 1))\n\t\treturn rx_path;")]),
     'qp-rebind-any-link': ('kernel/ibdev.c', [(
         "\t    !rail->peer->remote_host_known ||\n\t    !(tbv_route_path_exclusive(&rail->path) ||\n\t      tbv_route_link_exclusive_locked(rail->peer))) {",
         "\t    !rail->peer->remote_host_known) {")]),
