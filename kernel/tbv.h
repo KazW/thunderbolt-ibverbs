@@ -489,7 +489,8 @@ struct tbv_rail {
 	 * Per-rail IB device. Lifecycle managed by tbv_ibdev_rail_event()
 	 * (see ibdev.c); written under state->rail_register_lock and
 	 * state->lock. NULL means this rail has not yet reached the data-ready
-	 * edge (or has been torn down).
+	 * edge (or has been torn down). A device outlives its rail while its
+	 * NHI is present, and the next rail of that NHI and lane takes it.
 	 */
 	struct tbv_ibdev *ibdev;
 	atomic_t native_qp_bind_count;

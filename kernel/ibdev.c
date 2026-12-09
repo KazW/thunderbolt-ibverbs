@@ -538,11 +538,16 @@ struct tbv_ibdev {
 	struct net_device *netdev;
 	struct tbv_qp *gsi_qp;
 	/*
-	 * Per-rail device identity. GSI QPs stay bound to this rail, though
-	 * their MADs leave on a link to the destination host. Native data
-	 * QPs created on this device may be assigned to sibling rails for
-	 * the same peer by tbv_select_qp_rail_locked(), and at RTR to a link
-	 * to another host by tbv_qp_select_dest_rail_locked().
+	 * The rail the device carries now. GSI QPs stay bound to this rail,
+	 * though their MADs leave on a link to the destination host. Native
+	 * data QPs created on this device may be assigned to sibling rails
+	 * for the same peer by tbv_select_qp_rail_locked(), and at RTR to a
+	 * link to another host by tbv_qp_select_dest_rail_locked(). NULL
+	 * while the device is kept without a link: it belongs to its NHI and
+	 * stays registered while the NHI is present (tbv_ibdev_keeps_locked()),
+	 * until a rail of the same NHI and lane comes up and takes it
+	 * (tbv_ibdev_find_kept_locked()). Written under rail_register_lock and
+	 * state->lock; read under either.
 	 */
 	struct tbv_rail *rail;
 	/* On state->ibdevs while registered; under rail_register_lock. */
