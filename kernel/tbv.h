@@ -217,12 +217,15 @@ struct tbv_path {
 	 * route_exclusive_remote: the neighbour's own ROUTE frames on this
 	 * rail say it does. Either keeps transit routes and relayed frames
 	 * off the rail; relay_exclusive_refused counts the relayed frames
-	 * refused for it.
+	 * refused for it. route_transit_heard: as route_heard, but kept across
+	 * resets: the neighbour stays a transit hop while one of its links
+	 * that is not exclusive was heard within the hold time.
 	 */
 	bool multihop;
 	bool route_exclusive;
 	bool route_exclusive_remote;
 	unsigned long route_heard;
+	unsigned long route_transit_heard;
 	atomic64_t relay_exclusive_refused;
 	atomic_t relay_queued;
 	s64 relay_progress_mark;

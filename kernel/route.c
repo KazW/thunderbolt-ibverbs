@@ -156,21 +156,80 @@ bool tbv_route_host_heard_locked(struct tbv_state *state, const u8 host[16])
 	return tbv_route_link_bw_locked(state, host, true);
 }
 
+/*
+ * Neighbour @host's "last transit heard" time: the latest ROUTE frame heard
+ * on a rail of a link to it that is not set exclusive at either end and is
+ * not being removed (0: none). A reset clears route_heard but keeps this.
+ */
+static unsigned long tbv_route_transit_heard_at_locked(struct tbv_state *state,
+						       const u8 host[16])
+{
+	unsigned long last = 0;
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+
+	list_for_each_entry(peer, &state->peers, node) {
+		if (!tbv_route_peer_to_locked(peer, host))
+			continue;
+		list_for_each_entry(rail, &peer->rails, node) {
+			unsigned long heard =
+				READ_ONCE(rail->path.route_transit_heard);
+
+			/* The flags tbv_route_rx_adv() set before it. */
+			smp_rmb();
+			if (!heard || rail->removing ||
+			    tbv_route_path_exclusive(&rail->path))
+				continue;
+			if (!last || time_after(heard, last))
+				last = heard;
+		}
+	}
+	return last;
+}
+
+/*
+ * Whether neighbour @host may be a transit hop now: a link to it that is
+ * not exclusive was heard within TBV_ROUTE_HOLD_MS. A link that exists but
+ * stays silent (one-way, stuck not ready, quarantined) stops counting once
+ * that time is over, as a link that is only reset rides it out. Routes
+ * through a neighbour that is not are advertised to nobody and dropped,
+ * and its own entry serves only for its node id and GIDs. A "soft"
+ * exclusive mode (transit as a last resort) would start here; see route.h.
+ */
+static bool tbv_route_transit_heard_locked(struct tbv_state *state,
+					   const u8 host[16])
+{
+	unsigned long last = tbv_route_transit_heard_at_locked(state, host);
+
+	return last &&
+	       time_before(jiffies, last + msecs_to_jiffies(TBV_ROUTE_HOLD_MS));
+}
+
 static void tbv_route_entry_del(struct tbv_route_entry *e)
 {
 	list_del(&e->node);
 	kfree(e);
 }
 
-/* The best RIB entry for @host: fewest hops, most bandwidth, lowest via. */
+/*
+ * The best RIB entry for @host: fewest hops, most bandwidth, lowest via;
+ * with @transit, among those whose next hop may be a transit hop now
+ * (tbv_route_transit_heard_locked()). That one carries frames: the FIB,
+ * the next hop and the advertisements use it. Without @transit, the
+ * host's node id and GIDs, which a neighbour reached only over exclusive
+ * links still has.
+ */
 static struct tbv_route_entry *
-tbv_route_best_locked(struct tbv_route_state *rs, const u8 host[16])
+tbv_route_pick_locked(struct tbv_route_state *rs, const u8 host[16],
+		      bool transit)
 {
 	struct tbv_route_entry *best = NULL;
 	struct tbv_route_entry *e;
 
 	list_for_each_entry(e, &rs->rib, node) {
 		if (memcmp(e->host, host, 16))
+			continue;
+		if (transit && !tbv_route_transit_heard_locked(rs->state, e->via))
 			continue;
 		if (!best || e->hops < best->hops ||
 		    (e->hops == best->hops &&
@@ -180,6 +239,18 @@ tbv_route_best_locked(struct tbv_route_state *rs, const u8 host[16])
 			best = e;
 	}
 	return best;
+}
+
+static struct tbv_route_entry *
+tbv_route_best_locked(struct tbv_route_state *rs, const u8 host[16])
+{
+	return tbv_route_pick_locked(rs, host, false);
+}
+
+static struct tbv_route_entry *
+tbv_route_best_transit_locked(struct tbv_route_state *rs, const u8 host[16])
+{
+	return tbv_route_pick_locked(rs, host, true);
 }
 
 static bool tbv_route_is_best_locked(struct tbv_route_state *rs,
@@ -243,7 +314,7 @@ static struct tbv_fib *tbv_route_fib_build_locked(struct tbv_route_state *rs)
 		struct tbv_route_entry *via_best;
 		struct tbv_peer *peer;
 
-		if (!tbv_route_is_best_locked(rs, e))
+		if (tbv_route_best_transit_locked(rs, e->host) != e)
 			continue;
 		if (tbv_route_node_clash_locked(rs, e)) {
 			atomic64_inc(&rs->node_collisions);
@@ -396,35 +467,12 @@ static bool tbv_route_has_link_locked(struct tbv_state *state,
 }
 
 /*
- * Whether neighbour @host has a link that may carry transit: one not set
- * exclusive at either end, and not being removed (it may be silent for
- * now, as tbv_route_has_link_locked() allows). Routes through a neighbour
- * with none are advertised to nobody and dropped. A "soft" exclusive mode
- * (transit as a last resort) would start here; see route.h.
- */
-static bool tbv_route_has_transit_link_locked(struct tbv_state *state,
-					      const u8 host[16])
-{
-	struct tbv_peer *peer;
-	struct tbv_rail *rail;
-
-	list_for_each_entry(peer, &state->peers, node) {
-		if (!tbv_route_peer_to_locked(peer, host))
-			continue;
-		list_for_each_entry(rail, &peer->rails, node)
-			if (!rail->removing &&
-			    !tbv_route_path_exclusive(&rail->path))
-				return true;
-	}
-	return false;
-}
-
-/*
  * Drops RIB entries that expired, whose neighbour has no link left at all,
- * or that lead through a neighbour with no transit link (only exclusive
- * ones): the neighbour's own entry stays. A link that is only silent for
- * now (not heard, not ready, being reset) keeps them until their hold time
- * ends: the FIB leaves its rails out meanwhile. Returns whether any went.
+ * or that lead through a neighbour that is no transit hop now (only
+ * exclusive links, or its normal ones silent past the hold time): the
+ * neighbour's own entry stays. A link that is only silent for now (not
+ * heard, not ready, being reset) keeps them until their hold time ends:
+ * the FIB leaves its rails out meanwhile. Returns whether any went.
  */
 static bool tbv_route_expire_locked(struct tbv_route_state *rs)
 {
@@ -436,7 +484,7 @@ static bool tbv_route_expire_locked(struct tbv_route_state *rs)
 		if (time_after(jiffies, e->expires) ||
 		    !tbv_route_has_link_locked(rs->state, e->via) ||
 		    (memcmp(e->host, e->via, 16) &&
-		     !tbv_route_has_transit_link_locked(rs->state, e->via))) {
+		     !tbv_route_transit_heard_locked(rs->state, e->via))) {
 			tbv_route_entry_del(e);
 			changed = true;
 		}
@@ -627,6 +675,7 @@ void tbv_route_rx_adv(struct tbv_state *state, struct tbv_path *path,
 	/* tbv_route_rail_heard_locked() sees the flag with route_heard. */
 	smp_wmb();
 	WRITE_ONCE(path->route_heard, jiffies ?: 1);
+	WRITE_ONCE(path->route_transit_heard, jiffies ?: 1);
 
 	spin_lock_irqsave(&rs->rx_lock, flags);
 	if (rs->rx_queued >= TBV_ROUTE_RX_QUEUE_MAX) {
@@ -663,24 +712,27 @@ static u32 tbv_route_build_advs_locked(struct tbv_route_state *rs,
 		lens[n++] = len;
 
 	list_for_each_entry(e, &rs->rib, node) {
+		struct tbv_route_entry *t;
+
 		if (n == max)
 			break;
 		if (!tbv_route_is_best_locked(rs, e) ||
 		    tbv_route_node_clash_locked(rs, e))
 			continue;
+		/*
+		 * The route that carries frames (@e names the host); a host
+		 * with none, reached only over exclusive links or silent
+		 * ones, is no transit destination. Split horizon, poisoned
+		 * reverse on the route used.
+		 */
+		t = tbv_route_best_transit_locked(rs, e->host);
 		memset(&adv, 0, sizeof(adv));
 		memcpy(adv.host_id, e->host, 16);
 		adv.node = e->node_id;
-		/*
-		 * Split horizon, poisoned reverse; and a host reached only
-		 * over exclusive links is no transit destination.
-		 */
-		adv.hops = !memcmp(e->via, to, 16) ||
-			   !tbv_route_has_transit_link_locked(rs->state,
-							       e->via) ?
-			   TBV_NATIVE_ROUTE_HOPS_INFINITY : e->hops;
+		adv.hops = t && memcmp(t->via, to, 16) ?
+			   t->hops : TBV_NATIVE_ROUTE_HOPS_INFINITY;
 		adv.flags = e->flags;
-		adv.bw_mbps = e->bw_mbps;
+		adv.bw_mbps = t ? t->bw_mbps : e->bw_mbps;
 		adv.gid_count = e->gid_count;
 		memcpy(adv.gids, e->gids, sizeof(adv.gids));
 		len = tbv_native_route_build(frames[n], 256, &adv);
@@ -958,10 +1010,10 @@ int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
 }
 
 /*
- * A best route to @node_id in the RIB (@direct: to a neighbour itself that
- * has a link that may carry transit), still within its hold time: the FIB
- * leaves it out while no rail to its next hop is heard, as when the only
- * one resets.
+ * A route to @node_id in the RIB that carries frames (@direct: the one to
+ * a neighbour itself), still within its hold time and with its next hop
+ * heard over a normal link within it: the FIB leaves it out while no rail
+ * to its next hop is heard, as when the only one resets.
  */
 static bool tbv_route_rib_holds_locked(struct tbv_route_state *rs,
 				       u16 node_id, bool direct)
@@ -970,11 +1022,9 @@ static bool tbv_route_rib_holds_locked(struct tbv_route_state *rs,
 
 	list_for_each_entry(e, &rs->rib, node) {
 		if (e->node_id != node_id ||
-		    (direct && (e->hops != 1 || memcmp(e->via, e->host, 16) ||
-				!tbv_route_has_transit_link_locked(rs->state,
-								   e->host))))
+		    (direct && (e->hops != 1 || memcmp(e->via, e->host, 16))))
 			continue;
-		if (tbv_route_is_best_locked(rs, e) &&
+		if (tbv_route_best_transit_locked(rs, e->host) == e &&
 		    !tbv_route_node_clash_locked(rs, e))
 			return true;
 	}
@@ -1315,6 +1365,17 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 				   "/exclusive" : "",
 				   READ_ONCE(rail->path.route_exclusive_remote) ?
 				   "/exclusive-remote" : "");
+		if (peer->remote_host_known) {
+			/* Of the neighbour host, over any of its links. */
+			unsigned long t = tbv_route_transit_heard_at_locked(
+				state, peer->remote_host_id);
+
+			if (t)
+				seq_printf(s, " transit_heard %u ms ago",
+					   jiffies_to_msecs(jiffies - t));
+			else
+				seq_puts(s, " transit_heard never");
+		}
 		seq_putc(s, '\n');
 	}
 	for (i = 0; i < rs->nforce; i++)
@@ -1328,7 +1389,9 @@ static int tbv_route_debugfs_show(struct seq_file *s, void *unused)
 			   e->flags & TBV_NATIVE_ROUTE_F_TRUNCATED ? "+" : "",
 			   time_after(e->expires, jiffies) ?
 			   (int)jiffies_to_msecs(e->expires - jiffies) : 0,
-			   tbv_route_is_best_locked(rs, e) ? " best" : "");
+			   tbv_route_best_transit_locked(rs, e->host) == e ?
+			   " best" : tbv_route_is_best_locked(rs, e) ?
+			   " identity" : "");
 	seq_puts(s, "fib:\n");
 	fib = rcu_dereference_protected(rs->fib, lockdep_is_held(&state->lock));
 	for (i = 0; fib && i < fib->count; i++) {

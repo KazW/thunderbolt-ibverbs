@@ -25,12 +25,18 @@
  * two hosts at its ends. Direct QPs between them stripe over it as over
  * any link; nothing transits it. On its rails a host sends only its own
  * advertisement (with TBV_NATIVE_ROUTE_F_EXCLUSIVE when this end set it),
- * and from them it takes only the neighbour's own; a route learned from a
- * neighbour reached only over exclusive links is advertised to nobody (as
- * unreachable) and stays out of the FIB, and the FIB never lists an
- * exclusive rail. So no host learns a transit route over one, and a QP to
- * a host behind one finds no route at once. A neighbour that also has a
- * normal link stays a transit hop over that link only. The relay refuses,
+ * and from them it takes only the neighbour's own. A neighbour is a
+ * transit hop only while one of its normal links was heard within
+ * TBV_ROUTE_HOLD_MS; the FIB, the next hop and the advertisements use the
+ * best route through such a hop, so a host behind an exclusive link is
+ * reached the long way round when there is one, and is advertised as
+ * unreachable when there is none. The direct entry of a neighbour reached
+ * only over exclusive links still gives its node id and GIDs, and direct
+ * QPs between the two hosts use the link as any other. The FIB never
+ * lists an exclusive rail, so no host learns a transit route over one,
+ * and a QP to a host behind one finds no route at once. A neighbour that
+ * also has a normal link stays a transit hop over that link only. The
+ * relay refuses,
  * as a last check, any frame into or out of an exclusive rail whose
  * source or destination is not one of the two hosts (relay_drop_exclusive,
  * and per rail relay_exclusive_refused). Either end setting it is enough:
