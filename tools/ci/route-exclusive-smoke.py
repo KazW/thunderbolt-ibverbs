@@ -1600,7 +1600,8 @@ static void silent(void)
  * B runs a build that predates the flag (its parse knows only TRUNCATED):
  * it rejects A's flagged advertisement every round (adv_rx_bad), so it
  * never hears the link and never routes over it, and A filters the full
- * set B sends over it (adv_rx_exclusive_filtered).
+ * set B sends over it (adv_rx_exclusive_filtered), and takes B's node id
+ * for local delivery from B's own entry only.
  */
 static void old_build(void)
 {
@@ -1628,6 +1629,13 @@ static void old_build(void)
 	assert(next_hop(&A, &C, NULL) == -EHOSTUNREACH);
 	assert(next_hop(&C, &A, NULL) == -EHOSTUNREACH);
 	assert(!reachable(&C, &A, &B));
+	/*
+	 * The node id A takes routed frames from on the link is B's, from
+	 * B's own advertisement, not that of a host B relays (C).
+	 */
+	assert(ab->route_peer_node == B.node);
+	assert(!tbv_route_local_rx_allowed(&A.st, ab, C.node));
+	assert(tbv_route_local_rx_allowed(&A.st, ab, B.node));
 	done();
 }
 

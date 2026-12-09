@@ -164,6 +164,11 @@ MUTANTS = {
          "\tif ((peer && src == peer) || 1)\n\t\treturn true;\n\tatomic64_inc")]),
     'local-rx-no-peer-node': ('kernel/route.c', [
         ("\t\tWRITE_ONCE(path->route_peer_node, it->adv.node);\n", "")]),
+    # The node id comes from any entry the neighbour sends, routes it
+    # relays included (an older build sends them over the link).
+    'local-rx-peer-node-from-relayed': ('kernel/route.c', [(
+        "\t\tWRITE_ONCE(path->route_peer_node, it->adv.node);\n\t}\n",
+        "\t}\n\tWRITE_ONCE(path->route_peer_node, it->adv.node);\n")]),
     'local-rx-not-called': ('kernel/path.c', [(
         "if (ret || !hdr.routed ||\n\t\t\t\t    tbv_route_local_rx_allowed(state, path,\n\t\t\t\t\t\t\t       hdr.route_src))",
         "if (1)")]),
@@ -183,6 +188,13 @@ MUTANTS = {
     'qp-control-unfiltered': ('kernel/ibdev.c', [(
         "if ((routed && !tbv_rail_routed_ok_locked(rail)) ||\n\t\t    !tbv_rail_get_data_ready_locked(rail))\n\t\t\tcontinue;\n\n\t\ttbv_native_control_path_score",
         "if ((routed && 0) ||\n\t\t    !tbv_rail_get_data_ready_locked(rail))\n\t\t\tcontinue;\n\n\t\ttbv_native_control_path_score")]),
+    # Data of a routed QP takes its own rail, or the other rails of the
+    # host's links, exclusive or not.
+    'qp-data-own-unfiltered': ('kernel/ibdev.c', [(
+        "\t     (rail && tbv_rail_routed_ok_locked(rail))) &&\n\t    tbv_rail_get_data_ready_locked(rail))",
+        "\t     rail) &&\n\t    tbv_rail_get_data_ready_locked(rail))")]),
+    'qp-collect-unfiltered': ('kernel/ibdev.c', [
+        ("} else if ((routed && !tbv_rail_routed_ok_locked(rail)) ||", "} else if ((routed && 0) ||")]),
     'qp-read-response-unfiltered': ('kernel/ibdev.c', [(
         "\t      tbv_qp_rail_same_host(tqp, rx_path->rail) &&\n\t      tbv_route_rail_heard_locked(rx_path->rail))))",
         "\t      tbv_qp_rail_same_host(tqp, rx_path->rail))))")]),
