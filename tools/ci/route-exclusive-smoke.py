@@ -479,6 +479,8 @@ static bool tbv_rail_data_ready(const struct tbv_rail *rail)
 struct tbv_qp {
 	struct tbv_state *owner;
 	struct tbv_rail *rail;
+	u8 last_host[16];
+	bool last_host_known;
 	u16 route_dst;
 	bool rail_binding_counted;
 	unsigned long route_rebind_since;

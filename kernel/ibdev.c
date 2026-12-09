@@ -351,15 +351,26 @@ struct tbv_qp {
 	struct ib_qp base;
 	struct tbv_state *owner;
 	/*
-	 * QP rail invariant: every QP is bound to exactly one rail from
-	 * create to destroy. Native non-GSI QPs may be assigned to any ready
-	 * rail for the same peer so multi-QP workloads can use all cables
-	 * while preserving per-QP FIFO ordering. The binding changes only
-	 * on INIT->RTR, to a link to the destination host (tbv_modify_qp()),
-	 * and when a link of another device goes away: to another link to the
-	 * same host, or after the QP is in ERR (tbv_ibdev_release_rail_qps()).
+	 * QP rail binding: a QP is bound to one rail from create to destroy,
+	 * or to none while its link went away and its ib_device has none
+	 * either (tbv_qp_link_lost_locked()). Native non-GSI QPs may be
+	 * assigned to any ready rail for the same peer so multi-QP workloads
+	 * can use all cables while preserving per-QP FIFO ordering. The
+	 * binding changes only on INIT->RTR, to a link to the destination host
+	 * (tbv_modify_qp()), and when its link goes away: to another link to
+	 * the same host, or to its device's link or none after the QP is in
+	 * ERR, or to none until a link to its host is back
+	 * (tbv_ibdev_release_rail_qps()).
 	 */
 	struct tbv_rail *rail;
+	/*
+	 * The host of the last link the QP was bound to, kept when it is
+	 * unbound: without a rail its frames take, and its cancels search,
+	 * the links to that host (tbv_collect_qp_paths_locked()). Written
+	 * with tqp->rail, read under state->lock.
+	 */
+	u8 last_host[16];
+	bool last_host_known;
 	spinlock_t lock;
 	struct mutex rx_lock;
 	/*
@@ -1299,7 +1310,7 @@ void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state)
 		u32 route_dst = 0, pace_w = 0, pace_max_w = 0, pace_inflight = 0;
 		u32 resp_w = 0, resp_inflight = 0;
 		u64 rtt_us = 0;
-		bool releasing, flushing, closing;
+		bool releasing, flushing, closing, unbound;
 		int qp_state;
 
 		xa_lock_irqsave(&state->verbs_qps_xa, flags);
@@ -1333,6 +1344,7 @@ void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state)
 		flushing = found->sq_flushing;
 		closing = found->closing;
 		qp_state = found->state;
+		unbound = !READ_ONCE(found->rail);
 		route_dst = found->route_dst;
 		if (route_dst) {
 			pace_w = found->pace_window;
@@ -1353,6 +1365,9 @@ void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state)
 				   pace_w, pace_max_w, pace_inflight,
 				   (unsigned long long)rtt_us,
 				   resp_w, resp_inflight);
+		/* No rail: waiting for a link to its host, or in ERR. */
+		if (unbound)
+			seq_puts(s, " unbound=1");
 		seq_putc(s, '\n');
 		tbv_qp_put(found);
 	}
@@ -2732,7 +2747,8 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 	u32 path_count = 0;
 	u32 i;
 
-	if (!send || !send->tqp || !READ_ONCE(send->tqp->rail))
+	/* Unbound too: its frames may wait on the links to its host. */
+	if (!send || !send->tqp)
 		return;
 	if (tbv_dmabuf_verbs_enabled()) {
 		tbv_dmabuf_cancel(send);
@@ -2768,7 +2784,7 @@ static void tbv_cancel_read_ctx_packets(struct tbv_read_ctx *read)
 	u32 path_count;
 	u32 i;
 
-	if (!read || !read->tqp || !READ_ONCE(read->tqp->rail))
+	if (!read || !read->tqp)
 		return;
 	tqp = read->tqp;
 	/* The request may have left on another link to the host. */
@@ -3321,9 +3337,10 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 	*route_via = 0;
 	if (route_bw_mbps)
 		*route_bw_mbps = 0;
-	if (!tqp->rail || !tqp->rail->peer)
+	if (tqp->rail && !tqp->rail->peer)
 		return 0;
-	home = dev->rail ? dev->rail->peer : tqp->rail->peer;
+	home = dev->rail ? dev->rail->peer :
+	       tqp->rail ? tqp->rail->peer : NULL;
 	resolved = tbv_resolve_dest_host_locked(state, dgid, local, home, host,
 						&gid_missed);
 	if (!local && (!resolved || gid_missed) &&
@@ -3366,7 +3383,7 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
 			tqp->base.qp_num, *route_dst, *route_via,
 			chosen->peer_id);
 	}
-	if (chosen == tqp->rail->peer)
+	if (tqp->rail && chosen == tqp->rail->peer)
 		return 0;
 
 	rail = tbv_select_peer_rail_locked(chosen, *route_dst, counted);
@@ -3949,26 +3966,37 @@ static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
 				       bool any)
 {
 	bool routed = READ_ONCE(tqp->route_dst);
-	struct tbv_peer *peer;
+	struct tbv_state *state = tqp->owner;
+	struct tbv_peer *peer = NULL;
 	struct tbv_peer *pos;
-	u32 count;
+	const u8 *host;
+	u32 count = 0;
 
 	lockdep_assert_held(&tqp->owner->lock);
 
-	if (!tqp->rail || max_paths == 0 || (!paths && !any))
+	if (max_paths == 0 || (!paths && !any))
 		return 0;
-	peer = tqp->rail->peer;
-	if (!peer)
+	if (tqp->rail) {
+		peer = tqp->rail->peer;
+		if (!peer)
+			return 0;
+		state = peer->state;
+		count = tbv_collect_peer_data_paths_locked(peer, paths, 0,
+							   max_paths, any,
+							   routed);
+		if (!peer->remote_host_known)
+			return count;
+		host = peer->remote_host_id;
+	} else if (tqp->last_host_known) {
+		/* Unbound: every link to the host it was on. */
+		host = tqp->last_host;
+	} else {
 		return 0;
+	}
 
-	count = tbv_collect_peer_data_paths_locked(peer, paths, 0, max_paths,
-						   any, routed);
-	if (!peer->remote_host_known)
-		return count;
-
-	list_for_each_entry(pos, &peer->state->peers, node) {
+	list_for_each_entry(pos, &state->peers, node) {
 		if (pos == peer || !pos->remote_host_known ||
-		    memcmp(pos->remote_host_id, peer->remote_host_id,
+		    memcmp(pos->remote_host_id, host,
 			   sizeof(pos->remote_host_id)))
 			continue;
 		/*
@@ -3976,7 +4004,7 @@ static u32 tbv_collect_qp_paths_locked(struct tbv_qp *tqp,
 		 * Use each cable once, from the ends on this link's NHI, so
 		 * the data crosses it one way as on a link to another host.
 		 */
-		if (tbv_peer_is_self_locked(peer) &&
+		if (peer && tbv_peer_is_self_locked(peer) &&
 		    !tbv_peer_same_nhi(pos, peer))
 			continue;
 		count = tbv_collect_peer_data_paths_locked(pos, paths, count,
@@ -4030,8 +4058,7 @@ tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
 	     (rail && tbv_rail_routed_ok_locked(rail))) &&
 	    tbv_rail_get_data_ready_locked(rail))
 		return &rail->path;
-	if (!rail)
-		return NULL;
+	/* Without a rail, the links to the host it was on. */
 	count = tbv_collect_native_data_paths_for_qp_locked(tqp, paths,
 							    ARRAY_SIZE(paths));
 	return tbv_pick_least_loaded_path(paths, count);
@@ -4110,8 +4137,8 @@ static struct tbv_path *
 tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 					     struct tbv_path *rx_path)
 {
-	struct tbv_peer *peer = tqp->rail->peer;
 	bool routed = READ_ONCE(tqp->route_dst);
+	struct tbv_peer *peer;
 	struct tbv_rail *rail;
 	struct tbv_rail *best = NULL;
 	u32 best_data_score = U32_MAX;
@@ -4119,6 +4146,10 @@ tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 
 	lockdep_assert_held(&tqp->owner->lock);
 
+	/* Unbound: only the links to the host it was on. */
+	if (!tqp->rail)
+		goto other_links;
+	peer = tqp->rail->peer;
 	list_for_each_entry(rail, &peer->rails, node) {
 		u32 data_score;
 		u32 control_score;
@@ -4147,6 +4178,7 @@ tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 	if (best)
 		return &best->path;
 
+other_links:
 	/* No rail of this link will do: use the host's other links. */
 	{
 		struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS];
