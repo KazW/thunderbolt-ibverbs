@@ -260,6 +260,16 @@ counts `adv_rx_bad` once per round on each rail of the link and never routes ove
 `adv_rx_exclusive_filtered` for the routes that neighbour still sends over the link, and ignores them. Both counters
 (in the debugfs `routes` file) grow by design in that case and are no fault.
 
+**Upgrade both ends before you flag a link between two hosts that also have a normal link.** A neighbour on an older
+build binds its routed QPs (to hosts behind this one) to any of its links to this host, the flagged one included, and
+sends their ACKs, NAKs and other control frames over it. This host refuses those frames, so the neighbour's QPs retry
+until they fail. With only the flagged link between the two hosts nothing routes through it either way, and the order
+does not matter.
+
+A routed QP bound to a link when it turns exclusive moves to a normal link to the same neighbour (`moved to peer`
+in the kernel log). While none is heard (a normal link that is only resetting), it keeps its binding, sending
+nothing over the flagged link, for up to the route hold time (3.5 s), and goes to error after that.
+
 Board-specific notes for Sixunited AXB35 (Bosgame M5, GMKtec EVO-X2, etc.) and Framework Desktop are in [docs/STRIX_HALO_BOARDS.md](docs/STRIX_HALO_BOARDS.md).
 
 ---
