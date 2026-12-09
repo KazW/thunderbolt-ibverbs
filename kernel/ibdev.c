@@ -528,6 +528,19 @@ struct tbv_ibdev {
 	 * to another host by tbv_qp_select_dest_rail_locked().
 	 */
 	struct tbv_rail *rail;
+	/* On state->ibdevs while registered; under rail_register_lock. */
+	struct list_head node;
+	/*
+	 * Fixed at registration: the NHI's DMA device (the ib_device's
+	 * parent), the rail's lane, whether the rail had an XDomain (not a
+	 * software loopback rail), and the name it was registered under.
+	 */
+	struct device *nhi;
+	u32 lane;
+	bool xdomain;
+	/* Being unregistered; under rail_register_lock and state->lock. */
+	bool dying;
+	char name[IB_DEVICE_NAME_MAX];
 };
 
 /*
@@ -12716,6 +12729,10 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 
 	dev->state = state;
 	dev->rail = rail;
+	INIT_LIST_HEAD(&dev->node);
+	dev->lane = rail->native_lane;
+	dev->xdomain = rail->peer && rail->peer->xd;
+	strscpy(dev->name, name, sizeof(dev->name));
 	dev->base.phys_port_cnt = TBV_IBDEV_PORTS;
 	dev->base.num_comp_vectors = num_possible_cpus();
 	dev->base.local_dma_lkey = 0;
@@ -12738,6 +12755,8 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 
 	dma_device = get_device(rail->path.ring_ops->dma_device(rail->path.tx_ring));
 	dev->base.dev.parent = dma_device;
+	/* Valid while registered: the ib_device holds its parent. */
+	dev->nhi = dma_device;
 	ret = tbv_ibdev_attach_netdev(dev);
 	if (ret) {
 		if (ret == -EPROBE_DEFER)
@@ -12833,6 +12852,35 @@ static u32 tbv_ibdev_nhi_links(struct tbv_state *state,
 	return links;
 }
 
+/*
+ * Takes @dev off state->ibdevs and off its rail, and marks it dying, so a
+ * QP of it keeps its binding (tbv_qp_link_lost_locked()) until the RDMA
+ * core destroys it. The caller then calls tbv_ibdev_unregister().
+ */
+static void tbv_ibdev_unlist_locked(struct tbv_state *state,
+				    struct tbv_ibdev *dev)
+{
+	lockdep_assert_held(&state->rail_register_lock);
+
+	list_del_init(&dev->node);
+	mutex_lock(&state->lock);
+	dev->dying = true;
+	if (dev->rail && dev->rail->ibdev == dev)
+		WRITE_ONCE(dev->rail->ibdev, NULL);
+	mutex_unlock(&state->lock);
+}
+
+/*
+ * ib_unregister_device() may wait for verbs ops to drain: called with no
+ * lock held, once tbv_ibdev_unlist_locked() made @dev unreachable.
+ */
+static void tbv_ibdev_unregister(struct tbv_ibdev *dev)
+{
+	tbv_ibdev_detach_netdev(dev);
+	ib_unregister_device(&dev->base);
+	ib_dealloc_device(&dev->base);
+}
+
 int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 			 bool joined)
 {
@@ -12853,14 +12901,13 @@ int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 		 */
 		mutex_lock(&state->rail_register_lock);
 		dev = rail->ibdev;
-		rail->ibdev = NULL;
 		rail->ibdev_register_deferred = false;
+		if (dev)
+			tbv_ibdev_unlist_locked(state, dev);
 		mutex_unlock(&state->rail_register_lock);
 		if (!dev)
 			return 0;
-		tbv_ibdev_detach_netdev(dev);
-		ib_unregister_device(&dev->base);
-		ib_dealloc_device(&dev->base);
+		tbv_ibdev_unregister(dev);
 		pr_info("unregistered per-rail ib_device peer=%u rail=%u\n",
 			rail->peer->peer_id, rail->rail_id);
 		return 0;
@@ -12955,7 +13002,10 @@ int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 		return ret;
 	}
 	rail->ibdev_register_deferred = false;
-	rail->ibdev = dev;
+	list_add_tail(&dev->node, &state->ibdevs);
+	mutex_lock(&state->lock);
+	WRITE_ONCE(rail->ibdev, dev);
+	mutex_unlock(&state->lock);
 	mutex_unlock(&state->rail_register_lock);
 	return 0;
 }
@@ -13044,37 +13094,31 @@ static void tbv_ibdev_detach_matching_netdev(struct tbv_state *state,
 					     struct net_device *ndev,
 					     bool detach_renamed)
 {
-	struct tbv_peer *peer;
+	struct tbv_ibdev *dev;
 
+	/* Every registered device, with a rail or kept without one. */
 	mutex_lock(&state->rail_register_lock);
-	mutex_lock(&state->lock);
-	list_for_each_entry(peer, &state->peers, node) {
-		struct tbv_rail *rail;
+	list_for_each_entry(dev, &state->ibdevs, node) {
+		const char *expected_name;
 
-		list_for_each_entry(rail, &peer->rails, node) {
-			struct tbv_ibdev *dev = rail->ibdev;
-			const char *expected_name;
+		if (dev->netdev != ndev)
+			continue;
 
-			if (!dev || dev->netdev != ndev)
-				continue;
+		expected_name = tbv_ibdev_netdev_name();
+		if (detach_renamed && expected_name &&
+		    !strcmp(expected_name, ndev->name))
+			continue;
 
-			expected_name = tbv_ibdev_netdev_name();
-			if (detach_renamed && expected_name &&
-			    !strcmp(expected_name, ndev->name))
-				continue;
-
-			pr_info("detaching ib_device %s from %s netdev %s%s%s\n",
-				dev_name(&dev->base.dev),
-				detach_renamed ? "renamed" : "unregistering",
-				ndev->name,
-				detach_renamed && expected_name ?
-					", expected " : "",
-				detach_renamed && expected_name ?
-					expected_name : "");
-			tbv_ibdev_detach_netdev(dev);
-		}
+		pr_info("detaching ib_device %s from %s netdev %s%s%s\n",
+			dev_name(&dev->base.dev),
+			detach_renamed ? "renamed" : "unregistering",
+			ndev->name,
+			detach_renamed && expected_name ?
+				", expected " : "",
+			detach_renamed && expected_name ?
+				expected_name : "");
+		tbv_ibdev_detach_netdev(dev);
 	}
-	mutex_unlock(&state->lock);
 	mutex_unlock(&state->rail_register_lock);
 }
 
@@ -13142,6 +13186,7 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 	struct tbv_rail *catchup;
 	int ret;
 
+	INIT_LIST_HEAD(&state->ibdevs);
 	state->register_verbs = register_verbs;
 	if (!register_verbs)
 		return 0;
@@ -13214,8 +13259,7 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 
 void tbv_ibdev_stop(struct tbv_state *state)
 {
-	struct tbv_peer *peer;
-	bool any;
+	struct tbv_ibdev *dev;
 
 	/*
 	 * Disable rising-edge registrations before draining. Doing this under
@@ -13233,44 +13277,25 @@ void tbv_ibdev_stop(struct tbv_state *state)
 		flush_workqueue(state->workqueue);
 
 	/*
-	 * Walk every peer/rail and unregister anything still published.
+	 * Unregister every device still published, with a rail or not.
+	 * register_enabled is already false above, so no new one appears.
 	 * ib_unregister_device may block waiting for verbs ops to drain, so
-	 * we drop state->lock around each event.
+	 * it runs with no lock held, once the device is off the list.
 	 */
 	do {
-		struct tbv_rail *target = NULL;
-
-		any = false;
-		mutex_lock(&state->lock);
-		list_for_each_entry(peer, &state->peers, node) {
-			struct tbv_rail *rail;
-
-			list_for_each_entry(rail, &peer->rails, node) {
-				/*
-				 * Sample rail->ibdev with READ_ONCE; nested
-				 * rail_register_lock under state->lock would
-				 * invert the order used in tbv_ibdev_rail_event.
-				 * register_enabled is already false above, so no
-				 * new ibdev can appear; the event itself
-				 * re-checks under the registration lock and is
-				 * a no-op for already-cleared rails.
-				 */
-				if (!READ_ONCE(rail->ibdev))
-					continue;
-				target = rail;
-				refcount_inc(&rail->refcnt);
-				break;
-			}
-			if (target)
-				break;
+		dev = NULL;
+		mutex_lock(&state->rail_register_lock);
+		if (!list_empty(&state->ibdevs)) {
+			dev = list_first_entry(&state->ibdevs, struct tbv_ibdev,
+					       node);
+			tbv_ibdev_unlist_locked(state, dev);
 		}
-		mutex_unlock(&state->lock);
-		if (target) {
-			tbv_ibdev_rail_event(state, target, false);
-			tbv_rail_put(target);
-			any = true;
+		mutex_unlock(&state->rail_register_lock);
+		if (dev) {
+			pr_info("unregistering ib_device %s\n", dev->name);
+			tbv_ibdev_unregister(dev);
 		}
-	} while (any);
+	} while (dev);
 
 	if (state->workqueue)
 		flush_workqueue(state->workqueue);

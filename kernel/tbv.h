@@ -487,8 +487,9 @@ struct tbv_rail {
 	u32 remote_caps;
 	/*
 	 * Per-rail IB device. Lifecycle managed by tbv_ibdev_rail_event()
-	 * (see ibdev.c) under state->rail_register_lock. NULL means this rail
-	 * has not yet reached the data-ready edge (or has been torn down).
+	 * (see ibdev.c); written under state->rail_register_lock and
+	 * state->lock. NULL means this rail has not yet reached the data-ready
+	 * edge (or has been torn down).
 	 */
 	struct tbv_ibdev *ibdev;
 	atomic_t native_qp_bind_count;
@@ -675,6 +676,11 @@ struct tbv_state {
 	 */
 	bool register_enabled;
 	bool ibdev_netdev_nb_registered;
+	/*
+	 * Every registered ib_device (struct tbv_ibdev in ibdev.c), under
+	 * rail_register_lock: unregistration and netdev changes walk it.
+	 */
+	struct list_head ibdevs;
 	/* Rail removals handed to teardown_work, still waiting for refs. */
 	atomic_t deferred_rail_teardowns;
 };
