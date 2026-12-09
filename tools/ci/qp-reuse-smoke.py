@@ -248,6 +248,8 @@ static int tbv_validate_modify_qp_locked(struct tbv_qp *q, struct ib_qp_attr *a,
 					 enum ib_qp_state *next)
 { *cur = q->state; *next = (mask & IB_QP_STATE) ? a->qp_state : q->state; return 0; }
 static void tbv_rail_release_binding(struct tbv_rail *r, bool c) { (void)r; (void)c; }
+/* modify_qp waits for the RCU readers of an old binding: none here. */
+static void synchronize_rcu(void) { }
 static void tbv_qp_flush_error(struct tbv_qp *q, u32 g) { (void)g; q->flushes++; }
 static u32 reset_finish_gen;
 static void tbv_qp_reset_finish(struct tbv_qp *q, u32 g)

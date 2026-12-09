@@ -300,6 +300,13 @@ MUTANTS = {
     # Old bindings go with no grace period (a reader may use a freed rail).
     'qp-rebind-no-grace': ('kernel/ibdev.c', [
         ("\tsynchronize_rcu();\n\tfor (i = 0; i < count; i++) {", "\tfor (i = 0; i < count; i++) {")]),
+    # modify_qp's old binding goes at once, or under state->lock (combined
+    # review finding 5). Checked in the source only.
+    'modify-qp-no-grace': ('kernel/ibdev.c', [
+        ("\tif (old_rail) {\n\t\tsynchronize_rcu();\n", "\tif (old_rail) {\n")]),
+    'modify-qp-release-locked': ('kernel/ibdev.c', [
+        ("\t\ttbv_rail_release_binding(route_rail, route_counted);\n\t\tmutex_unlock(&dev->state->lock);",
+         "\t\ttbv_rail_release_binding(route_rail, route_counted);\n\t\ttbv_rail_release_binding(old_rail, old_counted);\n\t\told_rail = NULL;\n\t\tmutex_unlock(&dev->state->lock);")]),
     'foreign-err-no-grace': ('kernel/ibdev.c', [
         ("\tsynchronize_rcu();\n\ttbv_rail_release_binding(rail, counted);", "\ttbv_rail_release_binding(rail, counted);")]),
     # Readers without the locks outside RCU.

@@ -5084,10 +5084,19 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 out_unlock:
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	if (route) {
-		/* The rail not taken, or the one given up. */
+		/* The rail not taken: never published. */
 		tbv_rail_release_binding(route_rail, route_counted);
-		tbv_rail_release_binding(old_rail, old_counted);
 		mutex_unlock(&dev->state->lock);
+	}
+	/*
+	 * The binding given up: tbv_qp_rail_same_host() and the DMA-BUF send
+	 * retry read tqp->rail under RCU alone, so it goes after a grace
+	 * period, with no locks held, as for a routed QP moved off an
+	 * exclusive link (tbv_qp_rebound_release()).
+	 */
+	if (old_rail) {
+		synchronize_rcu();
+		tbv_rail_release_binding(old_rail, old_counted);
 	}
 	if (ret)
 		return ret;

@@ -131,6 +131,14 @@ assert re.search(r'synchronize_rcu\(\);\s*for \(i = 0; i < count; i\+\+\) \{\s*'
 assert re.search(r'synchronize_rcu\(\);\s*tbv_rail_release_binding\(rail, counted\);\s*\}$',
                  func(ibdev_c, 'tbv_qp_release_foreign_rail')), \
     'ibdev.c: a QP moved to ERR off a rail going away drops it after an RCU grace period'
+# modify_qp, which binds a QP to a rail of another link on INIT -> RTR,
+# drops the old binding the same way, once state->lock is released.
+modify_qp = func(ibdev_c, 'tbv_modify_qp')
+assert re.search(r'mutex_unlock\(&dev->state->lock\);\s*\}\s*(?:/\*[\s\S]*?\*/\s*)?'
+                 r'if \(old_rail\) \{\s*synchronize_rcu\(\);\s*'
+                 r'tbv_rail_release_binding\(old_rail, old_counted\);\s*\}', modify_qp) and \
+    modify_qp.count('tbv_rail_release_binding(old_rail') == 1, \
+    'ibdev.c: modify_qp drops the old binding after an RCU grace period, with no locks held'
 assert re.search(r'rcu_read_lock\(\);\s*own = READ_ONCE\(tqp->rail\);[^}]*rcu_read_unlock\(\);',
                  func(ibdev_c, 'tbv_qp_rail_same_host')) and \
     re.search(r'rcu_read_lock\(\);\s*rail = READ_ONCE\(ctx->tqp->rail\);\s*'
