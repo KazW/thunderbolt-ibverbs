@@ -1673,32 +1673,61 @@ static void tbv_path_tx_watch(struct tbv_path *path)
 }
 
 /*
- * Every second: if the RX ring holds a completed frame at the same tail as
- * a second ago, the ring's interrupt did not run in between (its status bit
- * stuck on an NHI without auto-clear, see tbv_ring_clear_int()). The ring
- * then fills and stops taking frames, and no new interrupt can come.
- * Re-arm the interrupt (tbv_ring_rearm_int(): clear the status, and set
- * the enable bit and vector if they were lost), take the completed frames
- * by polling, as the interrupt work would have, and let the next frame
- * raise an interrupt again. With working interrupts the tail moves within
- * microseconds, so this never polls beside the interrupt work. With
- * native_rx_progress the worker takes the frames instead, so the ring
- * keeps a single consumer.
+ * Whether the RX watch should act, from what it saw a period ago (@seen: a
+ * completed frame waited at the ring's tail; @last_tail, @last_completed:
+ * that tail and data_rx_completed) and what it sees now (@done, @tail,
+ * @completed). Only if the same completed frame still waits and no frame
+ * was taken in between. The tail runs modulo the ring size, so at a high
+ * frame rate it is back at the same index by chance about once per ring
+ * size of checks, and with the receiver the bottleneck a completed frame
+ * nearly always waits: that alone, without data_rx_completed frozen, is an
+ * alias (*alias set), not a stall.
+ */
+static bool tbv_path_rx_watch_stalled(bool seen, int last_tail,
+				      u64 last_completed, bool done, int tail,
+				      u64 completed, bool *alias)
+{
+	*alias = false;
+	if (!done || !seen || tail != last_tail)
+		return false;
+	if (completed != last_completed) {
+		*alias = true;
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Every period: if the RX ring holds a completed frame at the same tail as
+ * a period ago and no frame was taken in between (data_rx_completed did
+ * not move), the ring's interrupt did not run (its status bit stuck on an
+ * NHI without auto-clear, see tbv_ring_clear_int()). The ring then fills
+ * and stops taking frames, and no new interrupt can come. Re-arm the
+ * interrupt (tbv_ring_rearm_int(): clear the status, and set the enable
+ * bit and vector if they were lost) and queue the ring's own work, as the
+ * interrupt would have, so that work stays the only consumer of the ring:
+ * frames taken here beside a batch it is still handing out would reach
+ * tbv_path_rx_note_seq() out of order. The next frame raises an interrupt
+ * again. With native_rx_progress the worker takes the frames instead, for
+ * the same reason.
  */
 static void tbv_path_rx_watch_work(struct work_struct *work)
 {
 	struct tbv_path *path = container_of(to_delayed_work(work),
 					     struct tbv_path, rx_watch_work);
 	struct tb_ring *ring = READ_ONCE(path->rx_ring);
-	struct ring_frame *frame;
 	unsigned long flags;
+	bool queued = false;
+	bool running;
 	bool done = false;
+	bool alias;
 	int tail = -1;
-	u32 n = 0;
+	u64 completed;
 
 	if (!ring || (path->state != TBV_PATH_RING_STARTED &&
 		      path->state != TBV_PATH_TUNNEL_ENABLED))
 		return;
+	completed = atomic64_read(&path->data_rx_completed);
 	spin_lock_irqsave(&ring->lock, flags);
 	if (ring->running && ring->head != ring->tail) {
 		tail = ring->tail;
@@ -1706,7 +1735,9 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 	}
 	spin_unlock_irqrestore(&ring->lock, flags);
 
-	if (done && path->rx_watch_seen && tail == path->rx_watch_tail) {
+	if (tbv_path_rx_watch_stalled(path->rx_watch_seen, path->rx_watch_tail,
+				      path->rx_watch_completed, done, tail,
+				      completed, &alias)) {
 		/* A start_poll ring masks its own interrupt while polled. */
 		tbv_ring_count_rearm(path->rx_irq_rearm_why,
 				     tbv_ring_rearm_int(ring,
@@ -1719,21 +1750,31 @@ static void tbv_path_rx_watch_work(struct work_struct *work)
 					    path->rail ? path->rail->rail_id : 0,
 					    TBV_RX_WATCH_MS);
 		} else {
-			while (n < path->rx_frame_count &&
-			       (frame = path->ring_ops->poll(ring))) {
-				if (frame->callback)
-					frame->callback(ring, frame, false);
-				n++;
-			}
-			atomic64_add(n, &path->rx_poll_reaped);
-			pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; re-armed it and took %u frames by polling\n",
-					    path->rail ? path->rail->rail_id : 0,
-					    TBV_RX_WATCH_MS, n);
+			/*
+			 * Under the ring's lock, as the interrupt queues it:
+			 * tb_ring_stop() clears running under it and then
+			 * flushes the work, and the path's teardown cancels
+			 * this watch before it frees the ring.
+			 */
+			spin_lock_irqsave(&ring->lock, flags);
+			running = ring->running;
+			if (running)
+				queued = schedule_work(&ring->work);
+			spin_unlock_irqrestore(&ring->lock, flags);
+			/* Already queued: the work, not the interrupt, is late. */
+			if (running)
+				pr_warn_ratelimited("rail %u: RX ring interrupt did not run for %u ms with frames waiting; re-armed it and %s the ring's work\n",
+						    path->rail ? path->rail->rail_id : 0,
+						    TBV_RX_WATCH_MS,
+						    queued ? "queued" : "found already queued");
 		}
 		done = false;
+	} else if (alias) {
+		atomic64_inc(&path->rx_watch_alias);
 	}
 	path->rx_watch_seen = done;
 	path->rx_watch_tail = tail;
+	path->rx_watch_completed = completed;
 	tbv_path_tx_irq_watch(path);
 	tbv_path_tx_watch(path);
 	tbv_path_queue_delayed_work(path, &path->rx_watch_work,

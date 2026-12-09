@@ -234,11 +234,16 @@ struct tbv_path {
 	struct delayed_work rx_supp_poll_work;
 	/*
 	 * RX interrupt watchdog (hardware rings): a completed frame at the
-	 * same ring tail a whole period apart means no interrupt runs.
+	 * same ring tail a whole period apart, with data_rx_completed
+	 * (rx_watch_completed a period ago) not moved, means nothing takes
+	 * the ring's frames. rx_watch_alias: the tail and a completed frame
+	 * matched but frames were taken, so the tail went round the ring.
 	 */
 	struct delayed_work rx_watch_work;
 	int rx_watch_tail;
 	bool rx_watch_seen;
+	u64 rx_watch_completed;
+	atomic64_t rx_watch_alias;
 	/*
 	 * Ring interrupt accounting (debugfs). tx_irq_reaped: TX frames taken
 	 * in runs the TX ring's interrupt started; the TX poll's are
