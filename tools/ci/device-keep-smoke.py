@@ -13,9 +13,10 @@ away): unbound, then bound at RTR by destination (direct or routed) to any
 device's link, failing at RTR with no link or no GRH, and afterwards moved
 or waiting as a QP on another device's link, untouched before RTR by its
 device's link going or coming back, and which device's GSI QP
-takes the MADs this host receives: the first registered that has a GSI QP
-and the RoCE netdev, kept or linked, whatever link they came on, the next
-once it is unlisted, a loopback rail's own; and where a reply to a GID no
+takes the MADs this host receives: the first registered with a GSI QP
+whose GID table holds the MAD's destination GID, else the first that has
+a GSI QP and the RoCE netdev, kept or linked, whatever link they came on,
+the next once it is unlisted, a loopback rail's own; and where a reply to a GID no
 host lists goes: to the host the last MAD from that GID came from (the
 MAD sender cache: noted on receive, bounded in size and age, dropped when
 no link leads to the host), with three hosts.
@@ -272,14 +273,24 @@ assert len(re.findall(r'list_(?:add_tail|del_init)\(&dev->node', ibdev)) == 2, \
 # Received MADs (the rdma_cm finding): every one goes to the GSI QP of the
 # device tbv_mad_ibdev_locked() names, not the one of the rail it came on.
 get_gsi = func(ibdev, 'tbv_path_get_gsi_qp')
-assert re.search(r'mutex_lock\(&state->lock\);\s*dev = tbv_mad_ibdev_locked\(state, path->rail\);\s*'
+assert re.search(r'mutex_lock\(&state->lock\);\s*dev = tbv_mad_ibdev_locked\(state, path->rail, dgid\);\s*'
                  r'if \(dev && dev->gsi_qp && tbv_qp_get_live\(dev->gsi_qp\)\)', get_gsi) and \
     'rail->ibdev' not in get_gsi, \
     'ibdev.c: a received MAD goes to the GSI QP tbv_mad_ibdev_locked() names'
 rx_mad = func(ibdev, 'tbv_rx_handle_mad')
-assert 'tqp = tbv_path_get_gsi_qp(rx_path);' in rx_mad and \
-    re.search(r'wc\.pkey_index = 0;\s*wc\.port_num = 1;', rx_mad), \
+# Review finding 3: by the MAD's destination GID, the one the GRH carries,
+# looked up in process context under state->lock (the receive path takes
+# that mutex), from tbv_mad_ibdev_locked() alone.
+assert 'tqp = tbv_path_get_gsi_qp(rx_path, &dgid);' in rx_mad and \
+    re.search(r'tbv_gsi_meta_parse\(payload, hdr->length, &sgid, &dgid,', rx_mad) and \
+    'grh.dgid = dgid;' in rx_mad, \
+    "ibdev.c: a received MAD goes to a device by its destination GID"
+assert re.search(r'wc\.pkey_index = 0;\s*wc\.port_num = 1;', rx_mad), \
     "ibdev.c: a received MAD's WC names the receiving device's port and P_Key index"
+assert ibdev.count('tbv_ibdev_holds_gid(dev, dgid)') == 1 and \
+    'tbv_ibdev_holds_gid(dev, dgid)' in func(ibdev, 'tbv_mad_ibdev_locked') and \
+    ibdev.count('tbv_path_get_gsi_qp(') == 2, \
+    'ibdev.c: the GID table is looked up for a received MAD only, under state->lock'
 # state->mad_ibdevs: registration order, under state->lock, with ibdevs.
 assert re.search(r'mutex_unlock\(&state->ibdev_netdev_lock\);\s*(?:/\*[^*]*(?:\*(?!/)[^*]*)*\*/\s*)?'
                  r'mutex_lock\(&state->lock\);\s*list_add_tail\(&dev->mad_node, &state->mad_ibdevs\);\s*'
@@ -386,9 +397,10 @@ body = funcs(ibdev, (
     'tbv_ibdev_link_bindable_locked',
     'tbv_qp_creates_unbound_locked', 'tbv_qp_rtr_needs_dest',
     'tbv_qp_route_locked', 'tbv_qp_select_dest_rail_locked',
-    # Which device's GSI QP takes a received MAD, and the unlisting that
-    # hands them to the next.
-    'tbv_mad_ibdev_locked', 'tbv_ibdev_unlist_locked',
+    # Which device's GSI QP takes a received MAD, and the listing and
+    # unlisting that set the order.
+    'tbv_ibdev_holds_gid', 'tbv_mad_ibdev_locked',
+    'tbv_ibdev_unlist_locked', 'tbv_ibdev_list_locked',
 ))
 
 shim = r'''
@@ -421,11 +433,27 @@ struct mutex { int held; };
 SHIM void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
 SHIM void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
 struct list_head { struct list_head *next, *prev; };
+/* Nodes that may join or leave a list only under a given lock. */
+static struct { struct list_head *node; struct mutex *lock; } watched[2];
+SHIM void list_watch_check(struct list_head *n)
+{
+	unsigned int i;
+
+	for (i = 0; i < 2; i++)
+		if (watched[i].node == n)
+			assert(watched[i].lock->held);
+}
 SHIM void INIT_LIST_HEAD(struct list_head *h) { h->next = h->prev = h; }
 SHIM void list_add_tail(struct list_head *n, struct list_head *h)
-{ n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n; }
+{
+	list_watch_check(n);
+	n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}
 SHIM void list_del_init(struct list_head *n)
-{ n->prev->next = n->next; n->next->prev = n->prev; INIT_LIST_HEAD(n); }
+{
+	list_watch_check(n);
+	n->prev->next = n->next; n->next->prev = n->prev; INIT_LIST_HEAD(n);
+}
 #define list_for_each_entry(pos, h, m) \
 	for (pos = container_of((h)->next, typeof(*pos), m); \
 	     &pos->m != (h); \
@@ -451,6 +479,65 @@ SHIM const struct ib_global_route *rdma_ah_read_grh(const struct rdma_ah_attr *a
 struct device { int id; };
 SHIM const char *dev_name(const struct device *d) { (void)d; return "nhi"; }
 struct ib_device { int unused; };
+/*
+ * The GID tables: gid_devs[i] holds the GIDs whose 16 bytes are each
+ * gid_tables[i][j] (0 ends the row). Every lookup's reference is put.
+ */
+struct ib_gid_attr { int unused; };
+/*
+ * The RoCE netdev, for tbv_ibdev_list_locked(): dev_get_by_name() finds
+ * it by name while roce_ndev_up (not unregistered or renamed).
+ */
+struct net { int unused; };
+static struct net init_net;
+struct net_device { char name[16]; };
+static struct net_device roce_ndev = { "tbvnet" };
+static bool roce_ndev_up = true;
+static int ndev_refs, detaches;
+SHIM struct net_device *dev_get_by_name(struct net *net, const char *name)
+{
+	assert(net == &init_net);
+	if (!roce_ndev_up || strcmp(name, roce_ndev.name))
+		return NULL;
+	ndev_refs++;
+	return &roce_ndev;
+}
+SHIM void dev_put(struct net_device *ndev)
+{
+	assert(ndev == &roce_ndev && ndev_refs > 0);
+	ndev_refs--;
+}
+enum ib_gid_type { IB_GID_TYPE_IB, IB_GID_TYPE_ROCE, IB_GID_TYPE_ROCE_UDP_ENCAP };
+#define ERR_PTR(e) ((void *)(long)(e))
+#define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
+static struct ib_device *gid_devs[4];
+static u8 gid_tables[4][4];
+static int gid_refs;
+SHIM const struct ib_gid_attr *rdma_find_gid_by_port(struct ib_device *ib,
+						      const union ib_gid *gid,
+						      enum ib_gid_type type,
+						      u32 port,
+						      struct net_device *ndev)
+{
+	static struct ib_gid_attr attr;
+	int i, j;
+
+	/* RoCE v2, the one port, any netdev, as rdma_cm binds addresses. */
+	assert(type == IB_GID_TYPE_ROCE_UDP_ENCAP && port == 1 && !ndev);
+	for (i = 0; i < 4; i++)
+		for (j = 0; gid_devs[i] == ib && j < 4 && gid_tables[i][j]; j++)
+			if (gid->raw[0] == gid_tables[i][j]) {
+				gid_refs++;
+				return &attr;
+			}
+	return ERR_PTR(-ENOENT);
+}
+SHIM void rdma_put_gid_attr(const struct ib_gid_attr *attr)
+{
+	(void)attr;
+	assert(gid_refs > 0);
+	gid_refs--;
+}
 struct ib_qp { struct ib_device *device; u32 qp_num; };
 struct tb { int unused; };
 struct tb_xdomain { struct tb *tb; };
@@ -527,9 +614,16 @@ struct tbv_ibdev {
 	char name[IB_DEVICE_NAME_MAX];
 	struct mutex port_event_lock;
 	bool port_reported_active;
-	/* Stands for the RoCE netdev: keep and adopt must leave it alone. */
-	void *netdev;
+	/* The RoCE netdev: keep and adopt must leave it alone. */
+	struct net_device *netdev;
 };
+/* The netdev notifier's detach, under ibdev_netdev_lock. */
+SHIM void tbv_ibdev_detach_netdev(struct tbv_ibdev *dev)
+{
+	assert(dev->state->ibdev_netdev_lock.held);
+	dev->netdev = NULL;
+	detaches++;
+}
 /* The events sent, in order, for tbv_ibdev_report_port(). */
 static enum ib_event_type port_events[8];
 static int nport_events;
@@ -643,7 +737,7 @@ static void add_dev(int i, struct tbv_rail *rail, int domain, const char *name)
 				      .nhi = &nhi[domain], .lane = 0,
 				      .xdomain = true, .nhi_watched = true,
 				      .port_reported_active = true,
-				      .netdev = &state };
+				      .netdev = &roce_ndev };
 	snprintf(devs[i].name, sizeof(devs[i].name), "%s", name);
 	list_add_tail(&devs[i].node, &state.ibdevs);
 	list_add_tail(&devs[i].mad_node, &state.mad_ibdevs);
@@ -663,12 +757,18 @@ static void bind_qp(struct tbv_qp *q, int d, struct tbv_rail *rail)
 static void setup(void)
 {
 	memset(&state, 0, sizeof(state));
+	memset(watched, 0, sizeof(watched));
+	roce_ndev_up = true;
+	ndev_refs = detaches = 0;
 	memset(state.native_host_id, 5, 16);
 	INIT_LIST_HEAD(&state.peers);
 	INIT_LIST_HEAD(&state.ibdevs);
 	INIT_LIST_HEAD(&state.mad_ibdevs);
 	state.register_enabled = true;
 	netdev_name = "tbvnet";
+	memset(gid_devs, 0, sizeof(gid_devs));
+	memset(gid_tables, 0, sizeof(gid_tables));
+	gid_refs = 0;
 	add_peer(0, 0, 0xb);
 	add_peer(1, 1, 0xb);
 	add_dev(0, &rails[0], 0, "usb4_rdma0");
@@ -1155,17 +1255,37 @@ static void test_kept_mads(void)
 }
 
 /*
- * Which device's GSI QP takes a MAD that came in on @rail
- * (tbv_mad_ibdev_locked(), as tbv_path_get_gsi_qp() asks it).
+ * Which device's GSI QP takes a MAD for the GID @gid0 (all 16 bytes) that
+ * came in on @rail (tbv_mad_ibdev_locked(), as tbv_path_get_gsi_qp() asks
+ * it); no GID table holds 0x42 unless a test says so.
  */
-static struct tbv_ibdev *mad_dev(struct tbv_rail *rail)
+static struct tbv_ibdev *mad_dev_for(struct tbv_rail *rail, u8 gid0)
 {
 	struct tbv_ibdev *dev;
+	union ib_gid dgid;
 
+	memset(dgid.raw, gid0, 16);
 	mutex_lock(&state.lock);
-	dev = tbv_mad_ibdev_locked(&state, rail);
+	dev = tbv_mad_ibdev_locked(&state, rail, &dgid);
 	mutex_unlock(&state.lock);
+	assert(!gid_refs);
 	return dev;
+}
+
+static struct tbv_ibdev *mad_dev(struct tbv_rail *rail)
+{
+	return mad_dev_for(rail, 0x42);
+}
+
+/* Device @d's GID table holds the GID @gid0 (all 16 bytes). */
+static void hold_gid(int d, u8 gid0)
+{
+	int j;
+
+	gid_devs[d] = &devs[d].base;
+	for (j = 0; gid_tables[d][j]; j++)
+		;
+	gid_tables[d][j] = gid0;
 }
 
 /* As setup(), with device 0's GSI QP too, on its own rail. */
@@ -1187,6 +1307,34 @@ static void unlist(int d)
 	tbv_ibdev_unlist_locked(&state, &devs[d]);
 	mutex_unlock(&state.rail_register_lock);
 	assert(!state.lock.held && !state.ibdev_netdev_lock.held);
+}
+
+/*
+ * Device @d, unlisted, registers again: listed as the up edge lists a new
+ * device after ib_register_device(), on its rail again.
+ */
+static void relist(int d)
+{
+	devs[d].dying = false;
+	mutex_lock(&state.rail_register_lock);
+	tbv_ibdev_list_locked(&state, &devs[d]);
+	mutex_unlock(&state.rail_register_lock);
+	assert(!state.lock.held && !state.ibdev_netdev_lock.held);
+	assert(!ndev_refs);
+	if (devs[d].rail)
+		devs[d].rail->ibdev = &devs[d];
+}
+
+/*
+ * From now, device @d joins or leaves state->mad_ibdevs only under
+ * state->lock, and state->ibdevs only under ibdev_netdev_lock.
+ */
+static void watch(int d)
+{
+	watched[0].node = &devs[d].mad_node;
+	watched[0].lock = &state.lock;
+	watched[1].node = &devs[d].node;
+	watched[1].lock = &state.ibdev_netdev_lock;
 }
 
 static void test_mad_device(void)
@@ -1228,17 +1376,43 @@ static void test_mad_device(void)
 	 * either link; registered again, it is last and does not take over.
 	 */
 	setup_mads();
+	watch(0);
 	unlist(0);
 	assert(devs[0].dying && !rails[0].ibdev);
 	assert(mad_dev(&rails[1]) == &devs[1] && mad_dev(&rails[0]) == &devs[1]);
-	devs[0].dying = false;
-	list_add_tail(&devs[0].mad_node, &state.mad_ibdevs);
-	rails[0].ibdev = &devs[0];
+	relist(0);
+	assert(!devs[0].dying && devs[0].netdev == &roce_ndev && !detaches);
+	assert(state.ibdevs.prev == &devs[0].node &&
+	       state.mad_ibdevs.prev == &devs[0].mad_node &&
+	       state.mad_ibdevs.next == &devs[1].mad_node);
 	assert(mad_dev(&rails[0]) == &devs[1]);
-	/* Both gone: no device, and the rail has none. */
+	/* The first gone: device 0, listed after it, takes them. */
+	watch(1);
 	unlist(1);
+	assert(mad_dev(&rails[0]) == &devs[0] && mad_dev(&rails[1]) == &devs[0]);
+	/* Both gone: no device, and the rail has none. */
 	unlist(0);
 	assert(!mad_dev(&rails[0]) && !mad_dev(&rails[1]));
+
+	/*
+	 * The netdev was unregistered or renamed while device 0 registered
+	 * again, before it was listed (the notifier missed it): the listing
+	 * detaches it, under ibdev_netdev_lock, so it takes no MADs.
+	 */
+	setup_mads();
+	watch(0);
+	unlist(0);
+	roce_ndev_up = false;
+	relist(0);
+	assert(!devs[0].netdev && detaches == 1);
+	assert(state.mad_ibdevs.prev == &devs[0].mad_node);
+	unlist(1);
+	assert(!mad_dev(&rails[1]) && mad_dev(&rails[0]) == &devs[0]);
+	/* Still there: no detach. */
+	setup_mads();
+	unlist(1);
+	relist(1);
+	assert(devs[1].netdev == &roce_ndev && !detaches);
 
 	/* Registration order decides, not the rail: device 1 first. */
 	setup_mads();
@@ -1276,6 +1450,51 @@ static void test_mad_device(void)
 	setup_mads();
 	devs[0].xdomain = false;
 	assert(mad_dev(&rails[1]) == &devs[1] && mad_dev(&rails[0]) == &devs[1]);
+
+	/*
+	 * Review finding 3: rdma_cm binds an address to the first device
+	 * whose GID table holds it. Device 1 holds 0x42, device 0 does not
+	 * (yet): MADs for 0x42 go to device 1 from either link, others to
+	 * device 0 as before.
+	 */
+	setup_mads();
+	hold_gid(1, 0x42);
+	assert(mad_dev_for(&rails[0], 0x42) == &devs[1] &&
+	       mad_dev_for(&rails[1], 0x42) == &devs[1]);
+	assert(mad_dev_for(&rails[1], 0x43) == &devs[0]);
+	/* Both hold it: the first registered. */
+	hold_gid(0, 0x42);
+	assert(mad_dev_for(&rails[1], 0x42) == &devs[0]);
+	/* The first holder has no GSI QP, or is a loopback device: the next. */
+	devs[0].gsi_qp = NULL;
+	assert(mad_dev_for(&rails[0], 0x42) == &devs[1]);
+	devs[0].gsi_qp = &gsi0;
+	devs[0].xdomain = false;
+	assert(mad_dev_for(&rails[0], 0x42) == &devs[1]);
+	devs[0].xdomain = true;
+	/* A holder with no GSI QP and nothing else: the fallback. */
+	setup_mads();
+	hold_gid(1, 0x42);
+	devs[1].gsi_qp = NULL;
+	assert(mad_dev_for(&rails[1], 0x42) == &devs[0]);
+	/* The holder kept without a link: still it. */
+	setup_mads();
+	hold_gid(1, 0x42);
+	remove_link_b();
+	assert(!devs[1].rail && mad_dev_for(&rails[0], 0x42) == &devs[1]);
+	/* The holder off the netdev: the GID table decides. */
+	setup_mads();
+	hold_gid(1, 0x42);
+	devs[1].netdev = NULL;
+	assert(mad_dev_for(&rails[0], 0x42) == &devs[1]);
+	/* Unlisted, it takes none: the first device again. */
+	unlist(1);
+	assert(mad_dev_for(&rails[0], 0x42) == &devs[0]);
+	/* A loopback rail's MADs stay on its device, GID or not. */
+	setup_mads();
+	hold_gid(0, 0x42);
+	peers[1].xd = NULL;
+	assert(mad_dev_for(&rails[1], 0x42) == &devs[1]);
 }
 
 static void test_port_events(void)
@@ -2007,7 +2226,7 @@ int main(void)
 	test_bind_at_rtr();
 	test_create_on_resetting();
 	test_routed_at_rtr();
-	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; a reply to a GID no host lists goes to the host the last MAD from it came from, for a bounded time, until no link leads there; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a device with no bindable link of its own, kept or with its link resetting or going away, is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
+	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP whose GID table holds its destination GID, else the first with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; a reply to a GID no host lists goes to the host the last MAD from it came from, for a bounded time, until no link leads there; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a device with no bindable link of its own, kept or with its link resetting or going away, is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
 	return 0;
 }
 '''

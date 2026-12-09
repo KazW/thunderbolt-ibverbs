@@ -25,7 +25,8 @@ decisions: tbv_unpost_send_decide(), tbv_read_requeue_decide(),
 tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
 tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked(),
 tbv_ibdev_reboot_locked(), tbv_mad_ibdev_locked() with
-tbv_ibdev_unlist_locked() (which device's GSI QP takes a received MAD),
+tbv_ibdev_holds_gid() and tbv_ibdev_unlist_locked() (which device's GSI QP
+takes a received MAD; rdma_find_gid_by_port() is a stand-in GID table),
 the MAD sender cache (tbv_rx_note_mad_src(), tbv_mad_src_note_locked(),
 tbv_mad_src_host_locked() through tbv_resolve_dest_host_locked(),
 tbv_ibdev_forget_host_locked()), and for a QP created on a device with no bindable link of its own (kept,
@@ -190,17 +191,21 @@ MUTANTS = {
     # --- A kept device's netdev and MADs (finding 2) ---
     'gsi-kept-no-route': ('kernel/ibdev.c', [
         ("if ((!home || home->xd) &&", "if (home && home->xd &&")]),
-    # Which device's GSI QP takes a received MAD (tbv_mad_ibdev_locked()).
+    # Which device's GSI QP takes a received MAD (tbv_mad_ibdev_locked()):
+    # the first holding the destination GID (review finding 3), else the
+    # first on the netdev.
     'mad-own-device': ('kernel/ibdev.c', [
-        ("\t\tif (dev->xdomain && dev->gsi_qp &&",
-         "\t\tif (dev == rail->ibdev && dev->xdomain && dev->gsi_qp &&")]),
+        ("\t\tif (!dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;",
+         "\t\tif (dev != rail->ibdev || !dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;")]),
     'mad-skips-kept': ('kernel/ibdev.c', [
-        ("\t\tif (dev->xdomain && dev->gsi_qp &&",
-         "\t\tif (dev->rail && dev->xdomain && dev->gsi_qp &&")]),
+        ("\t\tif (!dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;",
+         "\t\tif (!dev->rail || !dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;")]),
     'mad-takes-loopback-device': ('kernel/ibdev.c', [
-        ("\t\tif (dev->xdomain && dev->gsi_qp &&", "\t\tif (dev->gsi_qp &&")]),
+        ("\t\tif (!dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;",
+         "\t\tif (!dev->gsi_qp)\n\t\t\tcontinue;")]),
     'mad-takes-no-gsi': ('kernel/ibdev.c', [
-        ("\t\tif (dev->xdomain && dev->gsi_qp &&", "\t\tif (dev->xdomain &&")]),
+        ("\t\tif (!dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;",
+         "\t\tif (!dev->xdomain)\n\t\t\tcontinue;")]),
     'mad-ignores-netdev': ('kernel/ibdev.c', [
         ("(READ_ONCE(dev->netdev) || !tbv_ibdev_netdev_name()))", "true)")]),
     'mad-netdev-always-required': ('kernel/ibdev.c', [
@@ -209,7 +214,20 @@ MUTANTS = {
         ("\tif (!rail->peer->xd)\n\t\treturn rail->ibdev;\n\tlist_for_each_entry(dev, &state->mad_ibdevs",
          "\tlist_for_each_entry(dev, &state->mad_ibdevs")]),
     'mad-no-fallback': ('kernel/ibdev.c', [
-        ("\t\t\treturn dev;\n\treturn rail->ibdev;\n}", "\t\t\treturn dev;\n\treturn NULL;\n}")]),
+        ("\treturn first ? first : rail->ibdev;", "\treturn first;")]),
+    'mad-fallback-last': ('kernel/ibdev.c', [
+        ("\t\tif (!first &&\n\t\t    (READ_ONCE(dev->netdev)", "\t\tif (\n\t\t    (READ_ONCE(dev->netdev)")]),
+    'mad-gid-ignored': ('kernel/ibdev.c', [
+        ("\t\tif (tbv_ibdev_holds_gid(dev, dgid))\n\t\t\treturn dev;",
+         "\t\tif (0 && tbv_ibdev_holds_gid(dev, dgid))\n\t\t\treturn dev;")]),
+    'mad-gid-before-gsi': ('kernel/ibdev.c', [
+        ("\t\tif (!dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;\n\t\tif (tbv_ibdev_holds_gid(dev, dgid))\n\t\t\treturn dev;",
+         "\t\tif (tbv_ibdev_holds_gid(dev, dgid))\n\t\t\treturn dev;\n\t\tif (!dev->xdomain || !dev->gsi_qp)\n\t\t\tcontinue;")]),
+    'mad-gid-no-put': ('kernel/ibdev.c', [
+        ("\t\treturn false;\n\trdma_put_gid_attr(attr);\n\treturn true;", "\t\treturn false;\n\treturn true;")]),
+    'mad-gid-roce-v1': ('kernel/ibdev.c', [
+        ("\tattr = rdma_find_gid_by_port(&dev->base, gid,\n\t\t\t\t     IB_GID_TYPE_ROCE_UDP_ENCAP, 1, NULL);",
+         "\tattr = rdma_find_gid_by_port(&dev->base, gid,\n\t\t\t\t     IB_GID_TYPE_ROCE, 1, NULL);")]),
     'unlist-keeps-mad-device': ('kernel/ibdev.c', [
         ("\tlist_del_init(&dev->mad_node);\n", "")]),
     # Where a reply to a GID no host lists goes: the MAD sender cache
@@ -353,7 +371,9 @@ MUTANTS = {
         ("\ttbv_ibdev_list_locked(state, dev);", "\tlist_add_tail(&dev->node, &state->ibdevs);")]),
     # The received MAD's device, the MAD list and the receive WC.
     'gsi-rx-rail-device': ('kernel/ibdev.c', [
-        ("\tdev = tbv_mad_ibdev_locked(state, path->rail);", "\tdev = path->rail->ibdev;")]),
+        ("\tdev = tbv_mad_ibdev_locked(state, path->rail, dgid);", "\tdev = path->rail->ibdev;")]),
+    'mad-rx-source-gid': ('kernel/ibdev.c', [
+        ("\ttqp = tbv_path_get_gsi_qp(rx_path, &dgid);", "\ttqp = tbv_path_get_gsi_qp(rx_path, &sgid);")]),
     'mad-list-newest-first': ('kernel/ibdev.c', [
         ("\tlist_add_tail(&dev->mad_node, &state->mad_ibdevs);", "\tlist_add(&dev->mad_node, &state->mad_ibdevs);")]),
     'mad-list-unlocked': ('kernel/ibdev.c', [

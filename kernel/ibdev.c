@@ -4680,50 +4680,92 @@ other_links:
 }
 
 /*
- * The device whose GSI QP takes a MAD that came in on @rail: one for every
- * link of this host, the first registered device still listed that has a
- * GSI QP and holds the RoCE netdev's GIDs (any, with no roce_netdev set),
- * with a link or kept without one.
+ * Whether @dev's GID table holds @gid as a RoCE v2 GID, on any netdev, as
+ * rdma_cm looks a source address up (cma_validate_port() calls
+ * rdma_find_gid_by_port() with the port's default GID type; ours supports
+ * RoCE v2 alone). Safe under state->lock: rdma_find_gid_by_port() takes
+ * only the table's rwlock (read_lock_irqsave()); it does not sleep, and
+ * rdma_put_gid_attr() defers freeing a deleted entry to a work item; so
+ * neither takes the table's mutex nor anything that waits on state->lock.
+ * The caller holds @dev on state->mad_ibdevs (joined after
+ * ib_register_device(); left before ib_unregister_device()); its GID
+ * table exists.
+ */
+static bool tbv_ibdev_holds_gid(struct tbv_ibdev *dev,
+				const union ib_gid *gid)
+{
+	const struct ib_gid_attr *attr;
+
+	attr = rdma_find_gid_by_port(&dev->base, gid,
+				     IB_GID_TYPE_ROCE_UDP_ENCAP, 1, NULL);
+	if (IS_ERR(attr))
+		return false;
+	rdma_put_gid_attr(attr);
+	return true;
+}
+
+/*
+ * The device whose GSI QP takes a MAD for @dgid that came in on @rail: one
+ * for every link of this host. The first registered device still listed
+ * that has a GSI QP and whose GID table holds @dgid, as rdma_cm picks it
+ * (tbv_ibdev_holds_gid()); failing that, the first that has a GSI QP and
+ * holds the RoCE netdev's GIDs (any, with no roce_netdev set). Either with
+ * a link or kept without one.
  *
  * rdma_cm binds an address to the first registered device whose GID table
  * holds it, without looking at port state (cma_acquire_dev_by_src_ip()),
- * and every device of ours holds the same GIDs, so an address-bound
- * listen is on that device alone; ib_cm matches a REQ only against the
- * listens of the device it came in on (cm_find_listen()). Handing every
- * MAD to the device the link it came on carries rejected REQs for such a
- * listen whenever the client's MAD took another link, or when that device
- * was kept without a link and so took none. A wildcard listen is on every
- * device, and ib_cm finds the connection of a REP, RTU, DREQ or DREP by
- * its comm ID whatever device it came in on. A connection made on a kept
- * device creates its QP unbound and binds it at RTR by destination
+ * and our devices normally hold the same GIDs, so an address-bound listen
+ * is on that device alone; ib_cm matches a REQ only against the listens
+ * of the device it came in on (cm_find_listen()). Handing every MAD to the
+ * device the link it came on carries rejected REQs for such a listen
+ * whenever the client's MAD took another link, or when that device was
+ * kept without a link and so took none. The GID decides, not the netdev
+ * alone, for when the tables differ for a while: an address added to the
+ * netdev reaches the devices' tables one at a time, and a device that
+ * left the netdev loses its GIDs. A wildcard listen is on every device,
+ * and ib_cm finds the connection of a REP, RTU, DREQ or DREP by its comm
+ * ID whatever device it came in on. A connection made on a device with no
+ * bindable link creates its QP unbound and binds it at RTR by destination
  * (tbv_qp_creates_unbound_locked()); its MADs leave by destination
  * (tbv_select_gsi_path_locked()).
  *
  * state->mad_ibdevs is in the order the devices registered, as rdma_cm and
  * ib_cm list them, and the choice changes only when that device leaves
  * the list, before ib_unregister_device() (tbv_ibdev_unlist_locked()), or
- * leaves the RoCE netdev; a device registered later never takes over. A
- * software loopback rail joins two devices of this host: its MADs stay
- * with its own device, as before, and loopback devices take no others.
- * When no device fits, the rail's own, as before.
+ * its GIDs change; a device registered later never takes over. A software
+ * loopback rail joins two devices of this host: its MADs stay with its own
+ * device, as before, and loopback devices take no others. When no device
+ * fits, the rail's own, as before.
  */
 static struct tbv_ibdev *tbv_mad_ibdev_locked(struct tbv_state *state,
-					      struct tbv_rail *rail)
+					      struct tbv_rail *rail,
+					      const union ib_gid *dgid)
 {
+	struct tbv_ibdev *first = NULL;
 	struct tbv_ibdev *dev;
 
 	lockdep_assert_held(&state->lock);
 
 	if (!rail->peer->xd)
 		return rail->ibdev;
-	list_for_each_entry(dev, &state->mad_ibdevs, mad_node)
-		if (dev->xdomain && dev->gsi_qp &&
-		    (READ_ONCE(dev->netdev) || !tbv_ibdev_netdev_name()))
+	list_for_each_entry(dev, &state->mad_ibdevs, mad_node) {
+		if (!dev->xdomain || !dev->gsi_qp)
+			continue;
+		if (tbv_ibdev_holds_gid(dev, dgid))
 			return dev;
-	return rail->ibdev;
+		if (!first &&
+		    (READ_ONCE(dev->netdev) || !tbv_ibdev_netdev_name()))
+			first = dev;
+	}
+	return first ? first : rail->ibdev;
 }
 
-static struct tbv_qp *tbv_path_get_gsi_qp(struct tbv_path *path)
+/*
+ * The GSI QP, referenced, that takes a MAD for @dgid received on @path
+ * (tbv_mad_ibdev_locked()); NULL when there is none.
+ */
+static struct tbv_qp *tbv_path_get_gsi_qp(struct tbv_path *path,
+					  const union ib_gid *dgid)
 {
 	struct tbv_state *state;
 	struct tbv_ibdev *dev;
@@ -4734,7 +4776,7 @@ static struct tbv_qp *tbv_path_get_gsi_qp(struct tbv_path *path)
 
 	state = path->rail->peer->state;
 	mutex_lock(&state->lock);
-	dev = tbv_mad_ibdev_locked(state, path->rail);
+	dev = tbv_mad_ibdev_locked(state, path->rail, dgid);
 	if (dev && dev->gsi_qp && tbv_qp_get_live(dev->gsi_qp))
 		tqp = dev->gsi_qp;
 	mutex_unlock(&state->lock);
@@ -12526,7 +12568,7 @@ static void tbv_rx_handle_mad(struct tbv_state *state, struct tbv_path *rx_path,
 	}
 
 	tbv_rx_note_mad_src(state, rx_path, hdr, &sgid);
-	tqp = tbv_path_get_gsi_qp(rx_path);
+	tqp = tbv_path_get_gsi_qp(rx_path, &dgid);
 	if (!tqp) {
 		atomic64_inc(&state->data_rx_no_qp);
 		return;
