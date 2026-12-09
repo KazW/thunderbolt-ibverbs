@@ -206,6 +206,7 @@ void tbv_native_control_init_rail(struct tbv_rail *rail,
 	INIT_WORK(&rail->reset_work, tbv_native_control_reset_work);
 	INIT_WORK(&rail->stale_work, tbv_native_control_stale_work);
 	rail->local_tag = tbv_native_control_new_tag();
+	rail->first_tag = rail->local_tag;
 }
 
 void tbv_native_control_queue_rail(struct tbv_state *state,
@@ -297,6 +298,37 @@ out:
 	return ret;
 }
 
+/*
+ * @rail took the tag of a HELLO or HELLO_ACK from @host_id (remote_tag).
+ * From this host, over a loop cable, the remote rail is one of ours: the
+ * one whose local_tag that is. Each end notes the other's first_tag
+ * (loop_twin_tag), which, unlike the tags, stays when a stale reset gives
+ * either end a new one: once the cable is dead, neither new tag crosses
+ * it, and tbv_loop_cable_other_end_locked() still finds the other end.
+ * Tags come from one sequence per module load, so none matches a rail
+ * of another cable.
+ */
+static void tbv_native_control_note_loop_twin_locked(struct tbv_state *state,
+						     struct tbv_rail *rail,
+						     const u8 host_id[16])
+{
+	struct tbv_peer *peer;
+	struct tbv_rail *r;
+
+	lockdep_assert_held(&state->lock);
+
+	if (!rail->remote_tag ||
+	    memcmp(host_id, state->native_host_id, sizeof(state->native_host_id)))
+		return;
+	list_for_each_entry(peer, &state->peers, node)
+		list_for_each_entry(r, &peer->rails, node)
+			if (r != rail && r->local_tag == rail->remote_tag) {
+				rail->loop_twin_tag = r->first_tag;
+				r->loop_twin_tag = rail->first_tag;
+				return;
+			}
+}
+
 static int tbv_native_control_apply_remote(struct tbv_state *state,
 					   const struct tb_xdomain *source_xd,
 					   const struct tbv_native_wire_info *info,
@@ -363,6 +395,8 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 						    rail->rail_id);
 			rail->native_negotiated = true;
 			rail->remote_tag = remote_tag;
+			tbv_native_control_note_loop_twin_locked(
+				state, rail, remote->host_id);
 			rail->remote_caps = remote->capabilities;
 			rail->remote_rail_id = remote->rail_id;
 			rail->remote_transmit_path = remote->transmit_path;

@@ -3288,9 +3288,10 @@ static int tbv_qp_select_dest_rail_locked(struct tbv_qp *tqp,
  * is gone. It is the one whose rail negotiated with @rail: the incarnation
  * tags each end sent the other in HELLO (TBV_NATIVE_WIRE_CAP_RAIL_DOWN,
  * which every rail of this module sends), one way or the other, as a stale
- * reset may have given one end a new tag the other has not seen yet. Tags
- * come from one sequence per module load, so the rails of this host never
- * share one.
+ * reset may have given one end a new tag the other has not seen yet; or,
+ * once stale resets gave both ends new tags neither has seen, the first
+ * tags they noted of each other (loop_twin_tag). Tags come from one
+ * sequence per module load, so the rails of this host never share one.
  */
 static struct tbv_peer *
 tbv_loop_cable_other_end_locked(struct tbv_state *state,
@@ -3310,7 +3311,11 @@ tbv_loop_cable_other_end_locked(struct tbv_state *state,
 			if ((rail->remote_tag &&
 			     r->local_tag == rail->remote_tag) ||
 			    (rail->local_tag &&
-			     r->remote_tag == rail->local_tag))
+			     r->remote_tag == rail->local_tag) ||
+			    (rail->loop_twin_tag &&
+			     r->first_tag == rail->loop_twin_tag) ||
+			    (r->loop_twin_tag &&
+			     r->loop_twin_tag == rail->first_tag))
 				return pos;
 	}
 	return NULL;

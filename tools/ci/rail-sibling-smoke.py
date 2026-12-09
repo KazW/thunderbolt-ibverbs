@@ -4,6 +4,7 @@
 from smoke_support import ROOT, declaration, functions, run_c
 
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
+native_control = (ROOT / 'kernel/native_control.c').read_text()
 
 
 def split_functions(names):
@@ -17,7 +18,9 @@ body = functions(ibdev, ('tbv_rail_bindable_locked', 'tbv_qp_rr_distance',
                          'tbv_peer_is_self_locked',
                          'tbv_peer_same_nhi')) + "\n" + split_functions(
     ('tbv_select_peer_rail_locked', 'tbv_pick_peer_for_host_locked',
-     'tbv_loop_cable_other_end_locked', 'tbv_qp_sibling_rail_locked'))
+     'tbv_loop_cable_other_end_locked', 'tbv_qp_sibling_rail_locked')) + \
+    "\n" + functions(native_control,
+                     ('tbv_native_control_note_loop_twin_locked',))
 shim = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -68,6 +71,8 @@ struct tbv_rail {
 	u32 rail_id;
 	u16 local_tag;
 	u16 remote_tag;
+	u16 first_tag;
+	u16 loop_twin_tag;
 	bool removing;
 	bool ready;
 	struct tbv_ibdev *ibdev;
@@ -161,11 +166,17 @@ static void setup_loop(int cables)
 		list_add_tail(&lpeers[i].node, &state.peers);
 		lrails[i] = (struct tbv_rail){ .peer = &lpeers[i],
 					       .local_tag = tags[i][0],
-					       .remote_tag = tags[i][1],
+					       .first_tag = tags[i][0],
 					       .ready = true, .ibdev = &ldevs[i],
 					       .refcnt = { 1 } };
 		list_add_tail(&lrails[i].node, &lpeers[i].rails);
 		ldevs[i].rail = &lrails[i];
+	}
+	/* Each end applies the other's HELLO. */
+	for (int i = 0; i < n; i++) {
+		lrails[i].remote_tag = tags[i][1];
+		tbv_native_control_note_loop_twin_locked(
+			&state, &lrails[i], lpeers[i].remote_host_id);
 	}
 	lrails[1].removing = true;
 	atomic_inc(&lrails[1].native_qp_bind_count);
@@ -201,6 +212,45 @@ static void test_loop_cable(void)
 	       &lpeers[2]);
 	next = tbv_qp_sibling_rail_locked(&qp, &ldevs[0], &lrails[1], &counted);
 	assert(next == &lrails[3]);
+
+	/*
+	 * The cable went bad: each end, stale, took a new tag in a reset,
+	 * twice, and neither HELLO crossed it. Neither end's tag is one
+	 * the other has seen: still the far end, from the first tags each
+	 * noted of the other.
+	 */
+	setup_loop(2);
+	lrails[1].local_tag = 0x97;
+	lrails[1].local_tag = 0x98;
+	lrails[2].local_tag = 0x99;
+	lrails[2].local_tag = 0x9a;
+	assert(tbv_loop_cable_other_end_locked(&state, &lrails[1]) ==
+	       &lpeers[2]);
+	assert(tbv_loop_cable_other_end_locked(&state, &lrails[2]) ==
+	       &lpeers[1]);
+	assert(tbv_loop_cable_other_end_locked(&state, &lrails[3]) ==
+	       &lpeers[4]);
+	next = tbv_qp_sibling_rail_locked(&qp, &ldevs[0], &lrails[1], &counted);
+	assert(next == &lrails[3] && lrails[2].refcnt.refs == 1);
+
+	/* The note: both ends, from one HELLO; none for another host. */
+	setup_loop(2);
+	assert(lrails[1].loop_twin_tag == 0x11 &&
+	       lrails[2].loop_twin_tag == 0x10);
+	assert(lrails[3].loop_twin_tag == 0x21 &&
+	       lrails[4].loop_twin_tag == 0x20);
+	assert(!lrails[0].loop_twin_tag);
+	lrails[1].loop_twin_tag = lrails[2].loop_twin_tag = 0;
+	lrails[2].local_tag = 0x99;
+	lrails[1].remote_tag = 0x99;
+	tbv_native_control_note_loop_twin_locked(&state, &lrails[1],
+						 lpeers[1].remote_host_id);
+	assert(lrails[1].loop_twin_tag == 0x11 &&
+	       lrails[2].loop_twin_tag == 0x10);
+	lrails[3].loop_twin_tag = lrails[4].loop_twin_tag = 0;
+	tbv_native_control_note_loop_twin_locked(&state, &lrails[3],
+						 lpeers[0].remote_host_id);
+	assert(!lrails[3].loop_twin_tag && !lrails[4].loop_twin_tag);
 
 	/* No other cable: no move (the QP goes to ERR). */
 	setup_loop(1);
@@ -258,7 +308,7 @@ int main(void)
 
 	test_loop_cable();
 
-	puts("rail sibling: PASS (moves to the host's other link; none for the last link, routed, DMA-BUF, GSI, ERR, or the other end of its own loop cable)");
+	puts("rail sibling: PASS (moves to the host's other link; none for the last link, routed, DMA-BUF, GSI, ERR, or the other end of its own loop cable, also once both ends took new tags)");
 	return 0;
 }
 '''

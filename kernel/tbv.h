@@ -424,6 +424,14 @@ struct tbv_rail {
 	 */
 	u16 local_tag;
 	u16 remote_tag;
+	/*
+	 * Our first local_tag, which a stale reset does not change, and on a
+	 * loop cable back to this host the first_tag of the rail at the
+	 * cable's other end, noted when a HELLO of it was applied (zero:
+	 * none). Written under state->lock.
+	 */
+	u16 first_tag;
+	u16 loop_twin_tag;
 	/* Capabilities of the remote rail's last HELLO or HELLO_ACK. */
 	u32 remote_caps;
 	/*
