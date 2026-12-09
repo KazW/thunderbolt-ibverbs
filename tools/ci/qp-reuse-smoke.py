@@ -157,6 +157,7 @@ struct tbv_qp {
 	u32 recvq_size, recv_head, recv_tail, recv_count;
 	u64 recv_popped;
 	u16 route_dst, route_via;
+	unsigned long route_rebind_since;
 	u32 route_bw_mbps;
 	u32 pace_window, pace_max_window, pace_inflight, pace_acked_frames;
 	u64 pace_rtt_us, pace_last_reduce_ns;

@@ -92,6 +92,12 @@ struct tbv_state;
 
 /* Longest route a QP may use: a relay drops frames with no hops left. */
 #define TBV_ROUTE_MAX_HOPS 7u
+/*
+ * How long a route lives after its last advertisement, and a neighbour
+ * stays a transit hop after its normal links were last heard (route.c);
+ * also how long a routed QP waits for a link to move to (ibdev.c).
+ */
+#define TBV_ROUTE_HOLD_MS 3500
 /* Paths one FIB entry may spread relayed frames over. */
 #define TBV_FIB_MAX_PATHS 16u
 #define TBV_ROUTE_MAX_FORCE 8u
@@ -189,6 +195,11 @@ struct tbv_route_state {
 	 * or not the queue had room for the frame.
 	 */
 	atomic_t excl_changed;
+	/*
+	 * The last QP check left a routed QP waiting for a link to move to
+	 * (tbv_ibdev_check_routed_qps()): adv_work checks again each round.
+	 */
+	atomic_t qp_rebind_waiting;
 	atomic_t relay_inflight;
 	struct dentry *debugfs_routes;
 	struct dentry *debugfs_force;
@@ -270,8 +281,12 @@ int tbv_route_forced_locked(struct tbv_state *state, u16 dst, u8 via[16],
 			    u16 *via_node, u32 *bw_mbps);
 bool tbv_route_qp_reachable_locked(struct tbv_state *state, u16 dst,
 				   u16 via);
-/* Moves routed QPs whose route is gone to ERR (ibdev.c). */
-void tbv_ibdev_check_routed_qps(struct tbv_state *state);
+/*
+ * Moves routed QPs whose route is gone to ERR, and those on a link that
+ * turned exclusive to another link (ibdev.c). True while one waits for a
+ * link to move to.
+ */
+bool tbv_ibdev_check_routed_qps(struct tbv_state *state);
 
 /*
  * Relay (relay.c), from RX completion. A routed frame not addressed to

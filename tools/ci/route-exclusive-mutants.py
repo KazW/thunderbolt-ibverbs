@@ -185,12 +185,34 @@ MUTANTS = {
         "\t\t      tqp->rail->peer->remote_host_id, 16) &&\n\t      tbv_route_rail_heard_locked(rx_path->rail))))",
         "\t\t      tqp->rail->peer->remote_host_id, 16))))")]),
     'qp-rebind-any-link': ('kernel/ibdev.c', [(
-        "\t    !rail->peer->remote_host_known ||\n\t    !tbv_route_path_exclusive(&rail->path))\n\t\treturn NULL;",
-        "\t    !rail->peer->remote_host_known)\n\t\treturn NULL;")]),
-    'qp-rebind-never-lost': ('kernel/ibdev.c', [
-        ("\t*lost = !rail;\n\treturn rail;", "\t*lost = false;\n\treturn rail;")]),
+        "\t    !rail->peer->remote_host_known ||\n\t    !tbv_route_path_exclusive(&rail->path)) {",
+        "\t    !rail->peer->remote_host_known) {")]),
     'qp-rebind-not-called': ('kernel/ibdev.c', [
-        ("\t\tif (ok)\n\t\t\tok = tbv_qp_rebind_routed(found);\n", "")]),
+        ("\t\tif (ok)\n\t\t\tres = tbv_qp_rebind_routed(found);\n", "")]),
+
+    # --- Routed QPs waiting for a link (ibdev.c, route.c; review 2 A) ---
+    # No normal link heard: ERR at once, as before (a reset kills the QP).
+    'qp-rebind-no-wait': ('kernel/ibdev.c', [(
+        "\t\ttqp->route_rebind_since = jiffies ?: 1;\n\t\treturn TBV_QP_REBIND_WAIT;",
+        "\t\ttqp->route_rebind_since = jiffies ?: 1;\n\t\treturn TBV_QP_REBIND_LOST;")]),
+    # No bound on the wait: a link heard that takes no QPs keeps it for good.
+    'qp-rebind-waits-forever': ('kernel/ibdev.c', [(
+        "\tif (time_before(jiffies, since + msecs_to_jiffies(TBV_ROUTE_HOLD_MS)))\n\t\treturn TBV_QP_REBIND_WAIT;\n\treturn TBV_QP_REBIND_LOST;",
+        "\treturn TBV_QP_REBIND_WAIT;")]),
+    # A move does not end the wait: the next wait starts late.
+    'qp-rebind-since-kept': ('kernel/ibdev.c', [(
+        "\t\ttqp->route_rebind_since = 0;\n\t\treturn TBV_QP_REBIND_MOVED;",
+        "\t\treturn TBV_QP_REBIND_MOVED;")]),
+    # The check does not report a waiting QP, or route.c drops the report.
+    'qp-check-never-waits': ('kernel/ibdev.c', [
+        ("\t\twaiting |= res == TBV_QP_REBIND_WAIT;\n", "")]),
+    'qp-work-drops-waiting': ('kernel/route.c', [(
+        "\tatomic_set(&rs->qp_rebind_waiting,\n\t\t   tbv_ibdev_check_routed_qps(rs->state));",
+        "\ttbv_ibdev_check_routed_qps(rs->state);")]),
+    # adv_work does not check again while one waits.
+    'adv-work-no-recheck': ('kernel/route.c', [(
+        "\tif (fib_changed || excl_changed ||\n\t    atomic_read(&rs->qp_rebind_waiting))\n",
+        "\tif (fib_changed || excl_changed)\n")]),
 }
 
 

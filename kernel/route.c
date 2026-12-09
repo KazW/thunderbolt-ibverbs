@@ -31,7 +31,6 @@
 #include "tbv.h"
 
 #define TBV_ROUTE_ADV_MS 1000
-#define TBV_ROUTE_HOLD_MS 3500
 #define TBV_ROUTE_WITHDRAW_MS 3000
 #define TBV_ROUTE_RX_QUEUE_MAX 256u
 /* Frames one neighbour gets in a round: self, hosts, withdrawn hosts. */
@@ -890,7 +889,8 @@ static void tbv_route_adv_work(struct work_struct *work)
 	}
 	mutex_unlock(&state->lock);
 
-	if (fib_changed || excl_changed)
+	if (fib_changed || excl_changed ||
+	    atomic_read(&rs->qp_rebind_waiting))
 		tbv_route_schedule_qp_check(rs);
 out:
 	kfree(own);
@@ -905,7 +905,8 @@ static void tbv_route_qp_work(struct work_struct *work)
 	struct tbv_route_state *rs = container_of(work, struct tbv_route_state,
 						  qp_work);
 
-	tbv_ibdev_check_routed_qps(rs->state);
+	atomic_set(&rs->qp_rebind_waiting,
+		   tbv_ibdev_check_routed_qps(rs->state));
 }
 
 void tbv_route_links_changed(struct tbv_state *state)

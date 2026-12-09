@@ -490,9 +490,13 @@ struct tbv_qp {
 	 * Multi-hop (route.h): set at INIT->RTR when the QP reaches its
 	 * destination node through neighbour route_via; every frame it sends
 	 * then carries a routed header. 0: a direct link.
+	 * route_rebind_since: when a check first found its link exclusive
+	 * and no normal one to move to (tbv_qp_routed_rebind_locked()), 0
+	 * otherwise; state->lock.
 	 */
 	u16 route_dst;
 	u16 route_via;
+	unsigned long route_rebind_since;
 	u32 route_bw_mbps;
 	u32 pace_window;
 	u32 pace_max_window;
@@ -3552,80 +3556,114 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 	}
 }
 
+/* What tbv_qp_routed_rebind_locked() did with a routed QP. */
+enum tbv_qp_rebind {
+	/* Not routed, or its link is not exclusive: nothing. */
+	TBV_QP_REBIND_STAY,
+	/* Bound to another link to its next hop now. */
+	TBV_QP_REBIND_MOVED,
+	/* No such link carries routes yet: it keeps its binding for now. */
+	TBV_QP_REBIND_WAIT,
+	/* None for TBV_ROUTE_HOLD_MS: the caller moves it to ERR. */
+	TBV_QP_REBIND_LOST,
+};
+
 /*
- * For a routed QP whose bound link turned exclusive: a referenced, counted
- * rail of a link to the same next hop that carries routes now, picked as
- * for a new binding (*@lost false); or NULL with *@lost true when there is
- * none. NULL with *@lost false: the QP keeps its binding (not routed, or
- * its link is not exclusive).
+ * For a routed QP whose bound link turned exclusive (its frames already
+ * keep off it): binds it to a rail of another link to its next hop that
+ * carries routes now, picked as for a new binding, and hands the old
+ * binding to the caller in *@old and *@old_counted (MOVED). With no such
+ * link it keeps its binding (WAIT): the route is still there (the caller
+ * checked), so a normal link that is only resetting comes back, and once
+ * its rails are heard again the FIB changes and the QPs are checked again.
+ * It waits TBV_ROUTE_HOLD_MS at most from the first check that found none,
+ * as long as the route itself rides out a silent link, and then goes to
+ * ERR (LOST): a normal link that stays heard but cannot take QPs (not
+ * ready one way, for one) keeps the route up and would keep it waiting
+ * for good. STAY: not routed, or its link is not exclusive. The caller
+ * holds post_lock, as other writers of tqp->rail do, and state->lock.
  */
-static struct tbv_rail *
-tbv_qp_routed_rebind_rail_locked(struct tbv_qp *tqp,
-				 const struct tbv_peer *home, bool *counted,
-				 bool *lost)
+static enum tbv_qp_rebind tbv_qp_routed_rebind_locked(struct tbv_qp *tqp,
+						       const struct tbv_peer *home,
+						       struct tbv_rail **old,
+						       bool *old_counted)
 {
 	struct tbv_rail *rail = tqp->rail;
 	struct tbv_peer *peer;
+	unsigned long since;
+	bool counted = false;
 
 	lockdep_assert_held(&tqp->owner->lock);
 
-	*counted = false;
-	*lost = false;
+	*old = NULL;
+	*old_counted = false;
 	if (!READ_ONCE(tqp->route_dst) || !rail || !rail->peer ||
 	    !rail->peer->remote_host_known ||
-	    !tbv_route_path_exclusive(&rail->path))
-		return NULL;
+	    !tbv_route_path_exclusive(&rail->path)) {
+		tqp->route_rebind_since = 0;
+		return TBV_QP_REBIND_STAY;
+	}
 	peer = tbv_pick_peer_for_host_locked(tqp->owner,
 					     rail->peer->remote_host_id, home,
 					     rail, tqp->rail_binding_counted,
 					     NULL, true);
-	rail = peer ? tbv_select_peer_rail_locked(peer, true, counted) : NULL;
-	*lost = !rail;
-	return rail;
+	rail = peer ? tbv_select_peer_rail_locked(peer, true, &counted) : NULL;
+	if (rail) {
+		*old = tqp->rail;
+		*old_counted = tqp->rail_binding_counted;
+		WRITE_ONCE(tqp->rail, rail);
+		tqp->rail_binding_counted = counted;
+		tqp->route_rebind_since = 0;
+		return TBV_QP_REBIND_MOVED;
+	}
+	since = tqp->route_rebind_since;
+	if (!since) {
+		tqp->route_rebind_since = jiffies ?: 1;
+		return TBV_QP_REBIND_WAIT;
+	}
+	if (time_before(jiffies, since + msecs_to_jiffies(TBV_ROUTE_HOLD_MS)))
+		return TBV_QP_REBIND_WAIT;
+	return TBV_QP_REBIND_LOST;
 }
 
 /*
  * Moves a routed QP off a link that turned exclusive to another link to
- * its next hop (its frames already keep off the old one). Returns false
- * when there is none: the caller moves it to ERR.
+ * its next hop, or leaves it waiting for one (tbv_qp_routed_rebind_locked()).
  */
-static bool tbv_qp_rebind_routed(struct tbv_qp *tqp)
+static enum tbv_qp_rebind tbv_qp_rebind_routed(struct tbv_qp *tqp)
 {
 	struct tbv_ibdev *dev = container_of(tqp->base.device,
 					     struct tbv_ibdev, base);
 	struct tbv_state *state = tqp->owner;
-	struct tbv_rail *old = NULL;
-	struct tbv_rail *next;
-	bool old_counted = false;
-	bool counted;
-	bool lost;
+	enum tbv_qp_rebind ret;
+	struct tbv_rail *old;
+	bool old_counted;
+	u32 next_peer_id = 0, next_rail_id = 0;
 
 	mutex_lock(&tqp->post_lock);
 	mutex_lock(&state->lock);
-	next = tbv_qp_routed_rebind_rail_locked(tqp,
-						dev->rail ? dev->rail->peer :
-						NULL, &counted, &lost);
-	if (next) {
-		old = tqp->rail;
-		old_counted = tqp->rail_binding_counted;
-		WRITE_ONCE(tqp->rail, next);
-		tqp->rail_binding_counted = counted;
+	ret = tbv_qp_routed_rebind_locked(tqp,
+					  dev->rail ? dev->rail->peer : NULL,
+					  &old, &old_counted);
+	if (ret == TBV_QP_REBIND_MOVED) {
+		next_peer_id = tqp->rail->peer->peer_id;
+		next_rail_id = tqp->rail->rail_id;
 	}
 	mutex_unlock(&state->lock);
 	mutex_unlock(&tqp->post_lock);
-	if (!old)
-		return !lost;
+	if (ret != TBV_QP_REBIND_MOVED)
+		return ret;
 
 	pr_info("qp %u: its link (peer %u rail %u) is exclusive now; routed QP moved to peer %u rail %u\n",
 		tqp->base.qp_num, old->peer->peer_id, old->rail_id,
-		next->peer->peer_id, next->rail_id);
+		next_peer_id, next_rail_id);
 	/* RX and post paths read tqp->rail without locks: let them finish. */
 	wait_event_timeout(tqp->refs_wait, refcount_read(&tqp->refs) <= 2,
 			   msecs_to_jiffies(1000));
 	tbv_rail_release_binding(old, old_counted);
 	/* What it had queued on the old link goes again on the new one. */
 	tbv_qp_schedule_timeout_now(tqp);
-	return true;
+	return ret;
 }
 
 /*
@@ -3633,14 +3671,18 @@ static bool tbv_qp_rebind_routed(struct tbv_qp *tqp)
  * neighbour, or whose destination is no longer reachable, go to ERR, so
  * their work requests fail now instead of after their retries. Those
  * bound to a link that turned exclusive move to another link to their
- * relay, or go to ERR without one.
+ * relay, wait for one, or go to ERR when none came within the hold time.
+ * Returns true while one waits: the caller checks again
+ * (tbv_route_adv_work()) even if the table does not change.
  */
-void tbv_ibdev_check_routed_qps(struct tbv_state *state)
+bool tbv_ibdev_check_routed_qps(struct tbv_state *state)
 {
 	unsigned long index = 0;
+	bool waiting = false;
 
 	for (;;) {
 		struct tbv_qp *found = NULL;
+		enum tbv_qp_rebind res = TBV_QP_REBIND_LOST;
 		struct tbv_qp *tqp;
 		unsigned long flags;
 		bool ok;
@@ -3656,7 +3698,7 @@ void tbv_ibdev_check_routed_qps(struct tbv_state *state)
 		}
 		xa_unlock_irqrestore(&state->verbs_qps_xa, flags);
 		if (!found)
-			return;
+			return waiting;
 
 		index++;
 		mutex_lock(&state->lock);
@@ -3665,13 +3707,19 @@ void tbv_ibdev_check_routed_qps(struct tbv_state *state)
 						   READ_ONCE(found->route_via));
 		mutex_unlock(&state->lock);
 		if (ok)
-			ok = tbv_qp_rebind_routed(found);
-		if (!ok && tbv_qp_mark_error(found)) {
+			res = tbv_qp_rebind_routed(found);
+		waiting |= res == TBV_QP_REBIND_WAIT;
+		if (res == TBV_QP_REBIND_LOST && tbv_qp_mark_error(found)) {
 			if (state->route)
 				atomic64_inc(&state->route->qp_route_lost);
-			pr_info("qp %u: route to node 0x%04x through node 0x%04x is gone; QP moved to error\n",
-				found->base.qp_num, found->route_dst,
-				found->route_via);
+			if (ok)
+				pr_info("qp %u: its link turned exclusive and no other link to node 0x%04x took it within %u ms; QP moved to error\n",
+					found->base.qp_num, found->route_via,
+					TBV_ROUTE_HOLD_MS);
+			else
+				pr_info("qp %u: route to node 0x%04x through node 0x%04x is gone; QP moved to error\n",
+					found->base.qp_num, found->route_dst,
+					found->route_via);
 		}
 		tbv_qp_put(found);
 	}
@@ -4846,6 +4894,7 @@ static int tbv_modify_qp(struct ib_qp *qp, struct ib_qp_attr *attr,
 	if (route && cur_state == IB_QPS_INIT && next_state == IB_QPS_RTR) {
 		WRITE_ONCE(tqp->route_dst, route_dst);
 		WRITE_ONCE(tqp->route_via, route_via);
+		tqp->route_rebind_since = 0;
 		tbv_qp_pace_init_locked(tqp, route_bw_mbps);
 	}
 	if (route_rail && cur_state == IB_QPS_INIT &&

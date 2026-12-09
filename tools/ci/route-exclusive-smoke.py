@@ -92,7 +92,7 @@ ibdev_body = funcs(ibdev_c, (
     'tbv_qp_rr_distance', 'tbv_rail_bindable_locked',
     'tbv_select_peer_rail_locked', 'tbv_peer_is_self_locked',
     'tbv_peer_same_nhi', 'tbv_pick_peer_for_host_locked',
-    'tbv_qp_routed_rebind_rail_locked', 'tbv_collect_peer_data_paths_locked',
+    'tbv_qp_routed_rebind_locked', 'tbv_collect_peer_data_paths_locked',
     'tbv_collect_native_data_paths_for_qp_locked',
     'tbv_collect_qp_paths_locked', 'tbv_pick_least_loaded_path',
     'tbv_select_native_data_path_for_qp_locked',
@@ -100,6 +100,7 @@ ibdev_body = funcs(ibdev_c, (
     'tbv_select_native_control_path_for_qp_locked',
     'tbv_select_read_response_path',
 ))
+ibdev_enum = re.search(r'^enum tbv_qp_rebind \{[\s\S]*?^\};', ibdev_c, re.M).group(0)
 # What the C below cannot run, checked in the source: a routed QP binds to
 # a link and rail that carry routes, and one bound to a link that turned
 # exclusive moves (ibdev.c).
@@ -108,9 +109,15 @@ assert re.search(r'tbv_pick_peer_for_host_locked\(state, via, home,[^;]*NULL, tr
                  select_dest) and \
     'tbv_select_peer_rail_locked(chosen, *route_dst, counted)' in select_dest, \
     'ibdev.c: a routed QP must bind as routed'
-assert re.search(r'if \(ok\)\s*ok = tbv_qp_rebind_routed\(found\);',
-                 func(ibdev_c, 'tbv_ibdev_check_routed_qps')), \
+check_qps = func(ibdev_c, 'tbv_ibdev_check_routed_qps')
+assert re.search(r'if \(ok\)\s*res = tbv_qp_rebind_routed\(found\);', check_qps), \
     'ibdev.c: tbv_ibdev_check_routed_qps() must rebind routed QPs'
+# A QP left waiting for a link is checked again each round (route.c).
+assert 'waiting |= res == TBV_QP_REBIND_WAIT;' in check_qps and \
+    'return waiting;' in check_qps and \
+    re.search(r'atomic_set\(&rs->qp_rebind_waiting,\s*tbv_ibdev_check_routed_qps\(rs->state\)\);',
+              func(route_c, 'tbv_route_qp_work')), \
+    'ibdev.c, route.c: the QP check must report QPs that wait for a link'
 
 # What the C below cannot run, checked in the source: RX hands a routed
 # frame for this host to the verbs layer only past the exclusive check.
@@ -423,6 +430,7 @@ struct tbv_qp {
 	struct tbv_rail *rail;
 	u16 route_dst;
 	bool rail_binding_counted;
+	unsigned long route_rebind_since;
 };
 
 static bool tbv_dmabuf_verbs_enabled(void)
@@ -1800,10 +1808,10 @@ static void qp_paths(void)
 	struct host A, B, P;
 	struct tbv_path *ab1, *ba1, *ab2, *ba2, *pa, *ap;
 	struct tbv_peer *b1, *b2;
-	struct tbv_qp routed, direct, routed2;
+	struct tbv_qp routed, direct, routed2, moved;
 	struct tbv_path *path;
-	struct tbv_rail *rail;
-	bool counted, lost, sel;
+	struct tbv_rail *rail, *old;
+	bool counted, sel;
 
 	host_init(&A, 0xa0, 0x0a);
 	host_init(&B, 0xb0, 0x0b);
@@ -1846,13 +1854,17 @@ static void qp_paths(void)
 	path = tbv_select_native_data_path_for_qp_locked(&direct);
 	assert(path == ba1 && put_on(path, b1));
 	/* It moves to cable 2; a direct QP, or one on cable 2, stays. */
-	rail = tbv_qp_routed_rebind_rail_locked(&routed, b1, &counted, &lost);
-	assert(rail && rail->peer == b2 && counted && !lost);
-	unbind(rail, counted);
-	assert(!tbv_qp_routed_rebind_rail_locked(&direct, b1, &counted, &lost) &&
-	       !lost && !counted);
-	assert(!tbv_qp_routed_rebind_rail_locked(&routed2, b1, &counted,
-						 &lost) && !lost);
+	moved = routed;
+	assert(tbv_qp_routed_rebind_locked(&moved, b1, &old, &counted) ==
+	       TBV_QP_REBIND_MOVED);
+	assert(old == ba1->rail && !counted && moved.rail->peer == b2 &&
+	       moved.rail_binding_counted && !moved.route_rebind_since);
+	unbind(moved.rail, moved.rail_binding_counted);
+	assert(tbv_qp_routed_rebind_locked(&direct, b1, &old, &counted) ==
+	       TBV_QP_REBIND_STAY && !old && !counted &&
+	       direct.rail == ba1->rail);
+	assert(tbv_qp_routed_rebind_locked(&routed2, b1, &old, &counted) ==
+	       TBV_QP_REBIND_STAY && !old && routed2.rail == ba2->rail);
 	mutex_unlock(&B.st.lock);
 
 	/* READ responses to a request that came in on cable 1. */
@@ -1868,8 +1880,9 @@ static void qp_paths(void)
 	mutex_lock(&B.st.lock);
 	assert(!tbv_pick_peer_for_host_locked(&B.st, A.id, b1, NULL, false,
 					      NULL, true));
-	assert(!tbv_qp_routed_rebind_rail_locked(&routed, b1, &counted,
-						 &lost) && lost && !counted);
+	moved = routed;
+	assert(tbv_qp_routed_rebind_locked(&moved, b1, &old, &counted) ==
+	       TBV_QP_REBIND_WAIT && !old && moved.rail == ba1->rail);
 	assert(!tbv_select_native_control_path_for_qp_locked(&routed, ba1));
 	assert(!tbv_select_native_data_path_for_qp_locked(&routed));
 	path = tbv_select_native_control_path_for_qp_locked(&direct, NULL);
@@ -1877,6 +1890,102 @@ static void qp_paths(void)
 	mutex_unlock(&B.st.lock);
 	path = tbv_select_read_response_path(&B.st, &routed, ba1, &sel);
 	assert(!path && !sel);
+	done();
+}
+
+static enum tbv_qp_rebind rebind(struct host *h, struct tbv_qp *qp,
+				  struct tbv_peer *home, struct tbv_rail **old,
+				  bool *old_counted)
+{
+	enum tbv_qp_rebind ret;
+
+	mutex_lock(&h->st.lock);
+	ret = tbv_qp_routed_rebind_locked(qp, home, old, old_counted);
+	mutex_unlock(&h->st.lock);
+	return ret;
+}
+
+/*
+ * The pair of qp_paths(): B's QP routed to P through A, bound to the
+ * exclusive cable 1. While the normal cable 2 is only reset (not heard
+ * yet), the route stays and the QP keeps its binding, and moves once the
+ * cable is heard again. While cable 2 is heard but takes no QPs, the QP
+ * waits TBV_ROUTE_HOLD_MS, then goes to ERR. A check that leaves a QP
+ * waiting has adv_work check again each round.
+ */
+static void qp_rebind_wait(void)
+{
+	struct host A, B, P;
+	struct tbv_path *ab1, *ba1, *ab2, *ba2, *pa, *ap;
+	struct tbv_route_state *rs;
+	struct tbv_peer *b1, *b2;
+	struct tbv_rail *r, *old;
+	struct tbv_qp routed;
+	unsigned long t0;
+	bool counted;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&P, 0xe0, 0x0e);
+	use(3, &A, &B, &P);
+	excl(&A, "add 0000:67:00.0/1");
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab1, &ba1);
+	cable(&A, 0xc6, 2, &B, 0xc6, 2, &ab2, &ba2);
+	cable(&P, 0x63, 1, &A, 0xc7, 2, &pa, &ap);
+	rounds(8);
+	rs = B.st.route;
+	b1 = ba1->rail->peer;
+	b2 = ba2->rail->peer;
+	routed = (struct tbv_qp){ .owner = &B.st, .rail = ba1->rail,
+				  .route_dst = P.node };
+
+	/* Cable 2 resets at B: none of its rails is heard now. */
+	list_for_each_entry(r, &b2->rails, node)
+		r->path.route_heard = 0;
+	assert(reachable(&B, &P, &A));
+	t0 = jiffies;
+	assert(rebind(&B, &routed, b1, &old, &counted) == TBV_QP_REBIND_WAIT);
+	assert(!old && routed.rail == ba1->rail && routed.route_rebind_since == t0);
+	jiffies += TBV_ROUTE_HOLD_MS / 2;
+	assert(reachable(&B, &P, &A));
+	assert(rebind(&B, &routed, b1, &old, &counted) == TBV_QP_REBIND_WAIT);
+	assert(routed.rail == ba1->rail && routed.route_rebind_since == t0);
+	/* Heard again: it moves, and no longer waits. */
+	rounds(1);
+	assert(rebind(&B, &routed, b1, &old, &counted) == TBV_QP_REBIND_MOVED);
+	assert(old == ba1->rail && !counted && routed.rail->peer == b2 &&
+	       !routed.route_rebind_since);
+	unbind(routed.rail, routed.rail_binding_counted);
+	rounds(8);
+
+	/* Cable 2 is heard, but its rails have no verbs device to bind. */
+	list_for_each_entry(r, &b2->rails, node)
+		r->ibdev = NULL;
+	routed = (struct tbv_qp){ .owner = &B.st, .rail = ba1->rail,
+				  .route_dst = P.node };
+	t0 = jiffies;
+	assert(rebind(&B, &routed, b1, &old, &counted) == TBV_QP_REBIND_WAIT);
+	rounds(TBV_ROUTE_HOLD_MS / 200 - 1);
+	assert(reachable(&B, &P, &A));
+	assert(rebind(&B, &routed, b1, &old, &counted) == TBV_QP_REBIND_WAIT);
+	assert(routed.route_rebind_since == t0);
+	rounds(2);
+	assert(reachable(&B, &P, &A));
+	assert(rebind(&B, &routed, b1, &old, &counted) == TBV_QP_REBIND_LOST);
+	assert(!old && routed.rail == ba1->rail);
+	list_for_each_entry(r, &b2->rails, node)
+		r->ibdev = (struct tbv_ibdev *)&B.nhi[0];
+
+	/* Checked again each round while one waits, and only then. */
+	rounds(2);
+	rs->qp_work.pending = 0;
+	rs->qp_rebind_waiting.counter = 1;
+	rounds(1);
+	assert(rs->qp_work.pending);
+	rs->qp_work.pending = 0;
+	rs->qp_rebind_waiting.counter = 0;
+	rounds(1);
+	assert(!rs->qp_work.pending);
 	done();
 }
 
@@ -1901,11 +2010,12 @@ int main(void)
 	RUN("host-id", host_id());
 	RUN("local-drop", local_drop());
 	RUN("qp-paths", qp_paths());
+	RUN("qp-rebind-wait", qp_rebind_wait());
 #undef RUN
-	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing, local delivery over an exclusive link, routed QP binding and control paths)");
+	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing, local delivery over an exclusive link, routed QP binding and control paths, routed QPs waiting for a link to move to)");
 	return 0;
 }
 '''
 
 run_c('route-exclusive', shim + route_body + '\n\n' + relay_body + '\n\n' +
-      peer_body + '\n\n' + ibdev_body + test)
+      peer_body + '\n\n' + ibdev_enum + '\n\n' + ibdev_body + test)
