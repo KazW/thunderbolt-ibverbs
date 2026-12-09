@@ -94,7 +94,7 @@ static bool tbv_dmabuf_rail_ready(struct tbv_rail *r) { (void)r; return true; }
 static bool tbv_rail_data_ready(struct tbv_rail *r) { return r->ready; }
 static u32 tbv_rail_pending_data_frames(struct tbv_rail *r) { (void)r; return 0; }
 /* Only routed QPs ask; route-exclusive-smoke.py runs them. */
-static bool tbv_route_rail_heard_locked(const struct tbv_rail *r) { (void)r; return true; }
+static bool tbv_rail_routed_ok_locked(const struct tbv_rail *r) { (void)r; return true; }
 '''
 test = r'''
 static struct tbv_state state;

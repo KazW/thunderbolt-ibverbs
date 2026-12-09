@@ -2802,6 +2802,20 @@ static bool tbv_ibdev_rail_publish_ready_locked(struct tbv_state *state,
 	return tbv_rail_data_ready(rail);
 }
 
+/*
+ * A rail a routed QP's frames may take: it carries routes now
+ * (tbv_route_rail_heard_locked()), and no other live rail of its link is
+ * exclusive (tbv_route_link_exclusive_locked()): while the neighbour's
+ * flag reaches the rails of a link one at a time, the far end refuses
+ * routed frames on all of them already, and a QP moved to one would move
+ * again.
+ */
+static bool tbv_rail_routed_ok_locked(const struct tbv_rail *rail)
+{
+	return tbv_route_rail_heard_locked(rail) &&
+	       !tbv_route_link_exclusive_locked(rail->peer);
+}
+
 /* A rail a QP may bind to: data-ready and published as an ib_device. */
 static bool tbv_rail_bindable_locked(struct tbv_rail *rail)
 {
@@ -2812,7 +2826,7 @@ static bool tbv_rail_bindable_locked(struct tbv_rail *rail)
 
 /*
  * The least loaded published, data-ready rail of one peer; for a @routed
- * QP, among those that carry routes now (tbv_route_rail_heard_locked(),
+ * QP, among those that carry routes now (tbv_rail_routed_ok_locked(),
  * so never one of an exclusive link). Takes a rail reference and counts
  * the QP binding.
  */
@@ -2837,7 +2851,7 @@ tbv_select_peer_rail_locked(struct tbv_peer *peer, bool routed, bool *counted)
 		u32 rr_distance;
 
 		if (!tbv_rail_bindable_locked(rail) ||
-		    (routed && !tbv_route_rail_heard_locked(rail)))
+		    (routed && !tbv_rail_routed_ok_locked(rail)))
 			continue;
 
 		qps = max_t(int, atomic_read(&rail->native_qp_bind_count), 0);
@@ -2889,6 +2903,27 @@ tbv_select_qp_rail_locked(struct tbv_ibdev *dev, bool gsi, bool *counted)
 	if (!home->peer)
 		return NULL;
 	return tbv_select_peer_rail_locked(home->peer, false, counted);
+}
+
+/*
+ * Whether @tqp's link goes to the host @rail's link goes to, for a caller
+ * without state->lock or post_lock. tqp->rail may change under it
+ * (tbv_qp_routed_rebind_locked(), tbv_qp_release_foreign_rail()); the old
+ * rail keeps its binding reference, so it stays allocated, until an RCU
+ * grace period after the change.
+ */
+static bool tbv_qp_rail_same_host(struct tbv_qp *tqp,
+				  const struct tbv_rail *rail)
+{
+	const struct tbv_rail *own;
+	bool same;
+
+	rcu_read_lock();
+	own = READ_ONCE(tqp->rail);
+	same = own && !memcmp(own->peer->remote_host_id,
+			      rail->peer->remote_host_id, 16);
+	rcu_read_unlock();
+	return same;
 }
 
 static void tbv_rail_release_binding(struct tbv_rail *rail, bool counted)
@@ -3055,7 +3090,7 @@ tbv_pick_peer_for_host_locked(struct tbv_state *state, const u8 host[16],
 			qps += max_t(int,
 				     atomic_read(&rail->native_qp_bind_count), 0);
 			ready |= tbv_rail_bindable_locked(rail) &&
-				 (!routed || tbv_route_rail_heard_locked(rail));
+				 (!routed || tbv_rail_routed_ok_locked(rail));
 		}
 		if (!ready)
 			continue;
@@ -3391,8 +3426,9 @@ tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
  * keeps running: it stripes over all of that host's links
  * (tbv_collect_qp_paths_locked()) and sends again what @rail lost. Such a
  * QP's data and cancel paths follow tqp->rail only under state->lock, which
- * the swap holds, so the old binding is dropped at once (the lockless
- * readers are routed and DMA-BUF QPs, which are not moved this way).
+ * the swap holds, so the old binding is dropped at once (the readers
+ * without it, under RCU, are for routed and DMA-BUF QPs, which are not
+ * moved this way).
  * Without another link (or for a routed or DMA-BUF QP,
  * tbv_qp_sibling_rail_locked()) the QP goes to ERR and binds back to its
  * own device's rail. A QP whose own device is going away too keeps the
@@ -3455,9 +3491,11 @@ static void tbv_qp_release_foreign_rail(struct tbv_qp *tqp,
 
 	pr_info("qp %u: its link (peer %u rail %u) is going away; QP moved to error\n",
 		tqp->base.qp_num, rail->peer->peer_id, rail->rail_id);
-	/* Let RX handlers that read the old rail before the error finish. */
-	wait_event_timeout(tqp->refs_wait, refcount_read(&tqp->refs) <= 2,
-			   msecs_to_jiffies(1000));
+	/*
+	 * Readers of tqp->rail without the locks do so under RCU
+	 * (tbv_qp_rail_same_host()): once they are done, the binding goes.
+	 */
+	synchronize_rcu();
 	tbv_rail_release_binding(rail, counted);
 }
 
@@ -3626,25 +3664,37 @@ static enum tbv_qp_rebind tbv_qp_routed_rebind_locked(struct tbv_qp *tqp,
 	return TBV_QP_REBIND_LOST;
 }
 
+/* A routed QP moved off an exclusive link, and the binding it left. */
+struct tbv_qp_rebound {
+	struct tbv_qp *tqp;
+	struct tbv_rail *old;
+	bool old_counted;
+};
+
+/* QPs moved before one wait for the readers of their old rails. */
+#define TBV_QP_REBIND_BATCH 16
+
 /*
  * Moves a routed QP off a link that turned exclusive to another link to
  * its next hop, or leaves it waiting for one (tbv_qp_routed_rebind_locked()).
+ * On a move, the old binding is handed to the caller in *@moved, to be
+ * released after the readers of tqp->rail without the locks are done
+ * (tbv_qp_rebound_release()).
  */
-static enum tbv_qp_rebind tbv_qp_rebind_routed(struct tbv_qp *tqp)
+static enum tbv_qp_rebind tbv_qp_rebind_routed(struct tbv_qp *tqp,
+					       struct tbv_qp_rebound *moved)
 {
 	struct tbv_ibdev *dev = container_of(tqp->base.device,
 					     struct tbv_ibdev, base);
 	struct tbv_state *state = tqp->owner;
 	enum tbv_qp_rebind ret;
-	struct tbv_rail *old;
-	bool old_counted;
 	u32 next_peer_id = 0, next_rail_id = 0;
 
 	mutex_lock(&tqp->post_lock);
 	mutex_lock(&state->lock);
 	ret = tbv_qp_routed_rebind_locked(tqp,
 					  dev->rail ? dev->rail->peer : NULL,
-					  &old, &old_counted);
+					  &moved->old, &moved->old_counted);
 	if (ret == TBV_QP_REBIND_MOVED) {
 		next_peer_id = tqp->rail->peer->peer_id;
 		next_rail_id = tqp->rail->rail_id;
@@ -3654,16 +3704,33 @@ static enum tbv_qp_rebind tbv_qp_rebind_routed(struct tbv_qp *tqp)
 	if (ret != TBV_QP_REBIND_MOVED)
 		return ret;
 
+	moved->tqp = tqp;
 	pr_info("qp %u: its link (peer %u rail %u) is exclusive now; routed QP moved to peer %u rail %u\n",
-		tqp->base.qp_num, old->peer->peer_id, old->rail_id,
-		next_peer_id, next_rail_id);
-	/* RX and post paths read tqp->rail without locks: let them finish. */
-	wait_event_timeout(tqp->refs_wait, refcount_read(&tqp->refs) <= 2,
-			   msecs_to_jiffies(1000));
-	tbv_rail_release_binding(old, old_counted);
-	/* What it had queued on the old link goes again on the new one. */
-	tbv_qp_schedule_timeout_now(tqp);
+		tqp->base.qp_num, moved->old->peer->peer_id,
+		moved->old->rail_id, next_peer_id, next_rail_id);
 	return ret;
+}
+
+/*
+ * Releases the bindings @moved QPs left, and the QP references, after one
+ * RCU grace period: the readers of tqp->rail that hold neither state->lock
+ * nor post_lock do so under RCU (tbv_qp_rail_same_host(),
+ * tbv_dmabuf_post_send()), so none still uses an old rail then, and the
+ * rail may go once its binding does. Pending sends and reads hold QP
+ * references for as long as they are out, so waiting for those to drain,
+ * as this did, took its full timeout for any busy QP.
+ */
+static void tbv_qp_rebound_release(struct tbv_qp_rebound *moved, u32 count)
+{
+	u32 i;
+
+	if (!count)
+		return;
+	synchronize_rcu();
+	for (i = 0; i < count; i++) {
+		tbv_rail_release_binding(moved[i].old, moved[i].old_counted);
+		tbv_qp_put(moved[i].tqp);
+	}
 }
 
 /*
@@ -3672,13 +3739,17 @@ static enum tbv_qp_rebind tbv_qp_rebind_routed(struct tbv_qp *tqp)
  * their work requests fail now instead of after their retries. Those
  * bound to a link that turned exclusive move to another link to their
  * relay, wait for one, or go to ERR when none came within the hold time.
- * Returns true while one waits: the caller checks again
- * (tbv_route_adv_work()) even if the table does not change.
+ * Each QP that moves sends again at once what it had queued on the old
+ * link; the old bindings go together, after one wait per
+ * TBV_QP_REBIND_BATCH QPs. Returns true while one waits: the caller
+ * checks again (tbv_route_adv_work()) even if the table does not change.
  */
 bool tbv_ibdev_check_routed_qps(struct tbv_state *state)
 {
+	struct tbv_qp_rebound moved[TBV_QP_REBIND_BATCH];
 	unsigned long index = 0;
 	bool waiting = false;
+	u32 nmoved = 0;
 
 	for (;;) {
 		struct tbv_qp *found = NULL;
@@ -3698,7 +3769,7 @@ bool tbv_ibdev_check_routed_qps(struct tbv_state *state)
 		}
 		xa_unlock_irqrestore(&state->verbs_qps_xa, flags);
 		if (!found)
-			return waiting;
+			break;
 
 		index++;
 		mutex_lock(&state->lock);
@@ -3707,7 +3778,17 @@ bool tbv_ibdev_check_routed_qps(struct tbv_state *state)
 						   READ_ONCE(found->route_via));
 		mutex_unlock(&state->lock);
 		if (ok)
-			res = tbv_qp_rebind_routed(found);
+			res = tbv_qp_rebind_routed(found, &moved[nmoved]);
+		if (res == TBV_QP_REBIND_MOVED) {
+			/* What it had queued on the old link goes again now. */
+			tbv_qp_schedule_timeout_now(found);
+			/* moved[] keeps its reference until the release. */
+			if (++nmoved == ARRAY_SIZE(moved)) {
+				tbv_qp_rebound_release(moved, nmoved);
+				nmoved = 0;
+			}
+			continue;
+		}
 		waiting |= res == TBV_QP_REBIND_WAIT;
 		if (res == TBV_QP_REBIND_LOST && tbv_qp_mark_error(found)) {
 			if (state->route)
@@ -3723,15 +3804,17 @@ bool tbv_ibdev_check_routed_qps(struct tbv_state *state)
 		}
 		tbv_qp_put(found);
 	}
+	tbv_qp_rebound_release(moved, nmoved);
+	return waiting;
 }
 
 /*
  * @any: every rail that holds TX frames, ready or not, as for
  * cancellation; otherwise only the rails data may use now, and for a
  * @routed QP only those that carry routes now
- * (tbv_route_rail_heard_locked(): MULTIHOP, and the neighbour's ROUTE
- * frames arrive on it). With @paths NULL (@any only) counts them and
- * takes no reference.
+ * (tbv_rail_routed_ok_locked(): MULTIHOP, the neighbour's ROUTE frames
+ * arrive on it, and its link is not exclusive). With @paths NULL (@any
+ * only) counts them and takes no reference.
  */
 static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
 					      struct tbv_path **paths,
@@ -3759,7 +3842,7 @@ static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
 			}
 			if (!refcount_inc_not_zero(&rail->refcnt))
 				continue;
-		} else if ((routed && !tbv_route_rail_heard_locked(rail)) ||
+		} else if ((routed && !tbv_rail_routed_ok_locked(rail)) ||
 			   !tbv_rail_get_data_ready_locked(rail)) {
 			continue;
 		}
@@ -3905,7 +3988,7 @@ tbv_select_native_data_path_for_qp_locked(struct tbv_qp *tqp)
 	lockdep_assert_held(&tqp->owner->lock);
 
 	if ((!READ_ONCE(tqp->route_dst) ||
-	     (rail && tbv_route_rail_heard_locked(rail))) &&
+	     (rail && tbv_rail_routed_ok_locked(rail))) &&
 	    tbv_rail_get_data_ready_locked(rail))
 		return &rail->path;
 	if (!rail)
@@ -4001,7 +4084,7 @@ tbv_select_native_control_path_for_qp_locked(struct tbv_qp *tqp,
 		u32 data_score;
 		u32 control_score;
 
-		if ((routed && !tbv_route_rail_heard_locked(rail)) ||
+		if ((routed && !tbv_rail_routed_ok_locked(rail)) ||
 		    !tbv_rail_get_data_ready_locked(rail))
 			continue;
 
@@ -4111,8 +4194,7 @@ tbv_select_read_response_path(struct tbv_state *state, struct tbv_qp *tqp,
 	    !rx_path->rail->removing &&
 	    (!READ_ONCE(tqp->route_dst) ||
 	     (rx_path->rail->peer->remote_host_known &&
-	      !memcmp(rx_path->rail->peer->remote_host_id,
-		      tqp->rail->peer->remote_host_id, 16) &&
+	      tbv_qp_rail_same_host(tqp, rx_path->rail) &&
 	      tbv_route_rail_heard_locked(rx_path->rail))))
 		return rx_path;
 
@@ -12004,6 +12086,7 @@ static int tbv_dmabuf_post_send(struct tbv_send_ctx *ctx)
 		.remote_addr = ctx->remote_addr,
 		.rkey = ctx->rkey,
 	};
+	struct tbv_rail *rail;
 	unsigned long flags;
 	unsigned long timeout;
 	int ret;
@@ -12022,14 +12105,26 @@ static int tbv_dmabuf_post_send(struct tbv_send_ctx *ctx)
 	spin_lock_irqsave(&ctx->tqp->lock, flags);
 	timeout = tbv_qp_tx_timeout_jiffies_locked(ctx->tqp);
 	spin_unlock_irqrestore(&ctx->tqp->lock, flags);
+	/*
+	 * A retry runs without post_lock: the QP may move meanwhile, and its
+	 * old rail stays allocated only until an RCU grace period after that
+	 * (tbv_qp_rail_same_host()).
+	 */
+	rcu_read_lock();
+	rail = READ_ONCE(ctx->tqp->rail);
+	if (rail && !refcount_inc_not_zero(&rail->refcnt))
+		rail = NULL;
+	rcu_read_unlock();
 	tbv_send_ctx_get(ctx);
 	atomic_inc(&ctx->tx_pending);
-	ret = tbv_dmabuf_submit(ctx->tqp->owner, ctx->tqp->rail, &hdr, &buffer,
+	ret = tbv_dmabuf_submit(ctx->tqp->owner, rail, &hdr, &buffer,
 				ctx->max_retries, ctx->max_rnr_retries, timeout);
 	if (ret) {
 		atomic_dec(&ctx->tx_pending);
 		tbv_send_ctx_put(ctx);
 	}
+	if (rail)
+		tbv_rail_put(rail);
 	return ret;
 }
 
@@ -12135,7 +12230,7 @@ int tbv_ibdev_dmabuf_begin(struct tbv_state *state, struct tbv_rail *rail,
 		return -ENOENT;
 	if (tqp->type != IB_QPT_RC || !tbv_qp_allows_post(tqp) ||
 	    tbv_qp_validate_native_endpoint(tqp, hdr, &gen) != TBV_RX_ENDPOINT_OK ||
-	    memcmp(tqp->rail->peer->remote_host_id, rail->peer->remote_host_id, 16)) {
+	    !tbv_qp_rail_same_host(tqp, rail)) {
 		tbv_qp_put(tqp);
 		return -EACCES;
 	}
@@ -12252,7 +12347,7 @@ int tbv_ibdev_dmabuf_peek(struct tbv_state *state, struct tbv_rail *rail,
 	hdr->psn = tqp->rx_expected_psn;
 	if (tqp->type != IB_QPT_RC || !tbv_qp_allows_post(tqp) ||
 	    tbv_qp_validate_native_endpoint(tqp, hdr, &gen) != TBV_RX_ENDPOINT_OK ||
-	    memcmp(tqp->rail->peer->remote_host_id, rail->peer->remote_host_id, 16))
+	    !tbv_qp_rail_same_host(tqp, rail))
 		goto put;
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx) {

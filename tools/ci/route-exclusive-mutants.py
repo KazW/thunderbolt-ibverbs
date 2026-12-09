@@ -13,8 +13,10 @@ does not compile, or stops some other way (a sanitizer report, a crash).
 Not covered, as the smoke cannot run them: memory ordering (READ_ONCE and
 the barriers are no-ops there), RCU (rcu_read_unlock() is a no-op, so a
 counter moved after it is not seen), the real NHI PCI and XDomain naming
-(tbv_route_rail_excl_id_locked() is a shim), and the swap of a routed QP's
-binding in tbv_qp_rebind_routed() (its choice is run).
+(tbv_route_rail_excl_id_locked() is a shim). The order of a routed QP's
+move, its resend and the grace period before its old binding goes
+(tbv_ibdev_check_routed_qps()) is checked in the source only; the choice
+and the swap are run.
 """
 import argparse
 import os
@@ -168,10 +170,10 @@ MUTANTS = {
 
     # --- Routed QPs (ibdev.c; finding 1) ---
     'qp-pick-routed-unfiltered': ('kernel/ibdev.c', [(
-        "ready |= tbv_rail_bindable_locked(rail) &&\n\t\t\t\t (!routed || tbv_route_rail_heard_locked(rail));",
+        "ready |= tbv_rail_bindable_locked(rail) &&\n\t\t\t\t (!routed || tbv_rail_routed_ok_locked(rail));",
         "ready |= tbv_rail_bindable_locked(rail);")]),
     'qp-rail-routed-unfiltered': ('kernel/ibdev.c', [(
-        "if (!tbv_rail_bindable_locked(rail) ||\n\t\t    (routed && !tbv_route_rail_heard_locked(rail)))\n\t\t\tcontinue;",
+        "if (!tbv_rail_bindable_locked(rail) ||\n\t\t    (routed && !tbv_rail_routed_ok_locked(rail)))\n\t\t\tcontinue;",
         "if (!tbv_rail_bindable_locked(rail))\n\t\t\tcontinue;")]),
     'qp-bind-not-routed': ('kernel/ibdev.c', [
         ("rail = tbv_select_peer_rail_locked(chosen, *route_dst, counted);",
@@ -179,16 +181,16 @@ MUTANTS = {
     'qp-relay-pick-not-routed': ('kernel/ibdev.c', [
         ("\t\t\t\t\t\t       NULL, true);\n\t\tif (!chosen) {", "\t\t\t\t\t\t       NULL, false);\n\t\tif (!chosen) {")]),
     'qp-control-unfiltered': ('kernel/ibdev.c', [(
-        "if ((routed && !tbv_route_rail_heard_locked(rail)) ||\n\t\t    !tbv_rail_get_data_ready_locked(rail))\n\t\t\tcontinue;\n\n\t\ttbv_native_control_path_score",
+        "if ((routed && !tbv_rail_routed_ok_locked(rail)) ||\n\t\t    !tbv_rail_get_data_ready_locked(rail))\n\t\t\tcontinue;\n\n\t\ttbv_native_control_path_score",
         "if ((routed && 0) ||\n\t\t    !tbv_rail_get_data_ready_locked(rail))\n\t\t\tcontinue;\n\n\t\ttbv_native_control_path_score")]),
     'qp-read-response-unfiltered': ('kernel/ibdev.c', [(
-        "\t\t      tqp->rail->peer->remote_host_id, 16) &&\n\t      tbv_route_rail_heard_locked(rx_path->rail))))",
-        "\t\t      tqp->rail->peer->remote_host_id, 16))))")]),
+        "\t      tbv_qp_rail_same_host(tqp, rx_path->rail) &&\n\t      tbv_route_rail_heard_locked(rx_path->rail))))",
+        "\t      tbv_qp_rail_same_host(tqp, rx_path->rail))))")]),
     'qp-rebind-any-link': ('kernel/ibdev.c', [(
         "\t    !rail->peer->remote_host_known ||\n\t    !tbv_route_path_exclusive(&rail->path)) {",
         "\t    !rail->peer->remote_host_known) {")]),
     'qp-rebind-not-called': ('kernel/ibdev.c', [
-        ("\t\tif (ok)\n\t\t\tres = tbv_qp_rebind_routed(found);\n", "")]),
+        ("\t\tif (ok)\n\t\t\tres = tbv_qp_rebind_routed(found, &moved[nmoved]);\n", "")]),
 
     # --- Routed QPs waiting for a link (ibdev.c, route.c; review 2 A) ---
     # No normal link heard: ERR at once, as before (a reset kills the QP).
@@ -213,6 +215,44 @@ MUTANTS = {
     'adv-work-no-recheck': ('kernel/route.c', [(
         "\tif (fib_changed || excl_changed ||\n\t    atomic_read(&rs->qp_rebind_waiting))\n",
         "\tif (fib_changed || excl_changed)\n")]),
+
+    # --- A link turning exclusive one lane at a time (review 2 B) ---
+    # Routed QPs look at the rail alone: a QP moves to a lane that is
+    # about to turn exclusive, and frames take it meanwhile.
+    'qp-routed-lane-only': ('kernel/ibdev.c', [(
+        "\treturn tbv_route_rail_heard_locked(rail) &&\n\t       !tbv_route_link_exclusive_locked(rail->peer);",
+        "\treturn tbv_route_rail_heard_locked(rail);")]),
+    # A lane that is not live counts with what it heard last.
+    'link-excl-counts-dead-lanes': ('kernel/route.c', [(
+        "\t\tif (!tbv_route_rail_live_locked(rail))\n\t\t\tcontinue;\n\t\t/* The flags tbv_route_rx_adv() set before route_heard. */\n\t\tsmp_rmb();\n\t\tif (tbv_route_path_exclusive(&rail->path))\n\t\t\treturn true;",
+        "\t\tif (tbv_route_path_exclusive(&rail->path))\n\t\t\treturn true;")]),
+
+    # --- One wait for all the QPs moved (review 2 B) ---
+    # The resend waits for the release: a busy QP's references never drain.
+    'qp-rebind-resend-after-wait': ('kernel/ibdev.c', [
+        ("\t\t\t/* What it had queued on the old link goes again now. */\n\t\t\ttbv_qp_schedule_timeout_now(found);\n", ""),
+        ("\t\ttbv_rail_release_binding(moved[i].old, moved[i].old_counted);\n",
+         "\t\ttbv_rail_release_binding(moved[i].old, moved[i].old_counted);\n\t\ttbv_qp_schedule_timeout_now(moved[i].tqp);\n")]),
+    # One wait per QP, in series.
+    'qp-rebind-wait-per-qp': ('kernel/ibdev.c', [
+        ("\t\t\tif (++nmoved == ARRAY_SIZE(moved)) {", "\t\t\tif (++nmoved) {")]),
+    # The last batch is never released.
+    'qp-rebind-last-batch-kept': ('kernel/ibdev.c', [
+        ("\ttbv_qp_rebound_release(moved, nmoved);\n\treturn waiting;", "\treturn waiting;")]),
+    # Old bindings go with no grace period (a reader may use a freed rail).
+    'qp-rebind-no-grace': ('kernel/ibdev.c', [
+        ("\tsynchronize_rcu();\n\tfor (i = 0; i < count; i++) {", "\tfor (i = 0; i < count; i++) {")]),
+    'foreign-err-no-grace': ('kernel/ibdev.c', [
+        ("\tsynchronize_rcu();\n\ttbv_rail_release_binding(rail, counted);", "\ttbv_rail_release_binding(rail, counted);")]),
+    # Readers without the locks outside RCU.
+    'same-host-no-rcu': ('kernel/ibdev.c', [
+        ("\trcu_read_lock();\n\town = READ_ONCE(tqp->rail);", "\town = READ_ONCE(tqp->rail);")]),
+    'dmabuf-post-no-ref': ('kernel/ibdev.c', [(
+        "\trcu_read_lock();\n\trail = READ_ONCE(ctx->tqp->rail);\n\tif (rail && !refcount_inc_not_zero(&rail->refcnt))\n\t\trail = NULL;\n\trcu_read_unlock();",
+        "\trail = READ_ONCE(ctx->tqp->rail);\n\tif (rail && !refcount_inc_not_zero(&rail->refcnt))\n\t\trail = NULL;")]),
+    'read-response-unlocked-deref': ('kernel/ibdev.c', [(
+        "\t      tbv_qp_rail_same_host(tqp, rx_path->rail) &&",
+        "\t      !memcmp(tqp->rail->peer->remote_host_id,\n\t\t      rx_path->rail->peer->remote_host_id, 16) &&")]),
 }
 
 

@@ -254,6 +254,15 @@ void tbv_route_rail_down(struct tbv_state *state, struct tbv_rail *rail);
  * Caller holds state->lock.
  */
 bool tbv_route_rail_heard_locked(const struct tbv_rail *rail);
+/*
+ * Whether a live rail of @peer's link (data-ready, MULTIHOP, heard) is
+ * exclusive. Both ends flag every rail of a link alike, but the
+ * neighbour's flag reaches each rail with that rail's own ROUTE frame, so
+ * while a link turns exclusive (or back) its rails disagree for up to a
+ * round. A rail that is not live keeps whatever it heard last and does not
+ * count. Caller holds state->lock.
+ */
+bool tbv_route_link_exclusive_locked(const struct tbv_peer *peer);
 /* Whether either end set @path's link exclusive; any context. */
 bool tbv_route_path_exclusive(const struct tbv_path *path);
 /* A new rail of @rail->peer: whether its link is set exclusive here. */

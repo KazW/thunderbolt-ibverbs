@@ -111,6 +111,22 @@ bool tbv_route_rail_heard_locked(const struct tbv_rail *rail)
 	return !tbv_route_path_exclusive(&rail->path);
 }
 
+bool tbv_route_link_exclusive_locked(const struct tbv_peer *peer)
+{
+	const struct tbv_rail *rail;
+
+	lockdep_assert_held(&peer->state->lock);
+	list_for_each_entry(rail, &peer->rails, node) {
+		if (!tbv_route_rail_live_locked(rail))
+			continue;
+		/* The flags tbv_route_rx_adv() set before route_heard. */
+		smp_rmb();
+		if (tbv_route_path_exclusive(&rail->path))
+			return true;
+	}
+	return false;
+}
+
 static bool tbv_route_peer_is_self_locked(const struct tbv_peer *peer)
 {
 	return peer->remote_host_known &&

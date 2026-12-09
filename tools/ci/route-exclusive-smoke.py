@@ -56,7 +56,8 @@ structs = '\n\n'.join(struct(route_h, n) for n in (
 route_body = funcs(route_c, (
     'tbv_route_link_lanes', 'tbv_route_rail_usable_locked',
     'tbv_route_path_exclusive', 'tbv_route_rail_live_locked',
-    'tbv_route_rail_heard_locked', 'tbv_route_peer_is_self_locked',
+    'tbv_route_rail_heard_locked', 'tbv_route_link_exclusive_locked',
+    'tbv_route_peer_is_self_locked',
     'tbv_route_peer_to_locked', 'tbv_route_link_bw_locked',
     'tbv_route_transit_heard_at_locked',
     'tbv_route_transit_heard_locked', 'tbv_route_entry_del',
@@ -89,7 +90,8 @@ peer_body = funcs(rail_c, ('tbv_rail_key_cmp',)) + '\n\n' + \
 # How a QP binds and which rails its frames take (ibdev.c).
 ibdev_body = funcs(ibdev_c, (
     'tbv_rail_get_data_ready_locked', 'tbv_rail_pending_data_frames',
-    'tbv_qp_rr_distance', 'tbv_rail_bindable_locked',
+    'tbv_qp_rr_distance', 'tbv_rail_routed_ok_locked',
+    'tbv_rail_bindable_locked', 'tbv_qp_rail_same_host',
     'tbv_select_peer_rail_locked', 'tbv_peer_is_self_locked',
     'tbv_peer_same_nhi', 'tbv_pick_peer_for_host_locked',
     'tbv_qp_routed_rebind_locked', 'tbv_collect_peer_data_paths_locked',
@@ -110,8 +112,34 @@ assert re.search(r'tbv_pick_peer_for_host_locked\(state, via, home,[^;]*NULL, tr
     'tbv_select_peer_rail_locked(chosen, *route_dst, counted)' in select_dest, \
     'ibdev.c: a routed QP must bind as routed'
 check_qps = func(ibdev_c, 'tbv_ibdev_check_routed_qps')
-assert re.search(r'if \(ok\)\s*res = tbv_qp_rebind_routed\(found\);', check_qps), \
+assert re.search(r'if \(ok\)\s*res = tbv_qp_rebind_routed\(found, &moved\[nmoved\]\);', check_qps), \
     'ibdev.c: tbv_ibdev_check_routed_qps() must rebind routed QPs'
+# Every QP that moves sends again before the one wait of its batch, and
+# the old bindings go only after an RCU grace period: the readers of
+# tqp->rail without the locks do so under RCU (the C below has no RCU).
+assert re.search(r'res == TBV_QP_REBIND_MOVED\) \{[^}]*?tbv_qp_schedule_timeout_now\(found\);'
+                 r'[^}]*?if \(\+\+nmoved == ARRAY_SIZE\(moved\)\) \{\s*'
+                 r'tbv_qp_rebound_release\(moved, nmoved\);', check_qps) and \
+    check_qps.rstrip().endswith('tbv_qp_rebound_release(moved, nmoved);\n\treturn waiting;\n}'), \
+    'ibdev.c: moved QPs must send again first, then share one wait'
+assert 'wait_event' not in func(ibdev_c, 'tbv_qp_rebind_routed'), \
+    'ibdev.c: tbv_qp_rebind_routed() must not wait'
+assert re.search(r'synchronize_rcu\(\);\s*for \(i = 0; i < count; i\+\+\) \{\s*'
+                 r'tbv_rail_release_binding\(moved\[i\]\.old',
+                 func(ibdev_c, 'tbv_qp_rebound_release')), \
+    'ibdev.c: old bindings of moved QPs go after an RCU grace period'
+assert re.search(r'synchronize_rcu\(\);\s*tbv_rail_release_binding\(rail, counted\);\s*\}$',
+                 func(ibdev_c, 'tbv_qp_release_foreign_rail')), \
+    'ibdev.c: a QP moved to ERR off a rail going away drops it after an RCU grace period'
+assert re.search(r'rcu_read_lock\(\);\s*own = READ_ONCE\(tqp->rail\);[^}]*rcu_read_unlock\(\);',
+                 func(ibdev_c, 'tbv_qp_rail_same_host')) and \
+    re.search(r'rcu_read_lock\(\);\s*rail = READ_ONCE\(ctx->tqp->rail\);\s*'
+              r'if \(rail && !refcount_inc_not_zero\(&rail->refcnt\)\)\s*rail = NULL;\s*'
+              r'rcu_read_unlock\(\);', func(ibdev_c, 'tbv_dmabuf_post_send')), \
+    'ibdev.c: tqp->rail is read without the locks only under RCU'
+# Nothing else reads a QP's rail through it without the locks.
+assert len(re.findall(r'tqp->rail->peer->remote_host_id', ibdev_c)) == 0, \
+    'ibdev.c: use tbv_qp_rail_same_host() without the locks'
 # A QP left waiting for a link is checked again each round (route.c).
 assert 'waiting |= res == TBV_QP_REBIND_WAIT;' in check_qps and \
     'return waiting;' in check_qps and \
@@ -1989,6 +2017,72 @@ static void qp_rebind_wait(void)
 	done();
 }
 
+/*
+ * A and B with two cables of two lanes each, and P behind A; nothing set
+ * exclusive yet. A sets cable 1 exclusive, and its flag has reached only
+ * lane 0 at B so far: A refuses routed frames on both lanes already. A QP
+ * routed through A and bound to lane 0 moves to cable 2, not to lane 1,
+ * and the frames of routed QPs keep off lane 1 too; a direct QP does not
+ * care. A lane that is not live does not count, whatever it heard last.
+ */
+static void qp_lane_flip(void)
+{
+	struct host A, B, P;
+	struct tbv_path *ab1, *ba1, *ab2, *ba2, *pa, *ap;
+	struct tbv_rail *lane1, *old;
+	struct tbv_peer *b1, *b2;
+	struct tbv_qp routed, on_lane1, direct;
+	struct tbv_path *path;
+	bool counted;
+
+	host_init(&A, 0xa0, 0x0a);
+	host_init(&B, 0xb0, 0x0b);
+	host_init(&P, 0xe0, 0x0e);
+	use(3, &A, &B, &P);
+	cable(&A, 0x67, 1, &B, 0x67, 3, &ab1, &ba1);
+	cable(&A, 0xc6, 2, &B, 0xc6, 2, &ab2, &ba2);
+	cable(&P, 0x63, 1, &A, 0xc7, 2, &pa, &ap);
+	rounds(8);
+	assert(reachable(&B, &P, &A));
+	b1 = ba1->rail->peer;
+	b2 = ba2->rail->peer;
+	lane1 = list_entry(b1->rails.prev, struct tbv_rail, node);
+	assert(lane1 != ba1->rail);
+	routed = (struct tbv_qp){ .owner = &B.st, .rail = ba1->rail,
+				  .route_dst = P.node };
+	on_lane1 = (struct tbv_qp){ .owner = &B.st, .rail = lane1,
+				    .route_dst = P.node };
+	direct = (struct tbv_qp){ .owner = &B.st, .rail = lane1 };
+
+	mutex_lock(&B.st.lock);
+	assert(!tbv_route_link_exclusive_locked(b1));
+	ba1->route_exclusive_remote = true;
+	assert(tbv_route_link_exclusive_locked(b1) &&
+	       tbv_route_rail_heard_locked(lane1));
+	assert(tbv_pick_peer_for_host_locked(&B.st, A.id, b1, NULL, false,
+					     NULL, true) == b2);
+	assert(!tbv_select_peer_rail_locked(b1, true, &counted));
+	assert(tbv_qp_routed_rebind_locked(&routed, b1, &old, &counted) ==
+	       TBV_QP_REBIND_MOVED);
+	assert(old == ba1->rail && routed.rail->peer == b2);
+	unbind(routed.rail, routed.rail_binding_counted);
+	path = tbv_select_native_data_path_for_qp_locked(&on_lane1);
+	assert(put_on(path, b2));
+	path = tbv_select_native_control_path_for_qp_locked(&on_lane1, NULL);
+	assert(put_on(path, b2));
+	path = tbv_select_native_data_path_for_qp_locked(&direct);
+	assert(path == &lane1->path && put_on(path, b1));
+	/* Lane 0 goes down: what it heard last no longer counts. */
+	ba1->rail->ready = false;
+	assert(!tbv_route_link_exclusive_locked(b1));
+	path = tbv_select_native_data_path_for_qp_locked(&on_lane1);
+	assert(path == &lane1->path && put_on(path, b1));
+	ba1->rail->ready = true;
+	ba1->route_exclusive_remote = false;
+	mutex_unlock(&B.st.lock);
+	done();
+}
+
 int main(void)
 {
 	/* ROUTE_EXCLUSIVE_ONLY=<name>: one scenario, as for mutant runs. */
@@ -2011,8 +2105,9 @@ int main(void)
 	RUN("local-drop", local_drop());
 	RUN("qp-paths", qp_paths());
 	RUN("qp-rebind-wait", qp_rebind_wait());
+	RUN("qp-lane-flip", qp_lane_flip());
 #undef RUN
-	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing, local delivery over an exclusive link, routed QP binding and control paths, routed QPs waiting for a link to move to)");
+	puts("route exclusive: PASS (advertisements sent and taken, line/mixed/four-host FIBs, QP recheck, relay refusal, link names, cleared routes return, the long way round, silent normal links, old-build neighbours, a flag change past a full RX queue, names by host and names that match nothing, local delivery over an exclusive link, routed QP binding and control paths, routed QPs waiting for a link to move to, a link turning exclusive one lane at a time)");
 	return 0;
 }
 '''

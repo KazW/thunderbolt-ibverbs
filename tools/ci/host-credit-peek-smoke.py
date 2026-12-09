@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Exercise actual host/GPU credit eligibility and receive reference ownership."""
-from smoke_support import ROOT, functions, run_c
-actual=functions((ROOT/'kernel/ibdev.c').read_text(), ('tbv_ibdev_dmabuf_peek',))
+from smoke_support import ROOT, declaration, functions, run_c
+ibdev=(ROOT/'kernel/ibdev.c').read_text()
+# Comments name it too: only the line that defines it.
+actual=declaration(ibdev, r"^static bool tbv_qp_rail_same_host\([^;{]*?^\{[\s\S]*?^\}") + "\n" + \
+    functions(ibdev, ('tbv_ibdev_dmabuf_peek',))
 shim = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -19,6 +22,9 @@ typedef uint64_t u64;typedef uint32_t u32;
 #define SZ_4K 4096ull
 #define ALIGN(x,a) (((x)+(a)-1)&~((a)-1))
 #define check_add_overflow(a,b,p) __builtin_add_overflow((a),(b),(p))
+#define READ_ONCE(x) (x)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
 #define mutex_lock(x) ((void)(x))
 #define mutex_unlock(x) ((void)(x))
 #define spin_lock_irqsave(x,f) ((void)(x),(f)=0)
