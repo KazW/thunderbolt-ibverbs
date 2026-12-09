@@ -5110,6 +5110,28 @@ static bool tbv_qp_resends_after_reset_locked(struct tbv_qp *tqp)
 }
 
 /*
+ * The status of a request whose frame a path reset or a rail removal lost
+ * (-ENETRESET), for a QP that does not send it again
+ * (tbv_qp_resends_after_reset_locked). A QP closing, reset or in ERR
+ * flushes it, and so does a UC QP. A running RC QP without an ACK
+ * timeout (it never set IB_QP_TIMEOUT, and qp_timeout_ms=0) has nothing
+ * that would send it again, and has lost a frame RC cannot go on without:
+ * the request fails as retries exhausted, as one whose frames never left
+ * does, and its error WC moves the QP to ERR (tbv_qp_sq_release). A
+ * flush error would tell the ULP the QP was in ERR already, and iSER, for
+ * one, starts no recovery for that.
+ */
+static int tbv_qp_reset_loss_status_locked(struct tbv_qp *tqp)
+{
+	lockdep_assert_held(&tqp->lock);
+
+	if (tqp->type != IB_QPT_RC || tqp->closing ||
+	    tqp->state == IB_QPS_RESET || tqp->state == IB_QPS_ERR)
+		return -ECANCELED;
+	return -ETIMEDOUT;
+}
+
+/*
  * Send @read's request again: it goes back among the pending READs
  * undispatched and timeout_work dispatches it on a ready rail, ahead of
  * the READs posted after it. Its requester timeout runs from now. The
@@ -5172,7 +5194,7 @@ static int tbv_read_tx_done_locked(struct tbv_qp *tqp,
 	if (status != -ENETRESET)
 		return status;
 	if (!tbv_qp_resends_after_reset_locked(tqp))
-		return -ECANCELED;
+		return tbv_qp_reset_loss_status_locked(tqp);
 	if (read->retries >= tbv_qp_send_max_retries(tqp))
 		return -ETIMEDOUT;
 	tbv_qp_resend_read_locked(tqp, read);
@@ -5226,8 +5248,9 @@ static void tbv_send_retire_frames(struct tbv_send_ctx *send, u32 frames,
 /*
  * A frame a path reset or a rail removal lost (-ENETRESET) retires as
  * sent: the send's ACK timer then retransmits it over the rails that are
- * ready, and the RC retry count bounds that. A send nothing would retransmit fails as
- * canceled.
+ * ready, and the RC retry count bounds that. A send nothing would
+ * retransmit fails (tbv_qp_reset_loss_status_locked()); an unreliable one
+ * as canceled.
  */
 static int tbv_send_tx_status(struct tbv_send_ctx *send, int status)
 {
@@ -5241,9 +5264,11 @@ static int tbv_send_tx_status(struct tbv_send_ctx *send, int status)
 		return -ECANCELED;
 	spin_lock_irqsave(&tqp->lock, flags);
 	resend = tbv_qp_resends_after_reset_locked(tqp);
+	if (!resend)
+		status = tbv_qp_reset_loss_status_locked(tqp);
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	if (!resend)
-		return -ECANCELED;
+		return status;
 	atomic64_inc(&tqp->owner->data_wr_reset_resend);
 	return 0;
 }
