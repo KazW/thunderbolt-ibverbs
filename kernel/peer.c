@@ -290,10 +290,16 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 	 * verbs lifecycle and removes any chance of post_send racing
 	 * tbv_path_destroy. User processes with the device open do not hold
 	 * this up: the device disassociates them (tbv_disassociate_ucontext).
+	 * While its NHI is present the device is kept instead, without a rail
+	 * (its port DOWN), and its QPs stay.
 	 */
 	tbv_dmabuf_disconnect(rail);
 	tbv_ibdev_rail_event(state, rail, false);
-	/* QPs of other devices routed to this rail hold refs too. */
+	/*
+	 * QPs of other devices routed to this rail hold refs too, and so do
+	 * those of its own device when it is kept: they move to another link
+	 * to their host, or wait unbound for one.
+	 */
 	tbv_ibdev_release_rail_qps(state, rail);
 	/* So does the multi-hop forwarding table. */
 	tbv_route_rail_down(state, rail);
