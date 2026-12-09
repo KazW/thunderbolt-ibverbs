@@ -5,10 +5,14 @@ from smoke_support import ROOT, functions, run_c
 
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 body = functions(ibdev, ('tbv_qp_reset_gen', 'tbv_wc_set_recv_wr',
-                         'tbv_qp_pop_recv', 'tbv_rx_fail_active_send',
-                         'tbv_qp_flush_recv_wqes', 'tbv_qp_flush_error'))
+                         'tbv_recv_wqe_set_wr', 'tbv_qp_pop_recv',
+                         'tbv_rx_fail_active_send', 'tbv_qp_flush_recv_wqes',
+                         'tbv_qp_flush_recv_half', 'tbv_qp_flush_error',
+                         'tbv_qp_recv_flush_work', 'tbv_qp_queue_recv_flush',
+                         'tbv_post_recv_impl'))
 shim = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,14 +24,24 @@ typedef uint64_t u64;
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
 #define spin_lock_irqsave(l,f) ((f) = 0, (void)(l))
 #define spin_unlock_irqrestore(l,f) ((void)(l), (void)(f))
+#define lockdep_assert_held(l) ((void)(l))
+/* Set while a caller may not sleep (a softirq completion handler). */
+static bool atomic_ctx;
 struct mutex { int held; };
 /* One thread: a lock already held would never be taken. */
-static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
+static void mutex_lock(struct mutex *m)
+{
+	assert(!atomic_ctx);
+	assert(!m->held);
+	m->held = 1;
+}
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
 typedef struct { int counter; } atomic_t;
 static void atomic_dec(atomic_t *v) { v->counter--; }
+static void atomic_inc(atomic_t *v) { v->counter++; }
 enum ib_qp_state { IB_QPS_RESET, IB_QPS_INIT, IB_QPS_RTR, IB_QPS_RTS,
 		   IB_QPS_ERR = 6 };
+enum ib_qp_type { IB_QPT_GSI = 1, IB_QPT_RC = 2 };
 enum ib_wc_status { IB_WC_SUCCESS, IB_WC_WR_FLUSH_ERR = 5 };
 enum ib_wc_opcode { IB_WC_SEND, IB_WC_RECV = 128 };
 struct ib_cqe { int unused; };
@@ -35,7 +49,21 @@ struct ib_qp;
 struct ib_wc { u64 wr_id; struct ib_cqe *wr_cqe; enum ib_wc_status status;
 	       enum ib_wc_opcode opcode; struct ib_qp *qp; int port_num; };
 struct ib_cq { int unused; };
-struct ib_qp { struct ib_cq *recv_cq; };
+struct ib_qp { struct ib_cq *recv_cq; void *uobject; };
+struct ib_sge { u64 addr; u32 length; u32 lkey; };
+struct ib_recv_wr { const struct ib_recv_wr *next; u64 wr_id;
+		    struct ib_cqe *wr_cqe; const struct ib_sge *sg_list;
+		    int num_sge; };
+struct work_struct { int pending; };
+struct workqueue_struct { int unused; };
+static struct workqueue_struct *system_wq;
+static bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+	if (w->pending)
+		return false;
+	w->pending = 1;
+	return true;
+}
 struct tbv_cq { struct ib_cq base; struct ib_wc wc[64]; int count; };
 static int tbv_cq_push(struct tbv_cq *cq, const struct ib_wc *wc)
 {
@@ -44,7 +72,8 @@ static int tbv_cq_push(struct tbv_cq *cq, const struct ib_wc *wc)
 	return 0;
 }
 struct tbv_path;
-struct tbv_state { atomic_t verbs_recv_wqes; };
+struct tbv_state { atomic_t verbs_recv_wqes;
+		   struct workqueue_struct *workqueue; };
 struct tbv_recv_wqe { u64 wr_id; struct ib_cqe *wr_cqe; u64 addr;
 		      u32 length; u32 lkey; bool kernel_cqe; };
 static void tbv_wc_set_recv_wr(struct ib_wc *wc,
@@ -57,9 +86,13 @@ struct tbv_qp {
 	struct mutex rx_lock;
 	struct mutex flush_mutex;
 	int credit_wait;
+	int refs;
+	struct work_struct recv_flush_work;
 	enum ib_qp_state state;
+	enum ib_qp_type type;
 	bool closing;
 	u32 reset_gen;
+	u32 recv_flush_gen;
 	struct tbv_recv_wqe *recvq;
 	u32 recvq_size;
 	u32 recv_head;
@@ -69,7 +102,33 @@ struct tbv_qp {
 	u32 recv_credits_advertised;
 	struct tbv_rx_message rx_msg;
 	int flushes_sq;
+	int advertised;
+	int reorder_drains;
 };
+static bool tbv_qp_get_live(struct tbv_qp *tqp)
+{
+	if (tqp->closing)
+		return false;
+	tqp->refs++;
+	return true;
+}
+static void tbv_qp_put(struct tbv_qp *tqp) { assert(tqp->refs-- > 1); }
+static int tbv_validate_recv_sge(struct tbv_qp *tqp, const struct ib_sge *s)
+{
+	return 0;
+}
+static void tbv_qp_advertise_recv_credits(struct tbv_qp *tqp)
+{
+	tqp->advertised++;
+}
+static void tbv_dmabuf_recv_posted(struct tbv_qp *tqp) { (void)tqp; }
+static void tbv_rx_drain_reorder_locked(struct tbv_state *state,
+					struct tbv_qp *tqp,
+					struct tbv_path *rx_path)
+{
+	assert(tqp->rx_lock.held);
+	tqp->reorder_drains++;
+}
 static void wake_up_all(int *wq) { (void)wq; }
 static void tbv_dmabuf_cancel_recv(struct tbv_qp *tqp) { (void)tqp; }
 static void tbv_qp_flush_sq(struct tbv_qp *tqp) { tqp->flushes_sq++; }
@@ -107,9 +166,11 @@ static void setup(void)
 {
 	rcq.count = 0;
 	state.verbs_recv_wqes.counter = 0;
+	/* A user QP: its WCs carry the wr_id (tbv_wc_set_recv_wr()). */
 	qp = (struct tbv_qp){ .base.recv_cq = &rcq.base, .owner = &state,
-			      .state = IB_QPS_RTS, .recvq = rq,
-			      .recvq_size = 8 };
+			      .base.uobject = &state,
+			      .state = IB_QPS_RTS, .type = IB_QPT_RC,
+			      .refs = 1, .recvq = rq, .recvq_size = 8 };
 	memset(rq, 0, sizeof(rq));
 }
 
@@ -196,12 +257,115 @@ static void test_states(void)
 	assert(!tbv_qp_pop_recv(&qp, &wqe));
 }
 
+/* ib_post_recv() of one WR, from a context that may not sleep. */
+static int post_recv_verbs(u64 wr_id, bool no_sleep)
+{
+	struct ib_recv_wr wr = { .wr_id = wr_id };
+	const struct ib_recv_wr *bad = NULL;
+	int ret;
+
+	atomic_ctx = no_sleep;
+	ret = tbv_post_recv_impl(&qp.base, &wr, &bad);
+	atomic_ctx = false;
+	assert(!ret == !bad);
+	return ret;
+}
+
+static void run_recv_flush_work(void)
+{
+	assert(qp.recv_flush_work.pending);
+	qp.recv_flush_work.pending = 0;
+	tbv_qp_recv_flush_work(&qp.recv_flush_work);
+}
+
+/*
+ * The QP went to ERR asynchronously (the ACK timer, the error work, another
+ * thread's modify_qp) and its own flush has not run yet; RX holds a message
+ * it started on the head WQE. ib_drain_rq() posts its marker from softirq:
+ * the post takes no sleeping lock and reports nothing itself, and the
+ * work then reports the active receive, the queue, and the marker last.
+ * The QP's own flush after it finds nothing left.
+ */
+static void test_post_in_err_order(void)
+{
+	static const u64 order[] = { 1, 2, 99 };
+
+	setup();
+	assert(!post_recv_verbs(1, false));
+	assert(!post_recv_verbs(2, false));
+	assert(qp.advertised == 2 && qp.reorder_drains == 2);
+	mutex_lock(&qp.rx_lock);
+	assert(tbv_qp_pop_recv(&qp, &qp.rx_msg.wqe));
+	qp.rx_msg.active = true;
+	mutex_unlock(&qp.rx_lock);
+	qp.state = IB_QPS_ERR;
+	assert(!post_recv_verbs(99, true));
+	assert(rcq.count == 0 && qp.recv_count == 2 && qp.refs == 2);
+	assert(qp.advertised == 2 && qp.reorder_drains == 2);
+	run_recv_flush_work();
+	assert_wcs(order, 3);
+	assert(qp.refs == 1 && !qp.flush_mutex.held && !qp.rx_lock.held);
+	tbv_qp_flush_error(&qp, tbv_qp_reset_gen(&qp));
+	assert(rcq.count == 3 && qp.flushes_sq == 1);
+}
+
+/*
+ * Posts while the work is queued share it and its reference; one queued
+ * while it runs (it already took its generation) runs it again.
+ */
+static void test_post_in_err_coalesce(void)
+{
+	static const u64 order[] = { 7, 8, 9 };
+
+	setup();
+	qp.state = IB_QPS_ERR;
+	assert(!post_recv_verbs(7, true));
+	assert(!post_recv_verbs(8, true));
+	assert(qp.refs == 2 && qp.recv_count == 2);
+	run_recv_flush_work();
+	assert(rcq.count == 2 && qp.refs == 1);
+	assert(!post_recv_verbs(9, true));
+	run_recv_flush_work();
+	assert_wcs(order, 3);
+	assert(qp.refs == 1 && !qp.recv_count);
+}
+
+/*
+ * A reset before the work runs: it reports nothing for the QP used
+ * again (tbv_qp_reset_finish() cancels it; one already running finds the
+ * new generation). RESET, closing and the GSI QP in ERR refuse a post.
+ */
+static void test_post_in_err_reset(void)
+{
+	setup();
+	qp.state = IB_QPS_ERR;
+	assert(!post_recv_verbs(4, true));
+	qp.reset_gen++;
+	run_recv_flush_work();
+	assert(rcq.count == 0 && qp.recv_count == 1 && qp.refs == 1);
+	setup();
+	qp.state = IB_QPS_RESET;
+	assert(post_recv_verbs(4, true) == -EINVAL);
+	setup();
+	qp.state = IB_QPS_ERR;
+	qp.closing = true;
+	assert(post_recv_verbs(4, true) == -EINVAL);
+	setup();
+	qp.state = IB_QPS_ERR;
+	qp.type = IB_QPT_GSI;
+	assert(post_recv_verbs(4, true) == -EINVAL);
+	assert(!qp.recv_count && !qp.recv_flush_work.pending && qp.refs == 1);
+}
+
 int main(void)
 {
 	test_pop_after_err();
 	test_marker_not_taken();
 	test_states();
-	puts("recv drain: PASS (no receive WQE is taken in ERR; the flush reports the active receive, then the queue, in order)");
+	test_post_in_err_order();
+	test_post_in_err_coalesce();
+	test_post_in_err_reset();
+	puts("recv drain: PASS (no receive WQE is taken in ERR; a post in ERR sleeps on nothing; the flush reports the active receive, then the queue, in order)");
 	return 0;
 }
 '''

@@ -12,7 +12,8 @@ body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_reset_gen',
                          'tbv_qp_pace_init_locked',
                          'tbv_qp_reset_locked', 'tbv_rx_reorder_free_msg',
                          'tbv_qp_flush_reorder', 'tbv_qp_flush_active_rx',
-                         'tbv_qp_flush_recv_wqes', 'tbv_qp_flush_error',
+                         'tbv_qp_flush_recv_wqes', 'tbv_qp_flush_recv_half',
+                         'tbv_qp_flush_error',
                          'tbv_qp_reset_finish'))
 shim = r'''
 #include <assert.h>
@@ -126,6 +127,7 @@ struct tbv_qp {
 	int credit_wait;
 	int refs;
 	struct work_struct error_work;
+	struct work_struct recv_flush_work;
 	struct ib_qp_attr attr;
 	enum ib_qp_state state;
 	bool closing;

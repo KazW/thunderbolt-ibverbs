@@ -416,6 +416,12 @@ struct tbv_qp {
 	bool held_releasing;
 	struct list_head pending_read_resps;
 	struct work_struct error_work;
+	/*
+	 * Flushes the receive queue of a QP a post_recv found in ERR, for
+	 * reset generation recv_flush_gen (tbv_qp_queue_recv_flush).
+	 */
+	struct work_struct recv_flush_work;
+	u32 recv_flush_gen;
 	struct delayed_work timeout_work;
 	struct ib_qp_init_attr init_attr;
 	struct ib_qp_attr attr;
@@ -742,6 +748,7 @@ static void tbv_rx_fail_active_write_locked(struct tbv_state *state,
 						struct tbv_path *rx_path,
 						enum ib_wc_status status);
 static void tbv_qp_flush_error(struct tbv_qp *tqp, u32 gen);
+static void tbv_qp_recv_flush_work(struct work_struct *work);
 static void tbv_qp_reset_finish(struct tbv_qp *tqp);
 static void tbv_qp_flush_sq(struct tbv_qp *tqp);
 static void tbv_rx_drop_reorder_msg_locked(struct tbv_state *state,
@@ -1185,6 +1192,35 @@ static void tbv_qp_queue_error_gen(struct tbv_qp *tqp, u32 gen)
 static void tbv_qp_queue_error(struct tbv_qp *tqp)
 {
 	tbv_qp_queue_error_gen(tqp, tbv_qp_reset_gen(tqp));
+}
+
+/*
+ * Queues recv_flush_work for receive WQEs posted to a QP in ERR in reset
+ * generation @gen; for one reset since, nothing. Does not sleep: post_recv
+ * may be called in softirq (nvme-rdma and iSER post receives from their
+ * completion handlers), and the flush sleeps on flush_mutex and rx_lock.
+ * The work acts for the newest generation it was queued for (a reset
+ * cancels one queued before it), and one queued while it runs runs again,
+ * so a WQE queued after the running one looked is flushed too.
+ */
+static void tbv_qp_queue_recv_flush(struct tbv_qp *tqp, u32 gen)
+{
+	struct workqueue_struct *wq;
+	unsigned long flags;
+	bool stale;
+
+	if (!tbv_qp_get_live(tqp))
+		return;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	stale = gen != tqp->reset_gen;
+	if (!stale)
+		tqp->recv_flush_gen = gen;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	wq = tqp->owner && tqp->owner->workqueue ? tqp->owner->workqueue :
+						   system_wq;
+	if (stale || !queue_work(wq, &tqp->recv_flush_work))
+		tbv_qp_put(tqp);
 }
 
 /*
@@ -4363,6 +4399,7 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	INIT_LIST_HEAD(&tqp->rx_reorder);
 	hash_init(tqp->rx_reorder_hash);
 	INIT_WORK(&tqp->error_work, tbv_qp_error_work);
+	INIT_WORK(&tqp->recv_flush_work, tbv_qp_recv_flush_work);
 	INIT_DELAYED_WORK(&tqp->timeout_work, tbv_qp_timeout_work);
 	tqp->state = IB_QPS_RESET;
 	tqp->type = init_attr->qp_type;
@@ -8206,8 +8243,9 @@ retry_wr:
 			goto err_bad;
 		}
 		/*
-		 * In ERR the WQE is queued and flushed below, behind the ones
-		 * posted before it, as IB has it (ib_drain_rq()).
+		 * In ERR the WQE is queued and flushed behind the ones posted
+		 * before it, as IB has it (ib_drain_rq()), by
+		 * recv_flush_work.
 		 */
 		if (tqp->state == IB_QPS_ERR) {
 			flush = true;
@@ -8240,13 +8278,18 @@ retry_wr:
 	return 0;
 
 flush:
-	/* Serialized with a flush to ERR still running, which keeps order. */
-	tbv_qp_flush_error(tqp, gen);
+	/*
+	 * The receive half of the ERR flush, in a work item: post_recv
+	 * must not sleep. It fails what RX holds before the queue, under
+	 * flush_mutex, so the WCs follow posting order whichever flush
+	 * runs first.
+	 */
+	tbv_qp_queue_recv_flush(tqp, gen);
 	return 0;
 
 err_bad:
 	if (flush && posted)
-		tbv_qp_flush_error(tqp, gen);
+		tbv_qp_queue_recv_flush(tqp, gen);
 	else if (posted)
 		tbv_qp_advertise_recv_credits(tqp);
 	if (bad_wr)
@@ -9160,6 +9203,31 @@ static void tbv_qp_flush_sq(struct tbv_qp *tqp)
 }
 
 /*
+ * The receive half of the flush of a QP in ERR, for reset generation
+ * @gen, under flush_mutex: first, under rx_lock, the receive RX was
+ * taking (a SEND's, or a WRITE with immediate's) and the messages it held
+ * out of order; then the receive queue. That is posting order: RX took
+ * its WQE off the head of the queue, and takes none in ERR
+ * (tbv_qp_pop_recv). Nothing for a QP reset since @gen.
+ */
+static void tbv_qp_flush_recv_half(struct tbv_qp *tqp, u32 gen)
+{
+	lockdep_assert_held(&tqp->flush_mutex);
+
+	mutex_lock(&tqp->rx_lock);
+	if (gen == tbv_qp_reset_gen(tqp)) {
+		tbv_rx_fail_active_send(tqp->owner, tqp, NULL,
+					IB_WC_WR_FLUSH_ERR);
+		tbv_rx_fail_active_write_locked(tqp->owner, tqp, NULL,
+						    IB_WC_WR_FLUSH_ERR);
+		tbv_qp_flush_reorder(tqp);
+	}
+	mutex_unlock(&tqp->rx_lock);
+
+	tbv_qp_flush_recv_wqes(tqp, gen);
+}
+
+/*
  * Flushes a QP moved to ERR in reset generation @gen. Under flush_mutex,
  * so a reset waits for it (tbv_qp_reset_finish); a flush whose QP was
  * reset since does nothing more, and none flushes what the QP received or
@@ -9173,37 +9241,53 @@ static void tbv_qp_flush_error(struct tbv_qp *tqp, u32 gen)
 	tbv_dmabuf_cancel_recv(tqp);
 	wake_up_all(&tqp->credit_wait);
 	tbv_qp_flush_sq(tqp);
-
-	mutex_lock(&tqp->rx_lock);
-	if (gen == tbv_qp_reset_gen(tqp)) {
-		tbv_rx_fail_active_send(tqp->owner, tqp, NULL,
-					IB_WC_WR_FLUSH_ERR);
-		tbv_rx_fail_active_write_locked(tqp->owner, tqp, NULL,
-						    IB_WC_WR_FLUSH_ERR);
-		tbv_qp_flush_reorder(tqp);
-	}
-	mutex_unlock(&tqp->rx_lock);
-
-	tbv_qp_flush_recv_wqes(tqp, gen);
+	tbv_qp_flush_recv_half(tqp, gen);
 out:
 	mutex_unlock(&tqp->flush_mutex);
 }
 
 /*
+ * Flushes receive WQEs posted in ERR (tbv_qp_queue_recv_flush): the
+ * receive half of the ERR flush, as tbv_qp_flush_error does it, so
+ * whichever of the two runs first reports in posting order. A DMA-BUF
+ * receive armed before ERR ends first there too.
+ */
+static void tbv_qp_recv_flush_work(struct work_struct *work)
+{
+	struct tbv_qp *tqp = container_of(work, struct tbv_qp,
+					  recv_flush_work);
+	unsigned long flags;
+	u32 gen;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	gen = tqp->recv_flush_gen;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	mutex_lock(&tqp->flush_mutex);
+	if (gen == tbv_qp_reset_gen(tqp)) {
+		tbv_dmabuf_cancel_recv(tqp);
+		tbv_qp_flush_recv_half(tqp, gen);
+	}
+	mutex_unlock(&tqp->flush_mutex);
+	tbv_qp_put(tqp);
+}
+
+/*
  * The rest of a move to RESET, after tbv_qp_reset_locked and outside
- * the lock. An error work queued before the reset is cancelled, and a
- * flush to ERR still running is waited for (flush_mutex): neither moves
- * or flushes the QP once it may be used again. A DMA-BUF receive armed
- * before the reset is canceled (its finish sees the new generation and
- * reports nothing). Then the send queue is emptied without WCs
- * (tbv_qp_sq_discard_locked), and RX drops, also without WCs, the
- * message it was taking, the out-of-order ones it held, the ACKs it
- * remembered for duplicates and those it sent them again (reack): none
- * belongs to the QP used again.
+ * the lock. An error work or receive flush work queued before the reset
+ * is cancelled, and a flush to ERR still running is waited for
+ * (flush_mutex): none moves or flushes the QP once it may be used again.
+ * A DMA-BUF receive armed before the reset is canceled (its finish sees
+ * the new generation and reports nothing). Then the send queue is
+ * emptied without WCs (tbv_qp_sq_discard_locked), and RX drops, also
+ * without WCs, the message it was taking, the out-of-order ones it held,
+ * the ACKs it remembered for duplicates and those it sent them again
+ * (reack): none belongs to the QP used again.
  */
 static void tbv_qp_reset_finish(struct tbv_qp *tqp)
 {
 	if (cancel_work_sync(&tqp->error_work))
+		tbv_qp_put(tqp);
+	if (cancel_work_sync(&tqp->recv_flush_work))
 		tbv_qp_put(tqp);
 	wake_up_all(&tqp->credit_wait);
 	mutex_lock(&tqp->flush_mutex);
