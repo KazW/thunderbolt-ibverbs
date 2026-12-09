@@ -8461,6 +8461,30 @@ static bool tbv_rx_answer_rnr(struct tbv_state *state, enum tbv_recv_pop pop)
 	return true;
 }
 
+/*
+ * Under rx_lock, before a SEND or WRITE fragment handler looks at what RX
+ * holds: whether the QP is in ERR or closing, and the frame is dropped
+ * unanswered, counted as the endpoint check counts one. A handler that
+ * passed that check before the QP went to ERR gets here after it. Once
+ * fragment 0 was dropped (tbv_rx_answer_rnr()), a later fragment of that
+ * message finds no active receive and a nonzero offset, and would answer
+ * with an ERROR ACK; a responder in ERR stays silent, as on IB.
+ */
+static bool tbv_rx_qp_error_locked(struct tbv_state *state,
+				   struct tbv_qp *tqp)
+{
+	unsigned long flags;
+	bool error;
+
+	lockdep_assert_held(&tqp->rx_lock);
+	spin_lock_irqsave(&tqp->lock, flags);
+	error = tqp->closing || tqp->state == IB_QPS_ERR;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (error)
+		atomic64_inc(&state->data_rx_qp_error);
+	return error;
+}
+
 static int tbv_send_control_frame_on_qp(struct tbv_qp *tqp,
 					struct tbv_path *rx_path,
 					const void *frame, u32 len)
@@ -10199,6 +10223,10 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 
 	if (!tbv_rx_lock_gen(tqp, rx_gen))
 		return;
+	if (tbv_rx_qp_error_locked(state, tqp)) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
 	if (tbv_rx_rnr_matches_locked(tqp, hdr->src_qp, psn)) {
 		if (!tbv_rx_rnr_is_first_retry_locked(tqp, hdr->src_qp, psn,
 						      hdr->remote_addr,
@@ -10557,6 +10585,10 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 
 	if (!tbv_rx_lock_gen(tqp, rx_gen))
 		return;
+	if (tbv_rx_qp_error_locked(state, tqp)) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
 	delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
@@ -10738,6 +10770,10 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 
 	if (!tbv_rx_lock_gen(tqp, rx_gen))
 		return;
+	if (tbv_rx_qp_error_locked(state, tqp)) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
 	if (tbv_rx_rnr_matches_locked(tqp, hdr->src_qp, psn)) {
 		if (!tbv_rx_rnr_is_first_retry_locked(tqp, hdr->src_qp, psn,
 						      hdr->remote_addr,

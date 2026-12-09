@@ -13,6 +13,7 @@ body = "\n".join([
                 r"^enum tbv_native_send_ack_status \{[\s\S]*?^\};"),
     declaration(ibdev, r"^enum tbv_recv_pop \{[\s\S]*?^\};"),
     functions(ibdev, ('tbv_qp_pop_recv', 'tbv_rx_answer_rnr',
+                      'tbv_rx_qp_error_locked',
                       'tbv_rx_deliver_reorder_msg_locked',
                       'tbv_rx_deliver_reorder_write_locked',
                       'tbv_rx_deliver_block_write_locked')),
@@ -36,6 +37,21 @@ assert re.search(r"if \(pop == TBV_RECV_EMPTY\)\n\t+ret = TBV_DMABUF_RNR;",
                  ibdev)
 # The GSI QP drops the MAD whatever the reason.
 assert "tbv_qp_pop_recv(tqp, &wqe) != TBV_RECV_POPPED" in ibdev
+# The SEND and WRITE fragment handlers drop a frame for a QP in ERR or
+# closing as soon as they hold rx_lock, before anything there can answer
+# it: a later fragment of a message whose fragment 0 was dropped in ERR
+# would otherwise find no active receive and send an ERROR ACK ("idle
+# nonzero offset", or a WRITE_IMM at a nonzero offset).
+for handler in ('tbv_rx_handle_send_fragment',
+                'tbv_rx_handle_block_write_fragment',
+                'tbv_rx_handle_rdma_write_fragment'):
+    fn = functions(ibdev, (handler,))
+    assert fn.count("tbv_rx_lock_gen(") == 1, handler
+    assert ("\tif (!tbv_rx_lock_gen(tqp, rx_gen))\n\t\treturn;\n"
+            "\tif (tbv_rx_qp_error_locked(state, tqp)) {\n"
+            "\t\tmutex_unlock(&tqp->rx_lock);\n\t\treturn;\n\t}\n") in fn, \
+        handler
+assert ibdev.count("tbv_rx_qp_error_locked(state, tqp)") == 3
 
 shim = r'''
 #include <assert.h>
@@ -244,13 +260,35 @@ static void check_deliver(deliver_fn deliver)
 	assert(qp.rx_expected_psn == 8);
 }
 
+/*
+ * Under rx_lock: a QP in ERR or closing drops the frame, counted as a
+ * frame for a QP in ERR; one running takes it, counting nothing.
+ */
+static void test_qp_error_locked(void)
+{
+	setup(IB_QPS_RTS, 0);
+	assert(!tbv_rx_qp_error_locked(&state, &qp));
+	assert(!state.data_rx_qp_error.counter);
+	setup(IB_QPS_RTR, 0);
+	assert(!tbv_rx_qp_error_locked(&state, &qp));
+	setup(IB_QPS_ERR, 1);
+	assert(tbv_rx_qp_error_locked(&state, &qp));
+	assert(state.data_rx_qp_error.counter == 1 && qp.recv_count == 1);
+	setup(IB_QPS_RTS, 1);
+	qp.closing = true;
+	assert(tbv_rx_qp_error_locked(&state, &qp));
+	assert(state.data_rx_qp_error.counter == 1);
+	assert(!acks[0] && !acks[1] && !acks[2]);
+}
+
 int main(void)
 {
 	test_pop();
+	test_qp_error_locked();
 	check_deliver(tbv_rx_deliver_reorder_msg_locked);
 	check_deliver(tbv_rx_deliver_reorder_write_locked);
 	check_deliver(tbv_rx_deliver_block_write_locked);
-	puts("recv err drop: PASS (no receive WQE: RNR for an empty queue; a QP in ERR or closing drops the frame unanswered)");
+	puts("recv err drop: PASS (no receive WQE: RNR for an empty queue; a QP in ERR or closing drops the frame unanswered, a later fragment too)");
 	return 0;
 }
 '''
