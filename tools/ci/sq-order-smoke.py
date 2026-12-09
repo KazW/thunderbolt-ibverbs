@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Run the production send queue completion order against finish orders."""
+import re
+
 from smoke_support import ROOT, functions, run_c
 
 ibdev = (ROOT / 'kernel/ibdev.c').read_text()
+# Every send WR the posts number takes its signaled bit from
+# tbv_qp_send_wr_signaled(), which honours the QP's sq_sig_type: the
+# posts are too large to run here.
+signaled = re.findall(r"ctx->signaled = ([^;]*);", ibdev)
+assert signaled == ['tbv_qp_send_wr_signaled(tqp, wr)'] * 2, signaled
+assert ibdev.count("IB_SEND_SIGNALED)") == 1
+assert ibdev.count("sq_sig_type == IB_SIGNAL_ALL_WR") == 1
 body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_release_sendq_counted_locked',
                          'tbv_sq_entry_put', 'tbv_sq_entry_counted',
                          'tbv_qp_takes_posts_locked',
@@ -11,7 +20,8 @@ body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_release_sendq_counted_locked',
                          'tbv_qp_sq_finish', 'tbv_qp_sq_cancel_locked',
                          'tbv_qp_sq_discard_locked', 'tbv_qp_can_unpost_locked',
                          'tbv_pace_uncharge_locked',
-                         'tbv_qp_unpost_read', 'tbv_qp_flush_reads'))
+                         'tbv_qp_unpost_read', 'tbv_qp_flush_reads',
+                         'tbv_qp_send_wr_signaled'))
 shim = r'''
 #include <assert.h>
 #include <errno.h>
@@ -57,6 +67,11 @@ struct ib_wc { u64 wr_id; enum ib_wc_status status; enum ib_wc_opcode opcode;
 	       u32 byte_len; };
 struct ib_cq { int unused; };
 struct ib_qp { struct ib_cq *send_cq; };
+enum ib_sig_type { IB_SIGNAL_ALL_WR, IB_SIGNAL_REQ_WR };
+enum ib_send_flags { IB_SEND_FENCE = 1, IB_SEND_SIGNALED = 2,
+		     IB_SEND_SOLICITED = 4 };
+struct ib_qp_init_attr { enum ib_sig_type sq_sig_type; };
+struct ib_send_wr { u64 wr_id; unsigned int send_flags; };
 struct tbv_cq { struct ib_cq base; struct ib_wc wc[64]; int count; };
 struct tbv_sq_entry {
 	struct list_head node;
@@ -68,6 +83,7 @@ struct tbv_sq_entry {
 };
 struct tbv_qp {
 	struct ib_qp base;
+	struct ib_qp_init_attr init_attr;
 	int lock;
 	enum ib_qp_state state;
 	u32 sendq_count;
@@ -450,8 +466,49 @@ static void test_slot_free_when_polled(void)
 	}
 }
 
+/*
+ * A QP created with sq_sig_type IB_SIGNAL_ALL_WR reports a WC for every
+ * send WR, IB_SEND_SIGNALED or not (ucmatose's server waited forever in
+ * "completing sends"); an IB_SIGNAL_REQ_WR QP only for those that ask,
+ * and for a failure. Posted as tbv_post_*() set ctx->signaled.
+ */
+static void test_sig_all(void)
+{
+	static const unsigned int flags[] = { 0, IB_SEND_SIGNALED,
+					      IB_SEND_FENCE, 0 };
+	static const enum ib_wc_status ok[4];
+	static const u64 all[] = { 0, 1, 2, 3 };
+	static const u64 req[] = { 1, 3 };
+
+	for (int sig = IB_SIGNAL_ALL_WR; sig <= IB_SIGNAL_REQ_WR; sig++) {
+		reset();
+		qp.init_attr.sq_sig_type = sig;
+		for (int i = 0; i < 4; i++)
+			add(&sends[i].sqe, false);
+		for (int i = 3; i >= 0; i--) {
+			struct ib_send_wr wr = { .wr_id = i,
+						 .send_flags = flags[i] };
+
+			finish(&sends[i].sqe, i, i == 3 && sig ==
+			       IB_SIGNAL_REQ_WR ? IB_WC_RETRY_EXC_ERR :
+			       IB_WC_SUCCESS,
+			       tbv_qp_send_wr_signaled(&qp, &wr));
+		}
+		if (sig == IB_SIGNAL_ALL_WR) {
+			expect(all, ok, 4);
+		} else {
+			assert(cq.count == 2 && cq.wc[0].wr_id == req[0] &&
+			       cq.wc[1].wr_id == req[1] &&
+			       cq.wc[0].status == IB_WC_SUCCESS &&
+			       cq.wc[1].status == IB_WC_RETRY_EXC_ERR);
+		}
+		assert(list_empty(&qp.sq_order) && !qp.sendq_count);
+	}
+}
+
 int main(void)
 {
+	test_sig_all();
 	test_pipe_order();
 	test_slot_held_until_report();
 	test_unsignaled_gates();

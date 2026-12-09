@@ -415,7 +415,7 @@ static void test_reset_finish_requeue(void)
 	tbv_qp_flush_error(&qp, tbv_qp_reset_gen(&qp));
 	assert(!post_recv_verbs(99, true));
 	assert(qp.refs == 2);
-	tbv_qp_reset_finish(&qp);
+	tbv_qp_reset_finish(&qp, tbv_qp_reset_gen(&qp));
 	assert(qp.refs == 2 && !qp.flush_mutex.held && !qp.rx_lock.held);
 	run_recv_flush_work();
 	assert_wcs(marker, 1);
@@ -426,7 +426,7 @@ static void test_reset_finish_requeue(void)
 	qp.state = IB_QPS_ERR;
 	assert(!post_recv_verbs(1, true));
 	reset_locked();
-	tbv_qp_reset_finish(&qp);
+	tbv_qp_reset_finish(&qp, tbv_qp_reset_gen(&qp));
 	assert(!qp.recv_flush_work.pending && qp.refs == 1 && !rcq.count);
 
 	/*
@@ -440,14 +440,14 @@ static void test_reset_finish_requeue(void)
 	qp.state = IB_QPS_RTS;
 	tbv_qp_queue_error_gen(&qp, tbv_qp_reset_gen(&qp));
 	assert(qp.error_gen == qp.reset_gen && qp.refs == 2);
-	tbv_qp_reset_finish(&qp);
+	tbv_qp_reset_finish(&qp, tbv_qp_reset_gen(&qp));
 	assert(qp.error_work.pending && qp.refs == 2);
 
 	/* The old generation's alone: canceled, its reference dropped. */
 	setup();
 	tbv_qp_queue_error_gen(&qp, tbv_qp_reset_gen(&qp));
 	reset_locked();
-	tbv_qp_reset_finish(&qp);
+	tbv_qp_reset_finish(&qp, tbv_qp_reset_gen(&qp));
 	assert(!qp.error_work.pending && qp.refs == 1);
 }
 

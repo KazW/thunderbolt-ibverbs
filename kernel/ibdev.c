@@ -753,7 +753,7 @@ static void tbv_rx_fail_active_write_locked(struct tbv_state *state,
 						enum ib_wc_status status);
 static void tbv_qp_flush_error(struct tbv_qp *tqp, u32 gen);
 static void tbv_qp_recv_flush_work(struct work_struct *work);
-static void tbv_qp_reset_finish(struct tbv_qp *tqp);
+static void tbv_qp_reset_finish(struct tbv_qp *tqp, u32 reset_gen);
 static void tbv_qp_flush_sq(struct tbv_qp *tqp);
 static void tbv_rx_drop_reorder_msg_locked(struct tbv_state *state,
 					   struct tbv_qp *tqp,
@@ -988,12 +988,20 @@ static unsigned long tbv_verbs_ack_timeout_jiffies(u8 timeout)
 	return delay ? delay : 1;
 }
 
+/*
+ * The QP's ACK timeout, 0 for none: an RC QP's IB_QP_TIMEOUT, else
+ * qp_timeout_ms. An IB_QP_TIMEOUT of 0 is an infinite timeout on IB, not
+ * 4.096 us (which rounds up to one jiffy): it sets no ACK timeout, and the
+ * QP falls back to qp_timeout_ms as one that never set it does; with
+ * qp_timeout_ms=0 too it has none, see tbv_qp_reset_loss_status_locked.
+ */
 static unsigned long
 tbv_qp_tx_timeout_jiffies_locked(const struct tbv_qp *tqp)
 {
 	lockdep_assert_held(&tqp->lock);
 
-	if (tqp->type == IB_QPT_RC && tqp->ack_timeout_set)
+	if (tqp->type == IB_QPT_RC && tqp->ack_timeout_set &&
+	    tqp->attr.timeout)
 		return tbv_verbs_ack_timeout_jiffies(tqp->attr.timeout);
 
 	return tbv_qp_fallback_timeout_jiffies();
@@ -5058,7 +5066,7 @@ out_unlock:
 	if (flush_error)
 		tbv_qp_flush_error(tqp, gen);
 	if (reset)
-		tbv_qp_reset_finish(tqp);
+		tbv_qp_reset_finish(tqp, gen);
 	if (attr_mask & (IB_QP_STATE | IB_QP_DEST_QPN))
 		tbv_qp_advertise_recv_credits(tqp);
 	return 0;
@@ -7789,6 +7797,20 @@ err_read:
 	return initial_ret;
 }
 
+/*
+ * Whether a send queue WR on @tqp is signaled: its WC goes to the CQ on
+ * success too. A QP created with sq_sig_type IB_SIGNAL_ALL_WR reports
+ * every send WR, IB_SEND_SIGNALED or not (ucmatose waits for each one);
+ * an IB_SIGNAL_REQ_WR QP only those that ask. A failed WR is reported
+ * either way, by tbv_qp_sq_release.
+ */
+static bool tbv_qp_send_wr_signaled(const struct tbv_qp *tqp,
+				    const struct ib_send_wr *wr)
+{
+	return tqp->init_attr.sq_sig_type == IB_SIGNAL_ALL_WR ||
+	       (wr->send_flags & IB_SEND_SIGNALED);
+}
+
 static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	struct tbv_read_segment segs[TBV_IBDEV_MAX_SGE];
@@ -7833,7 +7855,7 @@ static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	ctx->wr_id = wr->wr_id;
 	ctx->remote_addr = rwr->remote_addr;
 	ctx->rkey = rwr->rkey;
-	ctx->signaled = !!(wr->send_flags & IB_SEND_SIGNALED);
+	ctx->signaled = tbv_qp_send_wr_signaled(tqp, wr);
 	ctx->total_len = total_len;
 	ctx->nfrags = tbv_msg_nfrags(total_len);
 	ctx->nsegs = nsegs;
@@ -8265,7 +8287,7 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	refcount_set(&ctx->refs, 1);
 	spin_lock_init(&ctx->lock);
 	ctx->wr_id = wr->wr_id;
-	ctx->signaled = !!(wr->send_flags & IB_SEND_SIGNALED);
+	ctx->signaled = tbv_qp_send_wr_signaled(tqp, wr);
 	ctx->wc_opcode = is_write ? IB_WC_RDMA_WRITE : IB_WC_SEND;
 	INIT_LIST_HEAD(&ctx->node);
 	INIT_LIST_HEAD(&ctx->retry_node);
@@ -8665,6 +8687,30 @@ static bool tbv_rx_answer_rnr(struct tbv_state *state, enum tbv_recv_pop pop)
 	}
 	atomic64_inc(&state->data_rx_rnr);
 	return true;
+}
+
+/*
+ * Under rx_lock, before a SEND or WRITE fragment handler looks at what RX
+ * holds: whether the QP is in ERR or closing, and the frame is dropped
+ * unanswered, counted as the endpoint check counts one. A handler that
+ * passed that check before the QP went to ERR gets here after it. Once
+ * fragment 0 was dropped (tbv_rx_answer_rnr()), a later fragment of that
+ * message finds no active receive and a nonzero offset, and would answer
+ * with an ERROR ACK; a responder in ERR stays silent, as on IB.
+ */
+static bool tbv_rx_qp_error_locked(struct tbv_state *state,
+				   struct tbv_qp *tqp)
+{
+	unsigned long flags;
+	bool error;
+
+	lockdep_assert_held(&tqp->rx_lock);
+	spin_lock_irqsave(&tqp->lock, flags);
+	error = tqp->closing || tqp->state == IB_QPS_ERR;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	if (error)
+		atomic64_inc(&state->data_rx_qp_error);
+	return error;
 }
 
 static int tbv_send_control_frame_on_qp(struct tbv_qp *tqp,
@@ -9598,8 +9644,13 @@ static void tbv_qp_recv_flush_work(struct work_struct *work)
  * without WCs, the message it was taking, the out-of-order ones it held,
  * the ACKs it remembered for duplicates and those it sent them again
  * (reack): none belongs to the QP used again.
+ * @reset_gen is the generation this reset started. A newer reset (another
+ * modify_qp at once, a caller's error) runs all of this itself, after it
+ * started its generation, and the QP may be in use again in it by now:
+ * the flushes and the wipe are left to that reset then, and checked again
+ * under rx_lock, as a reset can start while they run.
  */
-static void tbv_qp_reset_finish(struct tbv_qp *tqp)
+static void tbv_qp_reset_finish(struct tbv_qp *tqp, u32 reset_gen)
 {
 	bool error_canceled = cancel_work_sync(&tqp->error_work);
 	bool flush_canceled = cancel_work_sync(&tqp->recv_flush_work);
@@ -9610,17 +9661,21 @@ static void tbv_qp_reset_finish(struct tbv_qp *tqp)
 
 	wake_up_all(&tqp->credit_wait);
 	mutex_lock(&tqp->flush_mutex);
-	/* A DMA-BUF receive armed before the reset ends first (no WC). */
-	tbv_dmabuf_cancel_recv(tqp);
-	tbv_qp_flush_sq(tqp);
+	if (reset_gen == tbv_qp_reset_gen(tqp)) {
+		/* A DMA-BUF receive armed before the reset ends (no WC). */
+		tbv_dmabuf_cancel_recv(tqp);
+		tbv_qp_flush_sq(tqp);
 
-	mutex_lock(&tqp->rx_lock);
-	tbv_qp_flush_active_rx(tqp);
-	tbv_qp_flush_reorder(tqp);
-	memset(tqp->ack_history, 0, sizeof(tqp->ack_history));
-	memset(tqp->reack, 0, sizeof(tqp->reack));
-	tqp->rx_rnr_active = false;
-	mutex_unlock(&tqp->rx_lock);
+		mutex_lock(&tqp->rx_lock);
+		if (reset_gen == tbv_qp_reset_gen(tqp)) {
+			tbv_qp_flush_active_rx(tqp);
+			tbv_qp_flush_reorder(tqp);
+			memset(tqp->ack_history, 0, sizeof(tqp->ack_history));
+			memset(tqp->reack, 0, sizeof(tqp->reack));
+			tqp->rx_rnr_active = false;
+		}
+		mutex_unlock(&tqp->rx_lock);
+	}
 	mutex_unlock(&tqp->flush_mutex);
 
 	/*
@@ -10405,6 +10460,10 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 
 	if (!tbv_rx_lock_gen(tqp, rx_gen))
 		return;
+	if (tbv_rx_qp_error_locked(state, tqp)) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
 	if (tbv_rx_rnr_matches_locked(tqp, hdr->src_qp, psn)) {
 		if (!tbv_rx_rnr_is_first_retry_locked(tqp, hdr->src_qp, psn,
 						      hdr->remote_addr,
@@ -10763,6 +10822,10 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 
 	if (!tbv_rx_lock_gen(tqp, rx_gen))
 		return;
+	if (tbv_rx_qp_error_locked(state, tqp)) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
 	delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
 	if (delta < 0) {
 		tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
@@ -10944,6 +11007,10 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 
 	if (!tbv_rx_lock_gen(tqp, rx_gen))
 		return;
+	if (tbv_rx_qp_error_locked(state, tqp)) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
 	if (tbv_rx_rnr_matches_locked(tqp, hdr->src_qp, psn)) {
 		if (!tbv_rx_rnr_is_first_retry_locked(tqp, hdr->src_qp, psn,
 						      hdr->remote_addr,
