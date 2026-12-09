@@ -44,8 +44,10 @@ body = functions(ibdev, (
     'tbv_qp_kick_held_sends_locked',
     'tbv_qp_release_held_sends',
     'tbv_qp_requeue_busy_read',
+    'tbv_read_requeue_decide',
     'tbv_qp_dispatch_pending_reads',
     'tbv_qp_can_unpost_locked',
+    'tbv_unpost_send_decide',
     'tbv_qp_unpost_send',
     'tbv_qp_unqueue_read',
     'tbv_qp_drain_ready_sends_locked',
@@ -375,6 +377,9 @@ static bool tbv_dev_force_tx_busy(void) {{ return false; }}
 static u8 tbv_qp_send_max_retries(const struct tbv_qp *q) {{ (void)q; return 7; }}
 static bool tbv_qp_resends_after_reset_locked(const struct tbv_qp *q)
 {{ return !q->no_resend; }}
+/* No QP here waits unbound for a link: device-keep-smoke runs that. */
+static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *q)
+{{ (void)q; return false; }}
 /* An RC QP: flushed in ERR or closing, failed as retries exhausted otherwise. */
 static int tbv_qp_reset_loss_status_locked(const struct tbv_qp *q)
 {{ return q->state == IB_QPS_ERR || q->closing ? -ECANCELED : -ETIMEDOUT; }}
@@ -653,7 +658,7 @@ static void test_rnr_unpost_flush_reset(void)
 	tbv_pace_charge_locked(&q.pace_inflight, &s2.pace_charged, s2.nfrags,
 			       &s2.sent_ns);
 	assert(q.pace_inflight == 6);
-	assert(tbv_qp_unpost_send(&q, &s2) == 0); /* TBV_UNPOST_DONE */
+	assert(tbv_qp_unpost_send(&q, &s2, false) == 0); /* TBV_UNPOST_DONE */
 	assert(q.pace_inflight == 4 && !s2.pace_charged);
 
 	/* Add a dispatched read and a read_resp, then reset + flush. */

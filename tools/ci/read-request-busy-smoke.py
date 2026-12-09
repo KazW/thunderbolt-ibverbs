@@ -16,6 +16,7 @@ body = functions(ibdev, ('tbv_psn_delta', 'tbv_qp_read_limit',
                          'tbv_qp_kick_held_sends_locked',
                          'tbv_qp_release_held_sends',
                          'tbv_qp_requeue_busy_read',
+                         'tbv_read_requeue_decide',
                          'tbv_qp_dispatch_pending_reads'))
 shim = r'''
 #include <assert.h>
@@ -109,6 +110,15 @@ struct tbv_send_ctx {
 };
 static unsigned long tbv_qp_tx_timeout_jiffies_locked(struct tbv_qp *q)
 { return q->tx_timeout; }
+/* Mirrors tbv_qp_resends_after_reset_locked. */
+static bool tbv_qp_resends_after_reset_locked(struct tbv_qp *q)
+{
+	return !q->closing && q->state != IB_QPS_RESET &&
+	       q->state != IB_QPS_ERR && tbv_qp_tx_timeout_jiffies_locked(q);
+}
+/* No QP here waits unbound for a link: device-keep-smoke runs that. */
+static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *q)
+{ (void)q; return false; }
 /* retry_cnt 7: ACK timeout x 8. */
 static unsigned long tbv_qp_rx_timeout_jiffies_locked(struct tbv_qp *q,
 						      unsigned long t)
