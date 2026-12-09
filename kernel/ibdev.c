@@ -7569,6 +7569,20 @@ err_read:
 	return initial_ret;
 }
 
+/*
+ * Whether a send queue WR on @tqp is signaled: its WC goes to the CQ on
+ * success too. A QP created with sq_sig_type IB_SIGNAL_ALL_WR reports
+ * every send WR, IB_SEND_SIGNALED or not (ucmatose waits for each one);
+ * an IB_SIGNAL_REQ_WR QP only those that ask. A failed WR is reported
+ * either way, by tbv_qp_sq_release.
+ */
+static bool tbv_qp_send_wr_signaled(const struct tbv_qp *tqp,
+				    const struct ib_send_wr *wr)
+{
+	return tqp->init_attr.sq_sig_type == IB_SIGNAL_ALL_WR ||
+	       (wr->send_flags & IB_SEND_SIGNALED);
+}
+
 static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	struct tbv_read_segment segs[TBV_IBDEV_MAX_SGE];
@@ -7613,7 +7627,7 @@ static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	ctx->wr_id = wr->wr_id;
 	ctx->remote_addr = rwr->remote_addr;
 	ctx->rkey = rwr->rkey;
-	ctx->signaled = !!(wr->send_flags & IB_SEND_SIGNALED);
+	ctx->signaled = tbv_qp_send_wr_signaled(tqp, wr);
 	ctx->total_len = total_len;
 	ctx->nfrags = tbv_msg_nfrags(total_len);
 	ctx->nsegs = nsegs;
@@ -8045,7 +8059,7 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	refcount_set(&ctx->refs, 1);
 	spin_lock_init(&ctx->lock);
 	ctx->wr_id = wr->wr_id;
-	ctx->signaled = !!(wr->send_flags & IB_SEND_SIGNALED);
+	ctx->signaled = tbv_qp_send_wr_signaled(tqp, wr);
 	ctx->wc_opcode = is_write ? IB_WC_RDMA_WRITE : IB_WC_SEND;
 	INIT_LIST_HEAD(&ctx->node);
 	INIT_LIST_HEAD(&ctx->retry_node);
