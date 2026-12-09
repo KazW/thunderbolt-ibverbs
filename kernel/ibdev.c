@@ -984,12 +984,20 @@ static unsigned long tbv_verbs_ack_timeout_jiffies(u8 timeout)
 	return delay ? delay : 1;
 }
 
+/*
+ * The QP's ACK timeout, 0 for none: an RC QP's IB_QP_TIMEOUT, else
+ * qp_timeout_ms. An IB_QP_TIMEOUT of 0 is an infinite timeout on IB, not
+ * 4.096 us (which rounds up to one jiffy): it sets no ACK timeout, and the
+ * QP falls back to qp_timeout_ms as one that never set it does; with
+ * qp_timeout_ms=0 too it has none, see tbv_qp_reset_loss_status_locked.
+ */
 static unsigned long
 tbv_qp_tx_timeout_jiffies_locked(const struct tbv_qp *tqp)
 {
 	lockdep_assert_held(&tqp->lock);
 
-	if (tqp->type == IB_QPT_RC && tqp->ack_timeout_set)
+	if (tqp->type == IB_QPT_RC && tqp->ack_timeout_set &&
+	    tqp->attr.timeout)
 		return tbv_verbs_ack_timeout_jiffies(tqp->attr.timeout);
 
 	return tbv_qp_fallback_timeout_jiffies();
