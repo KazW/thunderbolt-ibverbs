@@ -683,6 +683,13 @@ struct tbv_state {
 	struct list_head ibdevs;
 	/* Binds QPs waiting without a rail to a link that came up (ibdev.c). */
 	struct work_struct ibdev_unpark_work;
+	/*
+	 * PCI bus notifier: an NHI's driver unbind unregisters the ib_devices
+	 * of that NHI kept without a link (ibdev.c). From tbv_ibdev_start()
+	 * to tbv_ibdev_stop().
+	 */
+	struct notifier_block ibdev_nhi_nb;
+	bool ibdev_nhi_nb_registered;
 	/* Rail removals handed to teardown_work, still waiting for refs. */
 	atomic_t deferred_rail_teardowns;
 };

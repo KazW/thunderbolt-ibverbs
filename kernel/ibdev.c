@@ -16,6 +16,7 @@
 #include <linux/mmzone.h>
 #include <linux/netdevice.h>
 #include <linux/overflow.h>
+#include <linux/pci.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
@@ -99,6 +100,11 @@ module_param(dmabuf_host_credits, bool, 0444);
 MODULE_PARM_DESC(dmabuf_host_credits,
                  "Pre-arm SEND credits for eligible aligned host MRs (default: 1)");
 #endif
+
+static bool device_keep = true;
+module_param(device_keep, bool, 0644);
+MODULE_PARM_DESC(device_keep,
+		 "Keep an NHI's ib_device registered while the NHI is present when its link goes away; its QPs move to another link to their host (default: 1)");
 
 const char *tbv_ibdev_roce_netdev_name(void)
 {
@@ -551,6 +557,14 @@ struct tbv_ibdev {
 	bool xdomain;
 	/* Being unregistered; under rail_register_lock and state->lock. */
 	bool dying;
+	/*
+	 * The NHI is a PCI device whose driver unbind state->ibdev_nhi_nb
+	 * watches (fixed), and that unbind has begun (rail_register_lock):
+	 * the device is kept without a link only while the first holds and
+	 * the second does not (tbv_ibdev_keeps_locked()).
+	 */
+	bool nhi_watched;
+	bool nhi_gone;
 	char name[IB_DEVICE_NAME_MAX];
 };
 
@@ -12995,6 +13009,8 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 	dev->base.dev.parent = dma_device;
 	/* Valid while registered: the ib_device holds its parent. */
 	dev->nhi = dma_device;
+	dev->nhi_watched = state->ibdev_nhi_nb_registered &&
+			   dma_device && dma_device->bus == &pci_bus_type;
 	ret = tbv_ibdev_attach_netdev(dev);
 	if (ret) {
 		if (ret == -EPROBE_DEFER)
@@ -13119,6 +13135,156 @@ static void tbv_ibdev_unregister(struct tbv_ibdev *dev)
 	ib_dealloc_device(&dev->base);
 }
 
+/*
+ * Whether @dev stays registered when its rail goes away. An ib_device
+ * belongs to its NHI, not to one link: it is kept while the NHI is
+ * present, and unregistered when the NHI's driver unbinds
+ * (tbv_ibdev_nhi_unbinding()) or the module stops. Not for a software
+ * loopback rail, nor for an NHI whose unbind is not watched.
+ */
+static bool tbv_ibdev_keeps_locked(struct tbv_state *state,
+				   const struct tbv_ibdev *dev)
+{
+	lockdep_assert_held(&state->rail_register_lock);
+
+	return READ_ONCE(device_keep) && state->register_enabled &&
+	       dev->xdomain && dev->nhi_watched && !dev->nhi_gone &&
+	       !dev->dying;
+}
+
+/*
+ * A device kept without a link for a rail of NHI @nhi and lane @lane that
+ * came up: the one registered as @name, the rail's own name, else any
+ * other kept for that NHI and lane. The device keeps its name and GUID.
+ */
+static struct tbv_ibdev *tbv_ibdev_find_kept_locked(struct tbv_state *state,
+						     const struct device *nhi,
+						     u32 lane, const char *name)
+{
+	struct tbv_ibdev *dev;
+	struct tbv_ibdev *any = NULL;
+
+	lockdep_assert_held(&state->rail_register_lock);
+
+	list_for_each_entry(dev, &state->ibdevs, node) {
+		if (dev->rail || dev->dying || dev->nhi_gone ||
+		    dev->nhi != nhi || dev->lane != lane)
+			continue;
+		if (!strcmp(dev->name, name))
+			return dev;
+		if (!any)
+			any = dev;
+	}
+	return any;
+}
+
+/*
+ * @rail, which carried @dev, goes away, and @dev is kept: no rail for it
+ * now, and its GSI QP, bound to its rail alone, loses the binding (its
+ * MADs fail until the device has a rail again). Its other QPs move to
+ * another link or wait (tbv_ibdev_release_rail_qps(), next in the
+ * removal). GSI QPs exist only without DMA-BUF verbs, whose posts are the
+ * only other holders of post_lock: state->lock covers the GSI QP's rail.
+ * Returns the GSI QP's binding, if it had one, for the caller to drop
+ * after an RCU grace period.
+ */
+static bool tbv_ibdev_keep_locked(struct tbv_state *state,
+				  struct tbv_ibdev *dev, struct tbv_rail *rail,
+				  bool *gsi_counted)
+{
+	struct tbv_qp *gsi;
+	bool unbound = false;
+
+	lockdep_assert_held(&state->rail_register_lock);
+
+	mutex_lock(&state->lock);
+	WRITE_ONCE(rail->ibdev, NULL);
+	dev->rail = NULL;
+	gsi = dev->gsi_qp;
+	if (gsi && gsi->rail == rail) {
+		*gsi_counted = gsi->rail_binding_counted;
+		gsi->rail_binding_counted = false;
+		WRITE_ONCE(gsi->rail, NULL);
+		unbound = true;
+	}
+	mutex_unlock(&state->lock);
+	return unbound;
+}
+
+/* A kept @dev takes @rail; its GSI QP binds to it again. */
+static void tbv_ibdev_adopt_locked(struct tbv_state *state,
+				   struct tbv_ibdev *dev, struct tbv_rail *rail)
+{
+	struct tbv_qp *gsi;
+
+	lockdep_assert_held(&state->rail_register_lock);
+
+	mutex_lock(&state->lock);
+	dev->rail = rail;
+	WRITE_ONCE(rail->ibdev, dev);
+	gsi = dev->gsi_qp;
+	if (gsi && !gsi->rail) {
+		refcount_inc(&rail->refcnt);
+		gsi->rail_binding_counted = false;
+		WRITE_ONCE(gsi->rail, rail);
+	}
+	mutex_unlock(&state->lock);
+}
+
+/*
+ * The driver of NHI @nhi is about to unbind (driver unbind, PCI removal,
+ * thunderbolt unload): nhi_remove() removes the domain and its links next.
+ * Every device of the NHI is marked so it is not kept when its link goes;
+ * the ones already kept without a link go now, while the NHI is bound.
+ */
+static void tbv_ibdev_nhi_unbinding(struct tbv_state *state,
+				    struct device *nhi)
+{
+	struct tbv_ibdev *dev;
+	struct tbv_ibdev *pos;
+
+	do {
+		dev = NULL;
+		mutex_lock(&state->rail_register_lock);
+		list_for_each_entry(pos, &state->ibdevs, node) {
+			if (pos->nhi != nhi)
+				continue;
+			if (!pos->nhi_gone)
+				pr_info("ib_device %s: its NHI %s is going away\n",
+					pos->name, dev_name(nhi));
+			pos->nhi_gone = true;
+			if (!pos->rail && !dev)
+				dev = pos;
+		}
+		if (dev)
+			tbv_ibdev_unlist_locked(state, dev);
+		mutex_unlock(&state->rail_register_lock);
+		if (dev) {
+			pr_info("unregistering ib_device %s, kept without a link, with its NHI\n",
+				dev->name);
+			tbv_ibdev_unregister(dev);
+		}
+	} while (dev);
+}
+
+/*
+ * PCI bus events: BUS_NOTIFY_UNBIND_DRIVER comes before the NHI driver's
+ * remove(), which takes the domain, its XDomains and so our services down.
+ * Registered and removed with no lock of ours held: the callback takes
+ * rail_register_lock under the bus notifier's rwsem.
+ */
+static int tbv_ibdev_nhi_event(struct notifier_block *nb,
+			       unsigned long action, void *data)
+{
+	struct tbv_state *state =
+		container_of(nb, struct tbv_state, ibdev_nhi_nb);
+
+	if (action == BUS_NOTIFY_UNBIND_DRIVER ||
+	    action == BUS_NOTIFY_DEL_DEVICE)
+		tbv_ibdev_nhi_unbinding(state, data);
+	return NOTIFY_DONE;
+}
+
 static int __tbv_ibdev_rail_event(struct tbv_state *state,
 				  struct tbv_rail *rail, bool joined)
 {
@@ -13135,16 +13301,40 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 		/*
 		 * Down edge is unconditional: even after tbv_ibdev_stop() has
 		 * disabled new joins, an already-published ib_device still has
-		 * to be unregistered when its rail goes away.
+		 * to be unregistered when its rail goes away, unless it is kept
+		 * for its NHI (tbv_ibdev_keeps_locked(); never once joins are
+		 * disabled).
 		 */
+		bool gsi_counted = false;
+		bool gsi_unbound = false;
+		bool keep;
+
 		mutex_lock(&state->rail_register_lock);
 		dev = rail->ibdev;
 		rail->ibdev_register_deferred = false;
-		if (dev)
+		keep = dev && tbv_ibdev_keeps_locked(state, dev);
+		if (keep) {
+			gsi_unbound = tbv_ibdev_keep_locked(state, dev, rail,
+							    &gsi_counted);
+			/*
+			 * Under the lock: once it drops, the NHI's unbind may
+			 * unregister and free the kept device.
+			 */
+			pr_info("ib_device %s kept without a link: peer=%u rail=%u went away, its NHI stays\n",
+				dev->name, rail->peer->peer_id, rail->rail_id);
+		} else if (dev) {
 			tbv_ibdev_unlist_locked(state, dev);
+		}
 		mutex_unlock(&state->rail_register_lock);
 		if (!dev)
 			return 0;
+		if (keep) {
+			if (gsi_unbound) {
+				synchronize_rcu();
+				tbv_rail_release_binding(rail, gsi_counted);
+			}
+			return 0;
+		}
 		tbv_ibdev_unregister(dev);
 		pr_info("unregistered per-rail ib_device peer=%u rail=%u\n",
 			rail->peer->peer_id, rail->rail_id);
@@ -13213,6 +13403,22 @@ static int __tbv_ibdev_rail_event(struct tbv_state *state,
 			 (unsigned long long)rail->peer->xd->route);
 	else
 		snprintf(name, sizeof(name), "usb4_rdma%d", idx);
+	/* A device of this NHI and lane kept without a link takes the rail. */
+	dev = rail->path.tx_ring ?
+	      tbv_ibdev_find_kept_locked(state,
+					 rail->path.ring_ops->dma_device(
+						 rail->path.tx_ring),
+					 rail->native_lane, name) : NULL;
+	if (dev) {
+		tbv_ibdev_adopt_locked(state, dev, rail);
+		rail->ibdev_register_deferred = false;
+		pr_info("ib_device %s has a link again: peer=%u rail=%u domain=%d\n",
+			dev->name, rail->peer->peer_id, rail->rail_id,
+			rail->peer->xd && rail->peer->xd->tb ?
+			rail->peer->xd->tb->index : -1);
+		mutex_unlock(&state->rail_register_lock);
+		return 0;
+	}
 	dev = NULL;
 	ret = tbv_ibdev_register_one(state, rail, name, &dev);
 	if (ret == -ENFILE && rail->peer->xd &&
@@ -13449,6 +13655,13 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 	if (ret)
 		return ret;
 
+	/* Before any device registers: nhi_watched is fixed then. */
+	state->ibdev_nhi_nb.notifier_call = tbv_ibdev_nhi_event;
+	if (!bus_register_notifier(&pci_bus_type, &state->ibdev_nhi_nb))
+		state->ibdev_nhi_nb_registered = true;
+	else
+		pr_warn("cannot watch NHI driver unbinds; ib_devices go with their links\n");
+
 	state->verbs_registered = true;
 	mutex_lock(&state->rail_register_lock);
 	state->register_enabled = true;
@@ -13550,6 +13763,10 @@ void tbv_ibdev_stop(struct tbv_state *state)
 			tbv_ibdev_unregister(dev);
 		}
 	} while (dev);
+	if (state->ibdev_nhi_nb_registered) {
+		bus_unregister_notifier(&pci_bus_type, &state->ibdev_nhi_nb);
+		state->ibdev_nhi_nb_registered = false;
+	}
 	cancel_work_sync(&state->ibdev_unpark_work);
 
 	if (state->workqueue)
