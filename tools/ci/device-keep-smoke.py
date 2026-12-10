@@ -22,8 +22,10 @@ MAD sender cache: noted on receive, bounded in size and age, dropped when
 no link leads to the host), with three hosts. A second C program runs
 service.c: a probe on a service whose XDomain is unplugged or removed (left
 registered, its domain freed, by an NHI unbind on v7.3) is refused before
-the domain is read, and the NHI release unbinds only our services on that
-NHI's live XDomains.
+the domain is read, and the NHI release walks the Thunderbolt bus and
+unbinds only our services on that NHI's live XDomains, waiting under each
+one's device lock for a probe under way (bound, then unbound; or its
+unwind finished).
 
 What the C below cannot run is checked in the source: the order of the
 removal (device kept, then its QPs released), the port events with no lock
@@ -294,14 +296,20 @@ assert unbinding.count('tbv_ibdev_unregister_kept(state, nhi);') == 2 and \
     unbinding.rindex('tbv_ibdev_unregister_kept(state, nhi);'), \
     'ibdev.c: the NHI unbind marks its devices, unbinds our services on it, then unregisters what was kept'
 release_nhi = func(service_c, 'tbv_service_release_nhi')
-# The walk, the lock and the references run in the C below; that every
-# path out of the walk drops the lock, here.
+# The walk, the lock and the barrier run in the C below; that every path
+# out of the walk drops the lock, here.
 assert release_nhi.count('return;') == 1 and release_nhi.count('mutex_unlock(') == 1 and \
-    re.search(r'out:\s*mutex_unlock\(&state->service_release_lock\);\s*\}$', release_nhi), \
+    re.search(r'mutex_unlock\(&state->service_release_lock\);\s*\}$', release_nhi), \
     'service.c: the NHI release leaves through the unlock'
-match_nhi = func(service_c, 'tbv_service_match_nhi')
-assert 'binding' not in match_nhi and '->tb' not in match_nhi, \
+release_one = func(service_c, 'tbv_service_release_one') + func(service_c, 'tbv_service_on_nhi')
+assert 'drvdata' not in release_one and 'binding->' not in release_one and '->tb' not in release_one, \
     'service.c: a service matches by its XDomain\'s NHI, through tbv_service_xd_nhi() (never its binding, freed by a remove under way)'
+# Review 5, finding 1: the release walks every device on the Thunderbolt
+# bus (through our driver's bus pointer: tb_bus_type is not exported), not
+# our driver's list, which a probe under way is not on yet.
+assert 'driver_for_each_device' not in service_c and '&tb_bus_type' not in service_c and \
+    re.search(r'bus_for_each_dev\(tbv_service_driver\.driver\.bus,\s*NULL, &m,\s*tbv_service_release_one\)', release_nhi), \
+    'service.c: the NHI release walks the Thunderbolt bus, not our driver\'s list'
 # Review 4, finding 1: a probe on a removed XDomain (left registered by an
 # NHI unbind on v7.3, its domain freed) reads nothing of it but its flags,
 # and is refused before any ring is allocated. What the check answers runs
@@ -2489,8 +2497,8 @@ run_c('device-keep', shim.replace('@MAD_SRC_DECL@', mad_src_decl) + lost_enum + 
 
 svc_body = funcs(service_c, (
     'tbv_service_xd_nhi', 'tbv_service_native_domain_allowed',
-    'tbv_service_probe_check', 'tbv_service_match_nhi',
-    'tbv_service_release_nhi',
+    'tbv_service_probe_check', 'tbv_service_on_nhi',
+    'tbv_service_release_one', 'tbv_service_release_nhi',
     # Review 4, finding 5: the NHI unbinding marks.
     'tbv_nhi_mark_unbinding', 'tbv_nhi_clear_unbinding',
     'tbv_nhi_is_unbinding', 'tbv_nhi_note_event',
@@ -2500,10 +2508,7 @@ svc_body = funcs(service_c, (
 ))
 rail_remove_wait = re.search(r'^#define TBV_RAIL_REMOVE_WAIT_MS\s+\d+$', peer_c, re.M).group(0)
 nhi_unbinding_max = re.search(r'^#define TBV_NHI_UNBINDING_MAX \d+$', tbv_h, re.M).group(0)
-svc_decls = '\n'.join((
-    re.search(r'^struct tbv_service_nhi_match \{[\s\S]*?^\};', service_c, re.M).group(0),
-    re.search(r'^#define TBV_SERVICE_RELEASE_MAX\s+\d+$', service_c, re.M).group(0),
-))
+svc_decls = re.search(r'^struct tbv_service_nhi_match \{[\s\S]*?^\};', service_c, re.M).group(0)
 
 svc_shim = r'''
 #include <assert.h>
@@ -2553,21 +2558,51 @@ SHIM void list_del_init(struct list_head *n)
 	for (pos = container_of((h)->next, typeof(*pos), m); \
 	     &pos->m != (h); \
 	     pos = container_of(pos->m.next, typeof(*pos), m))
-struct device_driver { bool registered; };
-/* refs: references beyond the device's own. */
-struct device { int refs; struct device_driver *driver; };
+/* The Thunderbolt bus (tb_bus_type, not exported to modules). */
+struct bus_type { int unused; };
+static struct bus_type tb_bus;
+struct device_driver { bool registered; const struct bus_type *bus; };
+/*
+ * service: a tb_service (else another device on the bus, an XDomain).
+ * locked: its device lock is held; locks: how often it was taken.
+ * probing: a probe under way, which holds the device lock until it
+ * returns: bound (probe_binds, it passed its checks before the mark) or
+ * unwound (it saw the mark; unwound set once its rail is removed).
+ */
+struct device {
+	struct device_driver *driver;
+	bool service;
+	bool locked;
+	int locks;
+	bool probing, probe_binds, unwound;
+};
 SHIM const char *dev_name(const struct device *d) { (void)d; return "nhi"; }
-SHIM struct device *get_device(struct device *d) { if (d) d->refs++; return d; }
-SHIM void put_device(struct device *d) { assert(d->refs > 0); d->refs--; }
 struct tb_nhi { struct device *dev; };
 struct tb { struct tb_nhi *nhi; int index; };
 struct tb_xdomain { struct tb *tb; bool is_unplugged; bool removing; };
 struct tb_service { struct device dev; struct tb_xdomain *parent; };
 SHIM struct tb_service *tb_to_service(struct device *d)
-{ return container_of(d, struct tb_service, dev); }
+{ return d->service ? container_of(d, struct tb_service, dev) : NULL; }
 SHIM struct tb_xdomain *tb_service_parent(struct tb_service *s) { return s->parent; }
 struct tb_service_driver { struct device_driver driver; };
 static struct tb_service_driver tbv_service_driver;
+/* Another driver's (thunderbolt_net's, bound by a sysfs bind). */
+static struct device_driver other_driver;
+SHIM void device_lock(struct device *d)
+{
+	assert(!d->locked);
+	if (d->probing) {
+		/* The probe under way returns first. */
+		d->probing = false;
+		if (d->probe_binds)
+			d->driver = &tbv_service_driver.driver;
+		else
+			d->unwound = true;
+	}
+	d->locked = true;
+	d->locks++;
+}
+SHIM void device_unlock(struct device *d) { assert(d->locked); d->locked = false; }
 struct tbv_state {
 	struct mutex lock;
 	u32 native_domain_mask;
@@ -2583,31 +2618,32 @@ struct tbv_rail {
 };
 static struct tbv_state state;
 /*
- * The services on the tb bus: the bound ones are our driver's devices.
- * A walk over our driver while it is not registered (its private data
- * freed) fails the run.
+ * The devices on the tb bus: an XDomain, then the services. A walk while
+ * our driver is not registered fails the run.
  */
 static struct tb_service svcs[4];
-static int nsvcs, walks, released[8], nreleased;
-SHIM int driver_for_each_device(struct device_driver *drv, struct device *start,
-				void *data, int (*fn)(struct device *, void *))
+static struct device xd_dev;
+static struct device *bus_devs[5];
+static int nbus, walks, released[8], nreleased;
+SHIM int bus_for_each_dev(const struct bus_type *bus, struct device *start,
+			  void *data, int (*fn)(struct device *, void *))
 {
 	int ret = 0;
 	int i;
 
-	assert(drv == &tbv_service_driver.driver && drv->registered && !start);
+	assert(bus == &tb_bus && !start);
+	assert(tbv_service_driver.driver.registered);
 	/* Never beside the driver's registration or unregistration. */
 	assert(state.service_release_lock.held);
 	walks++;
-	for (i = 0; i < nsvcs && !ret; i++)
-		if (svcs[i].dev.driver == drv)
-			ret = fn(&svcs[i].dev, data);
+	for (i = 0; i < nbus && !ret; i++)
+		ret = fn(bus_devs[i], data);
 	return ret;
 }
-/* Unbinds our driver from @d, which the caller holds a reference on. */
+/* Unbinds @d's driver; it takes the device lock itself. */
 SHIM void device_release_driver(struct device *d)
 {
-	assert(d->refs > 0);
+	assert(!d->locked && d->service);
 	assert(d->driver == &tbv_service_driver.driver);
 	assert(state.service_release_lock.held);
 	assert(nreleased < 8);
@@ -2633,13 +2669,19 @@ static void setup(void)
 	for (i = 0; i < 4; i++) {
 		xds[i] = (struct tb_xdomain){ .tb = &tbs[i / 2] };
 		svcs[i] = (struct tb_service){
-			.dev = { .driver = &tbv_service_driver.driver },
+			.dev = { .driver = &tbv_service_driver.driver,
+				 .service = true },
 			.parent = &xds[i] };
 	}
-	nsvcs = 4;
+	xd_dev = (struct device){ 0 };
+	bus_devs[0] = &xd_dev;
+	for (i = 0; i < 4; i++)
+		bus_devs[i + 1] = &svcs[i].dev;
+	nbus = 5;
 	walks = 0;
 	nreleased = 0;
 	tbv_service_driver.driver.registered = true;
+	tbv_service_driver.driver.bus = &tb_bus;
 	state = (struct tbv_state){ .native_domain_mask = ~0u,
 				    .services_registered = true };
 	INIT_LIST_HEAD(&state.deferred_rails);
@@ -2679,16 +2721,52 @@ static void test_release_nhi(void)
 {
 	int i;
 
-	/* NHI 0 unbinds: its two services go, NHI 1's stay; no reference left. */
+	/*
+	 * NHI 0 unbinds: its two services go, NHI 1's stay, untouched (their
+	 * device locks never taken); one walk over the bus, no lock left.
+	 */
 	setup();
 	tbv_service_release_nhi(&state, &nhi[0]);
 	assert(!state.service_release_lock.held);
 	assert(nreleased == 2 && released[0] == 0 && released[1] == 1);
 	assert(svcs[2].dev.driver && svcs[3].dev.driver);
-	/* One walk per service, and one that finds none. */
-	assert(walks == 3);
+	assert(walks == 1);
+	assert(svcs[0].dev.locks == 1 && svcs[1].dev.locks == 1);
+	assert(!svcs[2].dev.locks && !svcs[3].dev.locks && !xd_dev.locks);
 	for (i = 0; i < 4; i++)
-		assert(!svcs[i].dev.refs);
+		assert(!svcs[i].dev.locked);
+
+	/*
+	 * Review 5, finding 1: a probe under way on NHI 0 is not on our
+	 * driver's list yet. One passed its checks before the mark and binds:
+	 * the release waits for it under its device lock and unbinds it. One
+	 * saw the mark and unwinds: its unwind is done (the rail removed, the
+	 * rings stopped) before the release returns, so before the NHI's
+	 * remove().
+	 */
+	setup();
+	svcs[0].dev.driver = NULL;
+	svcs[0].dev.probing = true;
+	svcs[1].dev.driver = NULL;
+	svcs[1].dev.probing = true;
+	svcs[1].dev.probe_binds = true;
+	tbv_service_release_nhi(&state, &nhi[0]);
+	assert(svcs[0].dev.unwound && !svcs[0].dev.probing && !svcs[0].dev.driver);
+	assert(!svcs[1].dev.probing && !svcs[1].dev.driver);
+	assert(nreleased == 1 && released[0] == 1);
+	/* Unbound, or bound to another driver: waited for, left alone. */
+	setup();
+	svcs[0].dev.driver = NULL;
+	svcs[1].dev.driver = &other_driver;
+	tbv_service_release_nhi(&state, &nhi[0]);
+	assert(!nreleased && svcs[1].dev.driver == &other_driver);
+	assert(svcs[0].dev.locks == 1 && svcs[1].dev.locks == 1);
+	/* A probe under way on the other NHI is not waited for. */
+	setup();
+	svcs[2].dev.driver = NULL;
+	svcs[2].dev.probing = true;
+	tbv_service_release_nhi(&state, &nhi[0]);
+	assert(svcs[2].dev.probing && !svcs[2].dev.locks && nreleased == 2);
 
 	/*
 	 * A service still bound on a removed or unplugged XDomain whose
@@ -2702,6 +2780,7 @@ static void test_release_nhi(void)
 	tbv_service_release_nhi(&state, &nhi[0]);
 	assert(nreleased == 2 && released[0] == 0 && released[1] == 1);
 	assert(svcs[2].dev.driver && svcs[3].dev.driver);
+	assert(!svcs[2].dev.locks && !svcs[3].dev.locks);
 	/* Nor taken for any other NHI. */
 	nreleased = 0;
 	tbv_service_release_nhi(&state, &nhi[1]);
@@ -2843,7 +2922,7 @@ int main(void)
 	test_release_nhi();
 	test_unbinding_mark();
 	test_rail_removal();
-	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, and none once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before)");
+	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, waits for a probe under way on one (unbinding it if it bound, after its unwind if it saw the mark), leaves other drivers' alone, and walks nothing once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before)");
 	return 0;
 }
 '''

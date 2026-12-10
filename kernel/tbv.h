@@ -749,14 +749,14 @@ struct tbv_state {
 	struct notifier_block nhi_nb;
 	bool nhi_nb_registered;
 	/*
-	 * Serializes the NHI release's walk over our service driver
-	 * (tbv_service_release_nhi()) with that driver's registration and
-	 * unregistration, which services_registered follows under it: a walk
-	 * never runs over a driver being registered or unregistered (its
-	 * private data not there yet, or freed), and an NHI unbind during
+	 * Serializes the NHI release's walk over the Thunderbolt bus
+	 * (tbv_service_release_nhi(), through our service driver's bus) with
+	 * that driver's registration and unregistration, which
+	 * services_registered follows under it: a walk never runs beside a
+	 * driver being registered or unregistered, and an NHI unbind during
 	 * either waits for it and then unbinds every service it bound. Never
-	 * taken by a probe or remove: the driver core takes their device
-	 * lock under it.
+	 * taken by a probe or remove: the walk takes each service's device
+	 * lock under it, waiting for a probe under way.
 	 */
 	struct mutex service_release_lock;
 	/*

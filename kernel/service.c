@@ -286,11 +286,11 @@ static int tbv_service_probe(struct tb_service *svc,
 	}
 
 	/*
-	 * The NHI's driver began to unbind while this probe ran: its release
-	 * may have walked our bound services before this one is listed, so
-	 * undo it here. A mark set after this check and before the driver
-	 * core lists the service is still missed: a short window with no
-	 * sleep in it.
+	 * The NHI's driver began to unbind while this probe ran: unwind here,
+	 * under the service's device lock, which the release waits for
+	 * (tbv_service_release_one()); the NHI stays mapped until the unwind
+	 * is done. A mark set after this check finds the service bound once
+	 * the release has its device lock, and unbinds it.
 	 */
 	if (tbv_nhi_is_unbinding(tbv_service_state, nhi)) {
 		dev_info(&svc->dev, "its NHI %s is going away; not binding\n",
@@ -562,72 +562,93 @@ err_clear:
 
 struct tbv_service_nhi_match {
 	const struct device *nhi;
-	struct device *found;
+	const struct device_driver *drv;
 };
 
 /*
- * Stops at the first service of ours on an XDomain of NHI m->nhi. Called
- * for every service we have bound, on any NHI, at every PCI driver unbind:
- * one left on a removed XDomain (tbv_service_xd_nhi()) is skipped without
- * reading its freed domain.
+ * Whether @dev is a service on a live XDomain of NHI @nhi. Asked of every
+ * device on the Thunderbolt bus, any driver's or none, at every NHI
+ * unbind: one on a removed or unplugged XDomain (tbv_service_xd_nhi()) is
+ * skipped without reading its domain, which may be freed.
  */
-static int tbv_service_match_nhi(struct device *dev, void *data)
+static bool tbv_service_on_nhi(struct device *dev, const struct device *nhi)
 {
-	struct tbv_service_nhi_match *m = data;
 	struct tb_service *svc = tb_to_service(dev);
-	struct device *nhi = svc ? tbv_service_xd_nhi(tb_service_parent(svc)) :
-				   NULL;
 
-	if (!nhi || nhi != m->nhi)
-		return 0;
-	m->found = get_device(dev);
-	return 1;
+	return svc && tbv_service_xd_nhi(tb_service_parent(svc)) == nhi;
 }
 
-/* Passes over our services, each unbinding one: a bound, never reached. */
-#define TBV_SERVICE_RELEASE_MAX	64
+/*
+ * The barrier for one device of the Thunderbolt bus while NHI m->nhi
+ * unbinds, marked already (tbv_nhi_note_event()): for a service on that
+ * NHI, its device lock waits for a probe under way on it, the probe's
+ * unwind included (a probe that saw the mark removes its rail before it
+ * returns), and for a remove. Bound to our driver then, it is unbound.
+ * A probe that starts after the lock is dropped sees the mark and binds
+ * nothing. Lock order: the NHI's device lock (held by the driver core
+ * here), service_release_lock, then the service's device lock, a
+ * descendant of the NHI.
+ */
+static int tbv_service_release_one(struct device *dev, void *data)
+{
+	struct tbv_service_nhi_match *m = data;
+	bool ours;
+
+	if (!tbv_service_on_nhi(dev, m->nhi))
+		return 0;
+	device_lock(dev);
+	ours = dev->driver == m->drv;
+	device_unlock(dev);
+	if (!ours)
+		return 0;
+	dev_info(dev, "its NHI %s is going away; unbinding the service now\n",
+		 dev_name(m->nhi));
+	device_release_driver(dev);
+	return 0;
+}
 
 /*
- * The driver of NHI @nhi is about to unbind: unbinds this driver from every
- * service on an XDomain of that NHI now, while the NHI is still bound and
- * mapped, so tbv_service_remove() removes the rail and stops and frees its
- * rings. The NHI's removal does not do it on every kernel: on v7.3
- * tb_domain_remove() stops the connection manager, whose router removal
- * calls tb_xdomain_remove() on each XDomain, and nothing then unregisters
- * the XDomains or their services. Their drivers' remove() never runs, and
- * their rings outlive the NHI's MMIO (thunderbolt_net then panics on its
- * next transmit). A service unbound here stays registered on such a
- * kernel, on an XDomain that is removed next (and whose domain is freed):
- * a later bind of it, a modprobe or a sysfs bind, is refused by
- * tbv_service_probe_check(). Called from the PCI bus notifier with no
- * lock of ours held; the driver core takes each service's device lock,
- * under the NHI's.
+ * The driver of NHI @nhi is about to unbind, and @nhi is marked unbinding:
+ * unbinds this driver from every service on an XDomain of that NHI now,
+ * while the NHI is still bound and mapped, so tbv_service_remove() removes
+ * the rail and stops and frees its rings. The NHI's removal does not do it
+ * on every kernel: on v7.3 tb_domain_remove() stops the connection
+ * manager, whose router removal calls tb_xdomain_remove() on each XDomain,
+ * and nothing then unregisters the XDomains or their services. Their
+ * drivers' remove() never runs, and their rings outlive the NHI's MMIO
+ * (thunderbolt_net then panics on its next transmit).
+ *
+ * The walk is over every device on the Thunderbolt bus (our service
+ * driver's bus: tb_bus_type is not exported), not over our driver's list,
+ * which a probe joins only once it has returned: a probe under way when
+ * the mark was set is waited for under the service's device lock
+ * (tbv_service_release_one()), and is unbound if it bound, or has
+ * finished its unwind if it saw the mark. So once this returns no probe
+ * of ours on the NHI's live XDomains is running or bound, and none binds
+ * there until the mark goes.
+ *
+ * A service unbound here stays registered on such a kernel, on an XDomain
+ * that is removed next (and whose domain is freed): a later bind of it, a
+ * modprobe or a sysfs bind, is refused by tbv_service_probe_check(). A
+ * service on an XDomain already removed or unplugged is skipped (its
+ * domain may be freed); a probe on one that is unplugged while it runs is
+ * not waited for. Called from the PCI bus notifier with no lock of ours
+ * held.
  */
 void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi)
 {
-	unsigned int i;
+	struct tbv_service_nhi_match m = {
+		.nhi = nhi,
+		.drv = &tbv_service_driver.driver,
+	};
 
 	if (!nhi)
 		return;
 	mutex_lock(&state->service_release_lock);
-	if (!state->services_registered)
-		goto out;
-	for (i = 0; i < TBV_SERVICE_RELEASE_MAX; i++) {
-		struct tbv_service_nhi_match m = { .nhi = nhi };
-
-		WARN_ON_ONCE(driver_for_each_device(&tbv_service_driver.driver,
-						    NULL, &m,
-						    tbv_service_match_nhi) < 0);
-		if (!m.found)
-			goto out;
-		dev_info(m.found, "its NHI %s is going away; unbinding the service now\n",
-			 dev_name(nhi));
-		device_release_driver(m.found);
-		put_device(m.found);
-	}
-	pr_warn("NHI %s: services still bound after %u unbinds\n",
-		dev_name(nhi), i);
-out:
+	if (state->services_registered)
+		WARN_ON_ONCE(bus_for_each_dev(tbv_service_driver.driver.bus,
+					      NULL, &m,
+					      tbv_service_release_one) < 0);
 	mutex_unlock(&state->service_release_lock);
 }
 

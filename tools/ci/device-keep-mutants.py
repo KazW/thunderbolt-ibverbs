@@ -39,7 +39,9 @@ tbv_qp_select_dest_rail_locked() with tbv_qp_route_locked() (the routing
 table itself is a stand-in; route-exclusive-smoke runs the real one).
 A second C program runs service.c: tbv_service_probe_check() and
 tbv_service_xd_nhi() (a probe on an unplugged or removed XDomain), and
-tbv_service_release_nhi() with tbv_service_match_nhi().
+tbv_service_release_nhi() with tbv_service_on_nhi() and
+tbv_service_release_one() (the walk over the bus, the device lock that
+waits for a probe under way, and the unbind of what it bound).
 tbv_create_qp() and tbv_modify_qp() asking them are checked in the source
 only, by the smoke's Python half. Mutants that would only crash the C (a
 NULL rail dereferenced) are left out: the runner counts a crash as a
@@ -503,9 +505,10 @@ MUTANTS = {
         ("\ttbv_service_release_nhi(state, nhi);\n\ttbv_ibdev_unregister_kept(state, nhi);\n",
          "\ttbv_service_release_nhi(state, nhi);\n")]),
     'service-release-unregistered-driver': ('kernel/service.c', [
-        ("\tif (!state->services_registered)\n\t\tgoto out;\n", "")]),
+        ("\tif (state->services_registered)\n\t\tWARN_ON_ONCE(", "\tWARN_ON_ONCE(")]),
     'service-release-any-nhi': ('kernel/service.c', [
-        ("\tif (!nhi || nhi != m->nhi)\n\t\treturn 0;", "\tif (!nhi)\n\t\treturn 0;")]),
+        ("\treturn svc && tbv_service_xd_nhi(tb_service_parent(svc)) == nhi;",
+         "\treturn svc && tbv_service_xd_nhi(tb_service_parent(svc));")]),
     # Review 4, findings 1 and 2: a removed XDomain's domain is never read.
     'xd-nhi-ignores-removing': ('kernel/service.c', [
         ("\tif (!xd || READ_ONCE(xd->is_unplugged) || READ_ONCE(xd->removing))\n\t\treturn NULL;",
@@ -514,8 +517,8 @@ MUTANTS = {
         ("\tif (!xd || READ_ONCE(xd->is_unplugged) || READ_ONCE(xd->removing))\n\t\treturn NULL;",
          "\tif (!xd || READ_ONCE(xd->removing))\n\t\treturn NULL;")]),
     'match-reads-removed-domain': ('kernel/service.c', [
-        ("\tstruct device *nhi = svc ? tbv_service_xd_nhi(tb_service_parent(svc)) :\n\t\t\t\t   NULL;",
-         "\tstruct device *nhi = svc ? tb_service_parent(svc)->tb->nhi->dev : NULL;")]),
+        ("\treturn svc && tbv_service_xd_nhi(tb_service_parent(svc)) == nhi;",
+         "\treturn svc && tb_service_parent(svc)->tb->nhi->dev == nhi;")]),
     'probe-no-check': ('kernel/service.c', [
         ("\tret = tbv_service_probe_check(tbv_service_state, xd, &nhi);\n\tif (ret) {",
          "\tret = 0;\n\tif (!tbv_service_native_domain_allowed(tbv_service_state, xd)) {")]),
@@ -525,11 +528,22 @@ MUTANTS = {
     'probe-check-ignores-domain': ('kernel/service.c', [
         ("\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;\n\treturn 0;",
          "\treturn 0;")]),
-    'service-release-leaks-ref': ('kernel/service.c', [
-        ("\t\tdevice_release_driver(m.found);\n\t\tput_device(m.found);\n",
-         "\t\tdevice_release_driver(m.found);\n")]),
     'service-release-no-unbind': ('kernel/service.c', [
-        ("\t\tdevice_release_driver(m.found);\n", "")]),
+        ("\tdevice_release_driver(dev);\n", "")]),
+    # Review 5, finding 1: the release is a barrier for probes under way.
+    'release-one-unlocked': ('kernel/service.c', [
+        ("\tdevice_lock(dev);\n\tours = dev->driver == m->drv;\n\tdevice_unlock(dev);",
+         "\tours = dev->driver == m->drv;")]),
+    'release-one-any-driver': ('kernel/service.c', [
+        ("\tours = dev->driver == m->drv;", "\tours = dev->driver;")]),
+    'release-one-locks-every-device': ('kernel/service.c', [
+        ("\tif (!tbv_service_on_nhi(dev, m->nhi))\n\t\treturn 0;\n\tdevice_lock(dev);\n\tours = dev->driver == m->drv;",
+         "\tdevice_lock(dev);\n\tours = dev->driver == m->drv && tbv_service_on_nhi(dev, m->nhi);")]),
+    'release-one-stops-walk': ('kernel/service.c', [
+        ("\tdevice_release_driver(dev);\n\treturn 0;", "\tdevice_release_driver(dev);\n\treturn 1;")]),
+    'release-walks-driver-list': ('kernel/service.c', [
+        ("\t\tWARN_ON_ONCE(bus_for_each_dev(tbv_service_driver.driver.bus,\n\t\t\t\t\t      NULL, &m,",
+         "\t\tWARN_ON_ONCE(driver_for_each_device(&tbv_service_driver.driver,\n\t\t\t\t\t      NULL, &m,")]),
     'exit-services-before-ibdevs': ('kernel/main.c', [
         ("\ttbv_ibdev_stop(&tbv_driver_state);\n\ttbv_services_stop(&tbv_driver_state);",
          "\ttbv_services_stop(&tbv_driver_state);\n\ttbv_ibdev_stop(&tbv_driver_state);")]),
@@ -564,11 +578,13 @@ MUTANTS = {
         ("\tif (state->nhi_nb_registered) {\n\t\tbus_unregister_notifier(&pci_bus_type, &state->nhi_nb);\n\t\tstate->nhi_nb_registered = false;\n\t}\n",
          "\tstate->nhi_nb_registered = false;\n")]),
     'release-walk-unlocked': ('kernel/service.c', [
-        ("\tmutex_lock(&state->service_release_lock);\n\tif (!state->services_registered)",
-         "\tif (!state->services_registered)"),
-        ("out:\n\tmutex_unlock(&state->service_release_lock);\n", "out:\n\t;\n")]),
+        ("\tmutex_lock(&state->service_release_lock);\n\tif (state->services_registered)\n",
+         "\tif (state->services_registered)\n"),
+        ("\t\t\t\t\t      tbv_service_release_one) < 0);\n\tmutex_unlock(&state->service_release_lock);",
+         "\t\t\t\t\t      tbv_service_release_one) < 0);")]),
     'release-returns-locked': ('kernel/service.c', [
-        ("\t\tif (!m.found)\n\t\t\tgoto out;", "\t\tif (!m.found)\n\t\t\treturn;")]),
+        ("\tif (state->services_registered)\n\t\tWARN_ON_ONCE(",
+         "\tif (!state->services_registered)\n\t\treturn;\n\tWARN_ON_ONCE(")]),
     'lists-initialized-with-verbs-only': ('kernel/core.c', [
         ("\tINIT_LIST_HEAD(&state->ibdevs);\n", "")]),
     # Review 4, finding 5: an NHI marked unbinding takes no new service.
