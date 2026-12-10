@@ -24,7 +24,8 @@ no link leads to the host), with three hosts.
 What the C below cannot run is checked in the source: the order of the
 removal (device kept, then its QPs released), the port events with no lock
 held, the GIDs left alone by keep and adopt, the NHI unbind and reboot
-notifiers, the work that binds waiting QPs, the post paths asking whether
+notifiers (the NHI unbind also unbinds our services on the NHI's
+XDomains), the work that binds waiting QPs, the post paths asking whether
 their QP waits, the netdev notifier's lock, device_keep read-only, the
 lockless dev->rail readers being gone, and create_qp and modify_qp asking
 the two decisions for a QP created on a kept device, the receive path
@@ -46,6 +47,8 @@ ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 peer_c = (ROOT / 'kernel/peer.c').read_text()
 native_control_c = (ROOT / 'kernel/native_control.c').read_text()
 tbv_h = (ROOT / 'kernel/tbv.h').read_text()
+service_c = (ROOT / 'kernel/service.c').read_text()
+main_c = (ROOT / 'kernel/main.c').read_text()
 
 
 def func(source, name):
@@ -243,6 +246,33 @@ assert at(stop, 'tbv_ibdev_unregister(dev);', 'stop') < \
     'ibdev.c: unload removes the reboot notifier'
 assert 'tbv_ibdev_unregister_kept(state, nhi);' in unbinding, \
     'ibdev.c: the NHI unbind unregisters its kept devices'
+# Our services on the NHI's XDomains are unbound in the notifier, while
+# the NHI is mapped: on v7.3 tb_domain_remove() leaves the XDomains and
+# their services registered, so tbv_service_remove() would never run and
+# the rings would outlive the NHI. The devices are marked first (so the
+# rails' removal unregisters their linked devices, not keeps them), and a
+# device kept meanwhile goes after.
+assert unbinding.count('tbv_ibdev_unregister_kept(state, nhi);') == 2 and \
+    at(unbinding, 'tbv_ibdev_unregister_kept(state, nhi);', 'unbinding') < \
+    at(unbinding, 'tbv_service_release_nhi(state, nhi);', 'unbinding') < \
+    unbinding.rindex('tbv_ibdev_unregister_kept(state, nhi);'), \
+    'ibdev.c: the NHI unbind marks its devices, unbinds our services on it, then unregisters what was kept'
+release_nhi = func(service_c, 'tbv_service_release_nhi')
+assert re.search(r'if \(!nhi \|\| !state->services_registered\)\s*return;', release_nhi), \
+    'service.c: the NHI release walks our driver only while it is registered'
+assert re.search(r'driver_for_each_device\(&tbv_service_driver\.driver, NULL, &m,\s*'
+                 r'tbv_service_match_nhi\);\s*if \(!m\.found\)\s*return;', release_nhi) and \
+    re.search(r'device_release_driver\(m\.found\);\s*put_device\(m\.found\);', release_nhi), \
+    'service.c: the NHI release unbinds each matching service and drops its reference'
+match_nhi = func(service_c, 'tbv_service_match_nhi')
+assert 'xd->tb->nhi->dev != m->nhi)\n\t\treturn 0;' in match_nhi and \
+    re.search(r'm->found = get_device\(dev\);\s*return 1;', match_nhi) and \
+    'binding' not in match_nhi, \
+    'service.c: a service matches by its XDomain\'s NHI (never its binding, freed by a remove under way)'
+exit_fn = func(main_c, 'tbv_exit')
+assert at(exit_fn, 'tbv_ibdev_stop(&tbv_driver_state);', 'exit') < \
+    at(exit_fn, 'tbv_services_stop(&tbv_driver_state);', 'exit'), \
+    'main.c: the NHI notifier goes (tbv_ibdev_stop()) before our service driver'
 unreg_kept = func(ibdev, 'tbv_ibdev_unregister_kept')
 assert re.search(r'dev = tbv_ibdev_next_kept_locked\(state, nhi\);\s*if \(dev\)\s*'
                  r'tbv_ibdev_unlist_locked\(state, dev\);\s*mutex_unlock\(&state->rail_register_lock\);'

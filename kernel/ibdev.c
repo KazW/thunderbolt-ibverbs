@@ -13811,13 +13811,19 @@ static void tbv_ibdev_unregister_kept(struct tbv_state *state,
 
 /*
  * The driver of NHI @nhi is about to unbind (driver unbind, PCI removal,
- * thunderbolt unload): nhi_remove() removes the domain and its links next.
- * Every device of the NHI is marked so it is not kept when its link goes;
- * the ones already kept without a link go now, while the NHI is bound.
+ * thunderbolt unload). Every device of the NHI is marked so it is not kept
+ * when its link goes, and the ones already kept without a link go now,
+ * while the NHI is bound. Then our services on the NHI's XDomains are
+ * unbound (tbv_service_release_nhi()): their rails, rings and linked
+ * devices go now too, as nhi_remove() does not remove the services on
+ * every kernel. Last, a device registered meanwhile by a rail of the NHI
+ * that came up after the marking, and kept since, goes as well.
  */
 static void tbv_ibdev_nhi_unbinding(struct tbv_state *state,
 				    struct device *nhi)
 {
+	tbv_ibdev_unregister_kept(state, nhi);
+	tbv_service_release_nhi(state, nhi);
 	tbv_ibdev_unregister_kept(state, nhi);
 }
 

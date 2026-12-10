@@ -2,6 +2,7 @@
 
 #define pr_fmt(fmt) "thunderbolt_ibverbs: " fmt
 
+#include <linux/device.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/jiffies.h>
@@ -409,6 +410,63 @@ err_clear:
 	tbv_native_control_stop(state);
 	tbv_service_state = NULL;
 	return ret;
+}
+
+struct tbv_service_nhi_match {
+	const struct device *nhi;
+	struct device *found;
+};
+
+/* Stops at the first service of ours on an XDomain of NHI m->nhi. */
+static int tbv_service_match_nhi(struct device *dev, void *data)
+{
+	struct tbv_service_nhi_match *m = data;
+	struct tb_service *svc = tb_to_service(dev);
+	struct tb_xdomain *xd = svc ? tb_service_parent(svc) : NULL;
+
+	if (!xd || !xd->tb || !xd->tb->nhi || xd->tb->nhi->dev != m->nhi)
+		return 0;
+	m->found = get_device(dev);
+	return 1;
+}
+
+/* Passes over our services, each unbinding one: a bound, never reached. */
+#define TBV_SERVICE_RELEASE_MAX	64
+
+/*
+ * The driver of NHI @nhi is about to unbind: unbinds this driver from every
+ * service on an XDomain of that NHI now, while the NHI is still bound and
+ * mapped, so tbv_service_remove() removes the rail and stops and frees its
+ * rings. The NHI's removal does not do it on every kernel: on v7.3
+ * tb_domain_remove() stops the connection manager, whose router removal
+ * calls tb_xdomain_remove() on each XDomain, and nothing then unregisters
+ * the XDomains or their services. Their drivers' remove() never runs, and
+ * their rings outlive the NHI's MMIO (thunderbolt_net then panics on its
+ * next transmit). A service unbound here is not bound again: its XDomain
+ * goes next. Called from the PCI bus notifier with no lock of ours held;
+ * the driver core takes each service's device lock, under the NHI's.
+ */
+void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi)
+{
+	unsigned int i;
+
+	if (!nhi || !state->services_registered)
+		return;
+	for (i = 0; i < TBV_SERVICE_RELEASE_MAX; i++) {
+		struct tbv_service_nhi_match m = { .nhi = nhi };
+
+		WARN_ON_ONCE(driver_for_each_device(&tbv_service_driver.driver,
+						    NULL, &m,
+						    tbv_service_match_nhi) < 0);
+		if (!m.found)
+			return;
+		dev_info(m.found, "its NHI %s is going away; unbinding the service now\n",
+			 dev_name(nhi));
+		device_release_driver(m.found);
+		put_device(m.found);
+	}
+	pr_warn("NHI %s: services still bound after %u unbinds\n",
+		dev_name(nhi), i);
 }
 
 void tbv_services_stop(struct tbv_state *state)

@@ -16,11 +16,13 @@ directory.
 
 Not covered, as the smoke cannot run them: the RDMA core (registration,
 ib_dispatch_event(), the GID table, rdma_cm, ib_cm and the MAD layer),
-the PCI bus and reboot notifiers and a real NHI unbind or shutdown, RTNL
-and the netdev notifier, RCU and memory ordering (synchronize_rcu() only
-counts), the netdev attach and detach, the ACK timer and requester
-timeout that send a kept post again, and the workqueue that binds waiting
-QPs (tbv_qp_rebind_waiting() itself is run). The C half runs the
+the PCI bus and reboot notifiers and a real NHI unbind or shutdown
+(tbv_service_release_nhi() and the driver core under it: checked in the
+source only), RTNL and the netdev notifier, RCU and memory ordering
+(synchronize_rcu() only counts), the netdev attach and detach, the ACK
+timer and requester timeout that send a kept post again, and the
+workqueue that binds waiting QPs (tbv_qp_rebind_waiting() itself is
+run). The C half runs the
 decisions: tbv_unpost_send_decide(), tbv_read_requeue_decide(),
 tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
 tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked(),
@@ -448,6 +450,28 @@ MUTANTS = {
     'select-dest-routed-unfiltered': ('kernel/ibdev.c', [
         ("\t\t\t\t\t\t       tqp->rail_binding_counted,\n\t\t\t\t\t\t       NULL, true);",
          "\t\t\t\t\t\t       tqp->rail_binding_counted,\n\t\t\t\t\t\t       NULL, false);")]),
+    # NHI unbind: our services on it are unbound while it is mapped.
+    'nhi-unbind-no-service-release': ('kernel/ibdev.c', [
+        ("\ttbv_service_release_nhi(state, nhi);\n", "")]),
+    'nhi-unbind-release-before-mark': ('kernel/ibdev.c', [
+        ("\ttbv_ibdev_unregister_kept(state, nhi);\n\ttbv_service_release_nhi(state, nhi);\n",
+         "\ttbv_service_release_nhi(state, nhi);\n\ttbv_ibdev_unregister_kept(state, nhi);\n")]),
+    'nhi-unbind-no-late-kept': ('kernel/ibdev.c', [
+        ("\ttbv_service_release_nhi(state, nhi);\n\ttbv_ibdev_unregister_kept(state, nhi);\n",
+         "\ttbv_service_release_nhi(state, nhi);\n")]),
+    'service-release-unregistered-driver': ('kernel/service.c', [
+        ("\tif (!nhi || !state->services_registered)\n\t\treturn;", "\tif (!nhi)\n\t\treturn;")]),
+    'service-release-any-nhi': ('kernel/service.c', [
+        ("\tif (!xd || !xd->tb || !xd->tb->nhi || xd->tb->nhi->dev != m->nhi)\n\t\treturn 0;",
+         "\tif (!xd || !xd->tb || !xd->tb->nhi)\n\t\treturn 0;")]),
+    'service-release-leaks-ref': ('kernel/service.c', [
+        ("\t\tdevice_release_driver(m.found);\n\t\tput_device(m.found);\n",
+         "\t\tdevice_release_driver(m.found);\n")]),
+    'service-release-no-unbind': ('kernel/service.c', [
+        ("\t\tdevice_release_driver(m.found);\n", "")]),
+    'exit-services-before-notifier': ('kernel/main.c', [
+        ("\ttbv_ibdev_stop(&tbv_driver_state);\n\ttbv_services_stop(&tbv_driver_state);",
+         "\ttbv_services_stop(&tbv_driver_state);\n\ttbv_ibdev_stop(&tbv_driver_state);")]),
 }
 
 

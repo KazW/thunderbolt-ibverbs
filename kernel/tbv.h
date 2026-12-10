@@ -796,6 +796,7 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 int tbv_services_start(struct tbv_state *state, bool bind_services,
 		       const struct tbv_service_config *service_cfg);
 void tbv_services_stop(struct tbv_state *state);
+void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi);
 int tbv_native_control_start(struct tbv_state *state);
 void tbv_native_control_stop(struct tbv_state *state);
 const char *tbv_native_control_mode_name(const struct tbv_state *state);
