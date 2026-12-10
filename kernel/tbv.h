@@ -768,7 +768,8 @@ struct tbv_state {
 	 */
 	struct mutex service_release_lock;
 	/*
-	 * PCI devices whose driver is unbinding (service.c): marked at
+	 * NHIs (PCI devices of the thunderbolt core's driver) whose driver is
+	 * unbinding (service.c); no other PCI device takes a slot. Marked at
 	 * BUS_NOTIFY_UNBIND_DRIVER (or DEL_DEVICE), before our services on
 	 * an NHI are released, and cleared at UNBOUND_DRIVER (or
 	 * REMOVED_DEVICE, or a bind of the device again). A probe refuses a

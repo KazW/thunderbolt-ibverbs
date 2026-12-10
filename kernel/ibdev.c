@@ -13894,8 +13894,9 @@ static void tbv_ibdev_unregister_kept(struct tbv_state *state,
 
 /*
  * The driver of NHI @nhi is about to unbind (driver unbind, PCI removal,
- * thunderbolt unload): from the PCI bus notifier (service.c), for any PCI
- * device, with register_verbs=0 too (state->ibdevs is then empty). Every
+ * thunderbolt unload): from the PCI bus notifier (service.c), for an NHI
+ * (tbv_pci_dev_is_nhi()), with register_verbs=0 too (state->ibdevs is
+ * then empty). Every
  * device of the NHI is marked so it is not kept when its link goes, and
  * the ones already kept without a link go now, while the NHI is bound.
  * Then our services on the NHI's XDomains are unbound

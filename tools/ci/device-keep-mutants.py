@@ -594,6 +594,16 @@ MUTANTS = {
     'probe-nhi-driver-before-flags': ('kernel/service.c', [
         ("\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n",
          "\tif (xd->tb && xd->tb->nhi && !READ_ONCE(xd->tb->nhi->dev->driver))\n\t\treturn -ENODEV;\n\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n")]),
+    # Review 5, finding 5: only NHIs are marked.
+    'mark-any-pci-device': ('kernel/service.c', [
+        ("\t\tif (!tbv_pci_dev_is_nhi(dev))\n\t\t\treturn false;\n", "\t\t(void)tbv_pci_dev_is_nhi;\n")]),
+    'nhi-is-any-bound-device': ('kernel/service.c', [
+        ("\treturn drv && drv->name && !strcmp(drv->name, TBV_NHI_DRIVER_NAME);", "\treturn drv;")]),
+    'nhi-is-driverless-device': ('kernel/service.c', [
+        ("\treturn drv && drv->name && !strcmp(drv->name, TBV_NHI_DRIVER_NAME);",
+         "\treturn !drv || (drv->name && !strcmp(drv->name, TBV_NHI_DRIVER_NAME));")]),
+    'nhi-is-other-name': ('kernel/service.c', [
+        ("#define TBV_NHI_DRIVER_NAME\t\"thunderbolt\"", "#define TBV_NHI_DRIVER_NAME\t\"thunderbolt_nhi\"")]),
     'probe-ignores-unbinding': ('kernel/service.c', [
         ("\tif (tbv_nhi_is_unbinding(state, *nhi))\n\t\treturn -ENODEV;\n", "")]),
     'probe-no-recheck': ('kernel/service.c', [

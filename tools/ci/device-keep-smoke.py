@@ -2558,6 +2558,8 @@ svc_body = funcs(service_c, (
     # Review 4, finding 5: the NHI unbinding marks.
     'tbv_nhi_mark_unbinding', 'tbv_nhi_clear_unbinding',
     'tbv_nhi_is_unbinding', 'tbv_nhi_note_event',
+    # Review 5, finding 5: only NHIs are marked.
+    'tbv_pci_dev_is_nhi',
 )) + '\n\n' + funcs(peer_c, (
     # Review 4, finding 3: a rail's removal while its NHI unbinds.
     'tbv_peer_nhi_teardown_pending', 'tbv_peer_remove_hands_off',
@@ -2567,7 +2569,10 @@ svc_body = funcs(service_c, (
 ))
 rail_remove_wait = re.search(r'^#define TBV_RAIL_REMOVE_WAIT_MS\s+\d+$', peer_c, re.M).group(0)
 nhi_unbinding_max = re.search(r'^#define TBV_NHI_UNBINDING_MAX \d+$', tbv_h, re.M).group(0)
-svc_decls = re.search(r'^struct tbv_service_nhi_match \{[\s\S]*?^\};', service_c, re.M).group(0)
+svc_decls = '\n'.join((
+    re.search(r'^struct tbv_service_nhi_match \{[\s\S]*?^\};', service_c, re.M).group(0),
+    re.search(r'^#define TBV_NHI_DRIVER_NAME\t"[^"\n]*"$', service_c, re.M).group(0),
+))
 
 svc_shim = r'''
 #include <assert.h>
@@ -2933,6 +2938,8 @@ static void test_unbinding_mark(void)
 	 * are still released. A slot cleared is taken again.
 	 */
 	setup();
+	for (i = 0; i < TBV_NHI_UNBINDING_MAX; i++)
+		others[i] = (struct device){ .driver = &nhi_driver };
 	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_DEL_DEVICE, &nhi[0]));
 	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[0]));
 	for (i = 0; i + 1 < TBV_NHI_UNBINDING_MAX; i++)
@@ -2948,6 +2955,47 @@ static void test_unbinding_mark(void)
 	assert(tbv_nhi_is_unbinding(&state, &nhi[1]));
 	assert(tbv_nhi_is_unbinding(&state, &others[1]) && tbv_nhi_is_unbinding(&state, &nhi[0]));
 	assert(!state.nhi_unbinding_lock.held);
+}
+
+/*
+ * Review 5, finding 5: only an NHI (bound to the thunderbolt core's PCI
+ * driver) is marked and released. Other PCI devices' unbinds take no
+ * slot, so any number of them leave room for an NHI's mark.
+ */
+static void test_unbinding_nhis_only(void)
+{
+	static struct device_driver xhci = { .name = "xhci_hcd" };
+	static struct device_driver nameless;
+	static struct device pci[TBV_NHI_UNBINDING_MAX + 1];
+	struct device *found;
+	unsigned int i;
+
+	setup();
+	for (i = 0; i < TBV_NHI_UNBINDING_MAX + 1; i++)
+		pci[i] = (struct device){ .driver = &xhci };
+	for (i = 0; i < TBV_NHI_UNBINDING_MAX + 1; i++) {
+		assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &pci[i]));
+		assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_DEL_DEVICE, &pci[i]));
+		assert(!tbv_nhi_is_unbinding(&state, &pci[i]));
+	}
+	/* No driver (removed after an unbind), or one without a name. */
+	pci[0].driver = NULL;
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_DEL_DEVICE, &pci[0]));
+	pci[0].driver = &nameless;
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &pci[0]));
+	assert(!tbv_nhi_is_unbinding(&state, &pci[0]));
+	/* Every slot is still free for NHIs. */
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[0]));
+	assert(tbv_nhi_is_unbinding(&state, &nhi[0]));
+	assert(tbv_service_probe_check(&state, &xds[0], &found) == -ENODEV);
+	for (i = 0; i < TBV_NHI_UNBINDING_MAX; i++)
+		if (!state.nhi_unbinding[i])
+			break;
+	assert(i < TBV_NHI_UNBINDING_MAX);
+	assert(!state.nhi_unbinding_lock.held);
+	/* Their clear events change nothing. */
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_UNBOUND_DRIVER, &pci[1]));
+	assert(tbv_nhi_is_unbinding(&state, &nhi[0]));
 }
 
 static void test_rail_removal(void)
@@ -3036,9 +3084,10 @@ int main(void)
 	test_probe_check();
 	test_release_nhi();
 	test_unbinding_mark();
+	test_unbinding_nhis_only();
 	test_rail_removal();
 	test_tunnel_check();
-	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again, or whose driver is gone; the NHI release unbinds only our services on that NHI's live XDomains, waits for a probe under way on one (unbinding it if it bound, after its unwind if it saw the mark), leaves other drivers' alone, and walks nothing once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before; native work enables no tunnel once its rail is stopped or removing, and retries none)");
+	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again, or whose driver is gone; only NHIs' unbinds are marked and released, so no other PCI device takes a slot; the NHI release unbinds only our services on that NHI's live XDomains, waits for a probe under way on one (unbinding it if it bound, after its unwind if it saw the mark), leaves other drivers' alone, and walks nothing once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before; native work enables no tunnel once its rail is stopped or removing, and retries none)");
 	return 0;
 }
 '''

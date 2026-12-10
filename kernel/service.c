@@ -666,12 +666,30 @@ void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi)
 	mutex_unlock(&state->service_release_lock);
 }
 
+/* The thunderbolt core's PCI driver for NHIs (nhi_driver, not exported). */
+#define TBV_NHI_DRIVER_NAME	"thunderbolt"
+
+/*
+ * Whether PCI device @dev is an NHI: bound to the thunderbolt core's
+ * driver. Asked at BUS_NOTIFY_UNBIND_DRIVER and BUS_NOTIFY_DEL_DEVICE,
+ * before the driver core clears dev->driver; the driver it points to is
+ * the core's own, registered as long as a device is bound to it.
+ */
+static bool tbv_pci_dev_is_nhi(const struct device *dev)
+{
+	const struct device_driver *drv = READ_ONCE(dev->driver);
+
+	return drv && drv->name && !strcmp(drv->name, TBV_NHI_DRIVER_NAME);
+}
+
 /*
  * Notes PCI bus event @action of @dev in the unbinding marks. Returns
- * whether @dev's driver is about to unbind (BUS_NOTIFY_UNBIND_DRIVER, or
- * BUS_NOTIFY_DEL_DEVICE before a removed device's), marked first so no
- * probe binds on it from here on; the mark goes once the driver has
- * unbound, the device is gone, or a driver binds it again.
+ * whether @dev is an NHI whose driver is about to unbind
+ * (BUS_NOTIFY_UNBIND_DRIVER, or BUS_NOTIFY_DEL_DEVICE before a removed
+ * device's), marked first so no probe binds on it from here on; the mark
+ * goes once the driver has unbound, the device is gone, or a driver binds
+ * it again. Other PCI devices are neither marked (they would take the
+ * slots an NHI needs) nor released.
  */
 static bool tbv_nhi_note_event(struct tbv_state *state, unsigned long action,
 			       struct device *dev)
@@ -679,14 +697,17 @@ static bool tbv_nhi_note_event(struct tbv_state *state, unsigned long action,
 	switch (action) {
 	case BUS_NOTIFY_DEL_DEVICE:
 	case BUS_NOTIFY_UNBIND_DRIVER:
+		if (!tbv_pci_dev_is_nhi(dev))
+			return false;
 		if (!tbv_nhi_mark_unbinding(state, dev))
-			pr_warn_ratelimited("%s: over %d PCI driver unbinds at once; a service may bind on it until its XDomains go\n",
+			pr_warn_ratelimited("%s: over %d NHI unbinds at once; a service may bind on it until its XDomains go\n",
 					    dev_name(dev),
 					    TBV_NHI_UNBINDING_MAX);
 		return true;
 	case BUS_NOTIFY_BIND_DRIVER:
 	case BUS_NOTIFY_UNBOUND_DRIVER:
 	case BUS_NOTIFY_REMOVED_DEVICE:
+		/* dev->driver may be gone already: cleared whatever it is. */
 		tbv_nhi_clear_unbinding(state, dev);
 		return false;
 	default:
@@ -701,11 +722,11 @@ static bool tbv_nhi_note_event(struct tbv_state *state, unsigned long action,
  * unmapped: the NHI is marked unbinding (tbv_nhi_note_event()), then our
  * services on it and its ib_devices go (tbv_ibdev_nhi_unbinding()), and
  * the removals of its rails finished in the background end
- * (tbv_peer_wait_nhi_teardowns()). Any
- * PCI device's unbind comes here; only an NHI with services or devices of
- * ours has anything to undo. Registered and removed with no lock of ours
- * held: the callback takes rail_register_lock and service_release_lock
- * under the bus notifier's rwsem.
+ * (tbv_peer_wait_nhi_teardowns()). Every PCI device's unbind comes here;
+ * only an NHI's (tbv_pci_dev_is_nhi()) is marked and released. Registered
+ * and removed with no lock of ours held: the callback takes
+ * rail_register_lock and service_release_lock under the bus notifier's
+ * rwsem.
  */
 static int tbv_service_nhi_event(struct notifier_block *nb,
 				 unsigned long action, void *data)
