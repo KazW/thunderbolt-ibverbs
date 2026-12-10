@@ -21,6 +21,7 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 	mutex_init(&state->rail_register_lock);
 	mutex_init(&state->ibdev_netdev_lock);
 	mutex_init(&state->service_release_lock);
+	spin_lock_init(&state->nhi_unbinding_lock);
 	INIT_LIST_HEAD(&state->peers);
 	INIT_LIST_HEAD(&state->configured_links);
 	/*

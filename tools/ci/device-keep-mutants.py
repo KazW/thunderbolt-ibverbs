@@ -355,8 +355,8 @@ MUTANTS = {
         ("\t\tqueue_work(state->workqueue, &state->ibdev_unpark_work);\n\treturn ret;",
          "\t\tret = ret;\n\treturn ret;")]),
     'nhi-unbind-ignored': ('kernel/service.c', [
-        ("if (action == BUS_NOTIFY_UNBIND_DRIVER ||\n\t    action == BUS_NOTIFY_DEL_DEVICE)",
-         "if (action == BUS_NOTIFY_DEL_DEVICE)")]),
+        ("\tcase BUS_NOTIFY_DEL_DEVICE:\n\tcase BUS_NOTIFY_UNBIND_DRIVER:\n",
+         "\tcase BUS_NOTIFY_DEL_DEVICE:\n")]),
     'stop-keeps-nhi-notifier': ('kernel/service.c', [
         ("\t\tbus_unregister_notifier(&pci_bus_type, &state->nhi_nb);\n", "")]),
     'hw-stats-unlocked': ('kernel/ibdev.c', [
@@ -512,8 +512,8 @@ MUTANTS = {
         ("\tret = tbv_service_probe_check(tbv_service_state, xd, &nhi);\n\tif (ret) {",
          "\tret = 0;\n\tif (!tbv_service_native_domain_allowed(tbv_service_state, xd)) {")]),
     'probe-check-domain-first': ('kernel/service.c', [
-        ("\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;",
-         "\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;\n\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;")]),
+        ("\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n",
+         "\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;\n\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n")]),
     'probe-check-ignores-domain': ('kernel/service.c', [
         ("\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;\n\treturn 0;",
          "\treturn 0;")]),
@@ -563,6 +563,38 @@ MUTANTS = {
         ("\t\tif (!m.found)\n\t\t\tgoto out;", "\t\tif (!m.found)\n\t\t\treturn;")]),
     'lists-initialized-with-verbs-only': ('kernel/core.c', [
         ("\tINIT_LIST_HEAD(&state->ibdevs);\n", "")]),
+    # Review 4, finding 5: an NHI marked unbinding takes no new service.
+    'probe-ignores-unbinding': ('kernel/service.c', [
+        ("\tif (tbv_nhi_is_unbinding(state, *nhi))\n\t\treturn -ENODEV;\n", "")]),
+    'probe-no-recheck': ('kernel/service.c', [
+        ("\tif (tbv_nhi_is_unbinding(tbv_service_state, nhi)) {", "\tif (0) {")]),
+    'notifier-releases-unmarked': ('kernel/service.c', [
+        ("\tif (tbv_nhi_note_event(state, action, data))\n\t\ttbv_ibdev_nhi_unbinding(state, data);",
+         "\tif (action == BUS_NOTIFY_UNBIND_DRIVER || action == BUS_NOTIFY_DEL_DEVICE)\n\t\ttbv_ibdev_nhi_unbinding(state, data);")]),
+    'unbinding-not-marked': ('kernel/service.c', [
+        ("\t\tif (!tbv_nhi_mark_unbinding(state, dev))\n",
+         "\t\tif ((void)tbv_nhi_mark_unbinding, 0)\n")]),
+    'unbinding-del-not-released': ('kernel/service.c', [
+        ("\tcase BUS_NOTIFY_DEL_DEVICE:\n\tcase BUS_NOTIFY_UNBIND_DRIVER:\n",
+         "\tcase BUS_NOTIFY_UNBIND_DRIVER:\n")]),
+    'unbinding-kept-after-unbound': ('kernel/service.c', [
+        ("\tcase BUS_NOTIFY_UNBOUND_DRIVER:\n", "")]),
+    'unbinding-kept-after-bind': ('kernel/service.c', [
+        ("\tcase BUS_NOTIFY_BIND_DRIVER:\n", "")]),
+    'unbinding-kept-after-removal': ('kernel/service.c', [
+        ("\tcase BUS_NOTIFY_REMOVED_DEVICE:\n", "")]),
+    'unbinding-cleared-on-bound': ('kernel/service.c', [
+        ("\tcase BUS_NOTIFY_BIND_DRIVER:\n", "\tcase BUS_NOTIFY_BIND_DRIVER:\n\tcase BUS_NOTIFY_BOUND_DRIVER:\n")]),
+    'unbinding-event-not-released': ('kernel/service.c', [
+        ("\t\t\t\t\t    TBV_NHI_UNBINDING_MAX);\n\t\treturn true;", "\t\t\t\t\t    TBV_NHI_UNBINDING_MAX);\n\t\treturn false;")]),
+    'unbinding-marks-twice': ('kernel/service.c', [
+        ("\t\tif (state->nhi_unbinding[i] == dev) {\n\t\t\tmarked = true;\n\t\t\tbreak;\n\t\t}\n", "")]),
+    'unbinding-overwrites-when-full': ('kernel/service.c', [
+        ("\tif (!marked && slot < TBV_NHI_UNBINDING_MAX) {", "\tif (!marked) {\n\t\tslot %= TBV_NHI_UNBINDING_MAX;")]),
+    'unbinding-any-device': ('kernel/service.c', [
+        ("\t\tfound = state->nhi_unbinding[i] == nhi;", "\t\tfound = state->nhi_unbinding[i] != NULL;")]),
+    'unbinding-clear-keeps-slot': ('kernel/service.c', [
+        ("\t\t\tstate->nhi_unbinding[i] = NULL;", "\t\t\tbreak;")]),
 }
 
 

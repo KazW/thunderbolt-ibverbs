@@ -634,6 +634,9 @@ struct tbv_mad_src {
 	bool used;
 };
 
+/* PCI devices whose driver unbinds at once that tbv_state can mark. */
+#define TBV_NHI_UNBINDING_MAX 8
+
 struct tbv_state {
 	struct tbv_config cfg;
 	/* Multi-hop routing (route.c); set from core init to exit. */
@@ -744,6 +747,18 @@ struct tbv_state {
 	 */
 	struct mutex service_release_lock;
 	/*
+	 * PCI devices whose driver is unbinding (service.c): marked at
+	 * BUS_NOTIFY_UNBIND_DRIVER (or DEL_DEVICE), before our services on
+	 * an NHI are released, and cleared at UNBOUND_DRIVER (or
+	 * REMOVED_DEVICE, or a bind of the device again). A probe refuses a
+	 * service on a marked NHI (tbv_service_probe_check()): between the
+	 * release and the NHI's remove() taking its XDomains down, nothing
+	 * else stops it. Compared, never dereferenced. Under
+	 * nhi_unbinding_lock, taken with no other lock of ours inside it.
+	 */
+	spinlock_t nhi_unbinding_lock;
+	struct device *nhi_unbinding[TBV_NHI_UNBINDING_MAX];
+	/*
 	 * Reboot notifier: at restart, halt, power off and kexec, ib_devices
 	 * are no longer kept without a link, and the kept ones are
 	 * unregistered (ibdev.c). From tbv_ibdev_start() to tbv_ibdev_stop().
@@ -811,6 +826,7 @@ int tbv_services_start(struct tbv_state *state, bool bind_services,
 void tbv_services_stop(struct tbv_state *state);
 void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi);
 void tbv_ibdev_nhi_unbinding(struct tbv_state *state, struct device *nhi);
+bool tbv_nhi_is_unbinding(struct tbv_state *state, const struct device *nhi);
 int tbv_native_control_start(struct tbv_state *state);
 void tbv_native_control_stop(struct tbv_state *state);
 const char *tbv_native_control_mode_name(const struct tbv_state *state);

@@ -160,9 +160,9 @@ assert re.search(r'tbv_ibdev_rail_event\(state, rail, false\);\s*/\*[\s\S]*?\*/\
 # The NHI's driver unbind (before its remove()) ends the keeping and
 # unbinds our services on it.
 nhi_event = func(service_c, 'tbv_service_nhi_event')
-assert 'action == BUS_NOTIFY_UNBIND_DRIVER' in nhi_event and \
-    'tbv_ibdev_nhi_unbinding(state, data);' in nhi_event, \
-    'service.c: the NHI unbind notifier'
+assert re.search(r'if \(tbv_nhi_note_event\(state, action, data\)\)\s*'
+                 r'tbv_ibdev_nhi_unbinding\(state, data\);', nhi_event), \
+    'service.c: the NHI unbind notifier marks the NHI, then releases what is on it'
 unbinding = func(ibdev, 'tbv_ibdev_nhi_unbinding')
 # What it marks and picks runs in the C (tbv_ibdev_next_kept_locked()).
 start = func(ibdev, 'tbv_ibdev_start')
@@ -313,6 +313,11 @@ assert 'xd->' not in probe[:probe_check_at] and \
     probe_check_at < at(probe, 'binding = kzalloc(', 'probe') and \
     re.search(r'ret = tbv_service_probe_check\(tbv_service_state, xd, &nhi\);\s*if \(ret\) \{[^}]*return ret;', probe), \
     'service.c: the probe checks the XDomain before it reads it or binds'
+# Review 4, finding 5: the probe asks again once set up, as a mark that came
+# meanwhile found nothing of it to release; and it unwinds.
+assert re.search(r'if \(tbv_nhi_is_unbinding\(tbv_service_state, nhi\)\) \{[^}]*'
+                 r'ret = -ENODEV;\s*goto err_remove_rail;\s*\}\s*binding->peer = peer;', probe), \
+    'service.c: the probe refuses an NHI marked unbinding while it ran'
 probe_check = func(service_c, 'tbv_service_probe_check')
 assert re.search(r'\{\s*\*nhi = tbv_service_xd_nhi\(xd\);\s*if \(!\*nhi\)\s*return -ENODEV;', probe_check) and \
     at(probe_check, 'if (!*nhi)', 'probe check') < at(probe_check, 'tbv_service_native_domain_allowed(', 'probe check'), \
@@ -2416,7 +2421,11 @@ svc_body = funcs(service_c, (
     'tbv_service_xd_nhi', 'tbv_service_native_domain_allowed',
     'tbv_service_probe_check', 'tbv_service_match_nhi',
     'tbv_service_release_nhi',
+    # Review 4, finding 5: the NHI unbinding marks.
+    'tbv_nhi_mark_unbinding', 'tbv_nhi_clear_unbinding',
+    'tbv_nhi_is_unbinding', 'tbv_nhi_note_event',
 ))
+nhi_unbinding_max = re.search(r'^#define TBV_NHI_UNBINDING_MAX \d+$', tbv_h, re.M).group(0)
 svc_decls = '\n'.join((
     re.search(r'^struct tbv_service_nhi_match \{[\s\S]*?^\};', service_c, re.M).group(0),
     re.search(r'^#define TBV_SERVICE_RELEASE_MAX\s+\d+$', service_c, re.M).group(0),
@@ -2437,6 +2446,7 @@ typedef uint32_t u32;
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
 SHIM void tbv_smoke_log(const char *fmt, ...) { (void)fmt; }
 #define pr_warn(...) tbv_smoke_log(__VA_ARGS__)
+#define pr_warn_ratelimited(...) tbv_smoke_log(__VA_ARGS__)
 #define dev_info(d, ...) ((void)(d), tbv_smoke_log(__VA_ARGS__))
 /* A warning fails the run. */
 #define WARN_ON_ONCE(c) assert(!(c))
@@ -2444,6 +2454,20 @@ SHIM void tbv_smoke_log(const char *fmt, ...) { (void)fmt; }
 struct mutex { int held; };
 SHIM void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
 SHIM void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
+typedef struct { int held; } spinlock_t;
+SHIM void spin_lock(spinlock_t *l) { assert(!l->held); l->held = 1; }
+SHIM void spin_unlock(spinlock_t *l) { assert(l->held); l->held = 0; }
+enum bus_notifier_event {
+	BUS_NOTIFY_ADD_DEVICE,
+	BUS_NOTIFY_DEL_DEVICE,
+	BUS_NOTIFY_REMOVED_DEVICE,
+	BUS_NOTIFY_BIND_DRIVER,
+	BUS_NOTIFY_BOUND_DRIVER,
+	BUS_NOTIFY_UNBIND_DRIVER,
+	BUS_NOTIFY_UNBOUND_DRIVER,
+	BUS_NOTIFY_DRIVER_NOT_BOUND,
+};
+@NHI_UNBINDING_MAX@
 struct device_driver { bool registered; };
 /* refs: references beyond the device's own. */
 struct device { int refs; struct device_driver *driver; };
@@ -2463,6 +2487,8 @@ struct tbv_state {
 	u32 native_domain_mask;
 	bool services_registered;
 	struct mutex service_release_lock;
+	spinlock_t nhi_unbinding_lock;
+	struct device *nhi_unbinding[TBV_NHI_UNBINDING_MAX];
 };
 static struct tbv_state state;
 /*
@@ -2604,12 +2630,79 @@ static void test_release_nhi(void)
 	assert(!walks && !nreleased);
 }
 
+static void test_unbinding_mark(void)
+{
+	static struct device others[TBV_NHI_UNBINDING_MAX];
+	struct device *found;
+	unsigned int i;
+
+	/* NHI 0's driver begins to unbind: marked before anything goes. */
+	setup();
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[0]));
+	assert(!state.nhi_unbinding_lock.held);
+	assert(tbv_nhi_is_unbinding(&state, &nhi[0]));
+	assert(!tbv_nhi_is_unbinding(&state, &nhi[1]));
+	assert(!tbv_nhi_is_unbinding(&state, NULL));
+	assert(!state.nhi_unbinding_lock.held);
+	/*
+	 * A probe on it (after the release, before its remove() takes the
+	 * XDomains down) is refused; on the other NHI it binds.
+	 */
+	assert(tbv_service_probe_check(&state, &xds[0], &found) == -ENODEV);
+	assert(!tbv_service_probe_check(&state, &xds[2], &found) && found == &nhi[1]);
+	/* Other events change nothing and release nothing. */
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_BOUND_DRIVER, &nhi[0]));
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_ADD_DEVICE, &nhi[0]));
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_DRIVER_NOT_BOUND, &nhi[0]));
+	assert(tbv_nhi_is_unbinding(&state, &nhi[0]));
+	/* Unbound: cleared, and a probe (on a rebind's XDomains) binds. */
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_UNBOUND_DRIVER, &nhi[0]));
+	assert(!tbv_nhi_is_unbinding(&state, &nhi[0]));
+	assert(!tbv_service_probe_check(&state, &xds[0], &found) && found == &nhi[0]);
+
+	/* PCI removal: DEL_DEVICE, then UNBIND_DRIVER; REMOVED_DEVICE clears. */
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_DEL_DEVICE, &nhi[1]));
+	assert(tbv_nhi_is_unbinding(&state, &nhi[1]));
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[1]));
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_REMOVED_DEVICE, &nhi[1]));
+	assert(!tbv_nhi_is_unbinding(&state, &nhi[1]));
+	/* A driver binding the device again clears it too. */
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[1]));
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_BIND_DRIVER, &nhi[1]));
+	assert(!tbv_nhi_is_unbinding(&state, &nhi[1]));
+	assert(!state.nhi_unbinding_lock.held);
+
+	/*
+	 * One slot per device (DEL_DEVICE and UNBIND_DRIVER of NHI 0 take
+	 * one). All taken: NHI 1 goes unmarked, but its services and devices
+	 * are still released. A slot cleared is taken again.
+	 */
+	setup();
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_DEL_DEVICE, &nhi[0]));
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[0]));
+	for (i = 0; i + 1 < TBV_NHI_UNBINDING_MAX; i++)
+		assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &others[i]));
+	for (i = 0; i + 1 < TBV_NHI_UNBINDING_MAX; i++)
+		assert(tbv_nhi_is_unbinding(&state, &others[i]));
+	assert(tbv_nhi_is_unbinding(&state, &nhi[0]));
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[1]));
+	assert(!tbv_nhi_is_unbinding(&state, &nhi[1]));
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_UNBOUND_DRIVER, &others[0]));
+	assert(!tbv_nhi_is_unbinding(&state, &others[0]));
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[1]));
+	assert(tbv_nhi_is_unbinding(&state, &nhi[1]));
+	assert(tbv_nhi_is_unbinding(&state, &others[1]) && tbv_nhi_is_unbinding(&state, &nhi[0]));
+	assert(!state.nhi_unbinding_lock.held);
+}
+
 int main(void)
 {
 	test_probe_check();
 	test_release_nhi();
-	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read; the NHI release unbinds only our services on that NHI's live XDomains, and none once our driver is unregistered)");
+	test_unbinding_mark();
+	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, and none once our driver is unregistered)");
 	return 0;
 }
 '''
-run_c('device-keep-service', svc_shim + svc_decls + '\n' + svc_body + svc_test)
+run_c('device-keep-service', svc_shim.replace('@NHI_UNBINDING_MAX@', nhi_unbinding_max) +
+      svc_decls + '\n' + svc_body + svc_test)

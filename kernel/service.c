@@ -12,6 +12,7 @@
 #include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/thunderbolt.h>
 #include <linux/uuid.h>
@@ -124,10 +125,69 @@ static u32 tbv_service_path_id(const struct tb_service *svc,
 }
 
 /*
+ * Marks @dev's driver as unbinding (state->nhi_unbinding), once: a PCI
+ * removal sends BUS_NOTIFY_DEL_DEVICE, then UNBIND_DRIVER. Returns whether
+ * @dev is marked; not when every slot is taken (that many unbinds at
+ * once).
+ */
+static bool tbv_nhi_mark_unbinding(struct tbv_state *state,
+				   struct device *dev)
+{
+	unsigned int slot = TBV_NHI_UNBINDING_MAX;
+	bool marked = false;
+	unsigned int i;
+
+	spin_lock(&state->nhi_unbinding_lock);
+	for (i = 0; i < TBV_NHI_UNBINDING_MAX; i++) {
+		if (state->nhi_unbinding[i] == dev) {
+			marked = true;
+			break;
+		}
+		if (!state->nhi_unbinding[i] && slot == TBV_NHI_UNBINDING_MAX)
+			slot = i;
+	}
+	if (!marked && slot < TBV_NHI_UNBINDING_MAX) {
+		state->nhi_unbinding[slot] = dev;
+		marked = true;
+	}
+	spin_unlock(&state->nhi_unbinding_lock);
+	return marked;
+}
+
+static void tbv_nhi_clear_unbinding(struct tbv_state *state,
+				    const struct device *dev)
+{
+	unsigned int i;
+
+	spin_lock(&state->nhi_unbinding_lock);
+	for (i = 0; i < TBV_NHI_UNBINDING_MAX; i++)
+		if (state->nhi_unbinding[i] == dev)
+			state->nhi_unbinding[i] = NULL;
+	spin_unlock(&state->nhi_unbinding_lock);
+}
+
+/* Whether the driver of NHI @nhi is unbinding (tbv_nhi_mark_unbinding()). */
+bool tbv_nhi_is_unbinding(struct tbv_state *state, const struct device *nhi)
+{
+	bool found = false;
+	unsigned int i;
+
+	if (!nhi)
+		return false;
+	spin_lock(&state->nhi_unbinding_lock);
+	for (i = 0; i < TBV_NHI_UNBINDING_MAX && !found; i++)
+		found = state->nhi_unbinding[i] == nhi;
+	spin_unlock(&state->nhi_unbinding_lock);
+	return found;
+}
+
+/*
  * Whether a probe may bind a service on @xd, before anything of it but its
  * flags is read: not once @xd is unplugged or being removed (its domain
- * may be freed, tbv_service_xd_nhi()), and only on an allowed domain.
- * Returns 0 with the XDomain's NHI in @nhi, else -ENODEV.
+ * may be freed, tbv_service_xd_nhi()), nor while its NHI's driver is
+ * unbinding (between the release of our services on it and its remove(),
+ * tbv_nhi_is_unbinding()), and only on an allowed domain. Returns 0 with
+ * the XDomain's NHI in @nhi, else -ENODEV.
  */
 static int tbv_service_probe_check(struct tbv_state *state,
 				   const struct tb_xdomain *xd,
@@ -135,6 +195,8 @@ static int tbv_service_probe_check(struct tbv_state *state,
 {
 	*nhi = tbv_service_xd_nhi(xd);
 	if (!*nhi)
+		return -ENODEV;
+	if (tbv_nhi_is_unbinding(state, *nhi))
 		return -ENODEV;
 	if (!tbv_service_native_domain_allowed(state, xd))
 		return -ENODEV;
@@ -165,7 +227,7 @@ static int tbv_service_probe(struct tb_service *svc,
 
 	ret = tbv_service_probe_check(tbv_service_state, xd, &nhi);
 	if (ret) {
-		dev_dbg(&svc->dev, "not bound: its XDomain is going away or its domain is not allowed\n");
+		dev_dbg(&svc->dev, "not bound: its XDomain or NHI is going away, or its domain is not allowed\n");
 		return ret;
 	}
 
@@ -220,6 +282,20 @@ static int tbv_service_probe(struct tb_service *svc,
 				tbv_native_control_queue_rail(tbv_service_state,
 							      rail);
 		}
+	}
+
+	/*
+	 * The NHI's driver began to unbind while this probe ran: its release
+	 * may have walked our bound services before this one is listed, so
+	 * undo it here. A mark set after this check and before the driver
+	 * core lists the service is still missed: a short window with no
+	 * sleep in it.
+	 */
+	if (tbv_nhi_is_unbinding(tbv_service_state, nhi)) {
+		dev_info(&svc->dev, "its NHI %s is going away; not binding\n",
+			 dev_name(nhi));
+		ret = -ENODEV;
+		goto err_remove_rail;
 	}
 
 	binding->peer = peer;
@@ -555,23 +631,50 @@ out:
 }
 
 /*
+ * Notes PCI bus event @action of @dev in the unbinding marks. Returns
+ * whether @dev's driver is about to unbind (BUS_NOTIFY_UNBIND_DRIVER, or
+ * BUS_NOTIFY_DEL_DEVICE before a removed device's), marked first so no
+ * probe binds on it from here on; the mark goes once the driver has
+ * unbound, the device is gone, or a driver binds it again.
+ */
+static bool tbv_nhi_note_event(struct tbv_state *state, unsigned long action,
+			       struct device *dev)
+{
+	switch (action) {
+	case BUS_NOTIFY_DEL_DEVICE:
+	case BUS_NOTIFY_UNBIND_DRIVER:
+		if (!tbv_nhi_mark_unbinding(state, dev))
+			pr_warn_ratelimited("%s: over %d PCI driver unbinds at once; a service may bind on it until its XDomains go\n",
+					    dev_name(dev),
+					    TBV_NHI_UNBINDING_MAX);
+		return true;
+	case BUS_NOTIFY_BIND_DRIVER:
+	case BUS_NOTIFY_UNBOUND_DRIVER:
+	case BUS_NOTIFY_REMOVED_DEVICE:
+		tbv_nhi_clear_unbinding(state, dev);
+		return false;
+	default:
+		return false;
+	}
+}
+
+/*
  * PCI bus events. BUS_NOTIFY_UNBIND_DRIVER comes before a driver's
  * remove() (and BUS_NOTIFY_DEL_DEVICE before a removed device's), so for
  * an NHI before nhi_remove() takes the domain down and its BAR is
- * unmapped: our services on it and its ib_devices go now
- * (tbv_ibdev_nhi_unbinding()). Any PCI device's unbind comes here; only
- * an NHI with services or devices of ours has anything to undo.
- * Registered and removed with no lock of ours held: the callback takes
- * rail_register_lock and service_release_lock under the bus notifier's
- * rwsem.
+ * unmapped: the NHI is marked unbinding (tbv_nhi_note_event()), then our
+ * services on it and its ib_devices go (tbv_ibdev_nhi_unbinding()). Any
+ * PCI device's unbind comes here; only an NHI with services or devices of
+ * ours has anything to undo. Registered and removed with no lock of ours
+ * held: the callback takes rail_register_lock and service_release_lock
+ * under the bus notifier's rwsem.
  */
 static int tbv_service_nhi_event(struct notifier_block *nb,
 				 unsigned long action, void *data)
 {
 	struct tbv_state *state = container_of(nb, struct tbv_state, nhi_nb);
 
-	if (action == BUS_NOTIFY_UNBIND_DRIVER ||
-	    action == BUS_NOTIFY_DEL_DEVICE)
+	if (tbv_nhi_note_event(state, action, data))
 		tbv_ibdev_nhi_unbinding(state, data);
 	return NOTIFY_DONE;
 }
