@@ -724,12 +724,25 @@ struct tbv_state {
 	/* Binds QPs waiting without a rail to a link that came up (ibdev.c). */
 	struct work_struct ibdev_unpark_work;
 	/*
-	 * PCI bus notifier: an NHI's driver unbind unregisters the ib_devices
-	 * of that NHI kept without a link (ibdev.c). From tbv_ibdev_start()
-	 * to tbv_ibdev_stop().
+	 * PCI bus notifier (service.c): an NHI's driver unbind unbinds our
+	 * services on its XDomains and unregisters the ib_devices of that NHI
+	 * (tbv_ibdev_nhi_unbinding()). Registered by tbv_services_start()
+	 * before our service driver, whenever services are bound, verbs or
+	 * not; removed by tbv_services_stop() after it.
 	 */
-	struct notifier_block ibdev_nhi_nb;
-	bool ibdev_nhi_nb_registered;
+	struct notifier_block nhi_nb;
+	bool nhi_nb_registered;
+	/*
+	 * Serializes the NHI release's walk over our service driver
+	 * (tbv_service_release_nhi()) with that driver's registration and
+	 * unregistration, which services_registered follows under it: a walk
+	 * never runs over a driver being registered or unregistered (its
+	 * private data not there yet, or freed), and an NHI unbind during
+	 * either waits for it and then unbinds every service it bound. Never
+	 * taken by a probe or remove: the driver core takes their device
+	 * lock under it.
+	 */
+	struct mutex service_release_lock;
 	/*
 	 * Reboot notifier: at restart, halt, power off and kexec, ib_devices
 	 * are no longer kept without a link, and the kept ones are
@@ -797,6 +810,7 @@ int tbv_services_start(struct tbv_state *state, bool bind_services,
 		       const struct tbv_service_config *service_cfg);
 void tbv_services_stop(struct tbv_state *state);
 void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi);
+void tbv_ibdev_nhi_unbinding(struct tbv_state *state, struct device *nhi);
 int tbv_native_control_start(struct tbv_state *state);
 void tbv_native_control_stop(struct tbv_state *state);
 const char *tbv_native_control_mode_name(const struct tbv_state *state);

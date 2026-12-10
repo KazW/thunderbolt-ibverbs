@@ -581,7 +581,7 @@ struct tbv_ibdev {
 	/* Being unregistered; under rail_register_lock and state->lock. */
 	bool dying;
 	/*
-	 * The NHI is a PCI device whose driver unbind state->ibdev_nhi_nb
+	 * The NHI is a PCI device whose driver unbind state->nhi_nb
 	 * watches (fixed), and that unbind has begun (rail_register_lock):
 	 * the device is kept without a link only while the first holds and
 	 * the second does not (tbv_ibdev_keeps_locked()).
@@ -13526,7 +13526,7 @@ static int tbv_ibdev_register_one(struct tbv_state *state,
 	dev->base.dev.parent = dma_device;
 	/* Valid while registered: the ib_device holds its parent. */
 	dev->nhi = dma_device;
-	dev->nhi_watched = state->ibdev_nhi_nb_registered &&
+	dev->nhi_watched = state->nhi_nb_registered &&
 			   dma_device && dma_device->bus == &pci_bus_type;
 	ret = tbv_ibdev_attach_netdev(dev);
 	if (ret) {
@@ -13862,16 +13862,17 @@ static void tbv_ibdev_unregister_kept(struct tbv_state *state,
 
 /*
  * The driver of NHI @nhi is about to unbind (driver unbind, PCI removal,
- * thunderbolt unload). Every device of the NHI is marked so it is not kept
- * when its link goes, and the ones already kept without a link go now,
- * while the NHI is bound. Then our services on the NHI's XDomains are
- * unbound (tbv_service_release_nhi()): their rails, rings and linked
- * devices go now too, as nhi_remove() does not remove the services on
- * every kernel. Last, a device registered meanwhile by a rail of the NHI
- * that came up after the marking, and kept since, goes as well.
+ * thunderbolt unload): from the PCI bus notifier (service.c), for any PCI
+ * device, with register_verbs=0 too (state->ibdevs is then empty). Every
+ * device of the NHI is marked so it is not kept when its link goes, and
+ * the ones already kept without a link go now, while the NHI is bound.
+ * Then our services on the NHI's XDomains are unbound
+ * (tbv_service_release_nhi()): their rails, rings and linked devices go
+ * now too, as nhi_remove() does not remove the services on every kernel.
+ * Last, a device registered meanwhile by a rail of the NHI that came up
+ * after the marking, and kept since, goes as well.
  */
-static void tbv_ibdev_nhi_unbinding(struct tbv_state *state,
-				    struct device *nhi)
+void tbv_ibdev_nhi_unbinding(struct tbv_state *state, struct device *nhi)
 {
 	tbv_ibdev_unregister_kept(state, nhi);
 	tbv_service_release_nhi(state, nhi);
@@ -13897,11 +13898,11 @@ static bool tbv_ibdev_reboot_locked(struct tbv_state *state)
 
 /*
  * The system is going down. nhi_pci_shutdown() removes the domain directly,
- * with no driver unbind for tbv_ibdev_nhi_event() to see, and the NHI of a
- * device kept without a link has no link of ours left to shut down: without
- * this, kept devices, and linked ones whose links go in the shutdown, would
- * stay registered past the NHI's shutdown, and their ULPs would get no
- * DEVICE_REMOVAL. Reboot notifiers run before device_shutdown(): keeping
+ * with no driver unbind for the NHI notifier (service.c) to see, and the
+ * NHI of a device kept without a link has no link of ours left to shut
+ * down: without this, kept devices, and linked ones whose links go in the
+ * shutdown, would stay registered past the NHI's shutdown, and their ULPs
+ * would get no DEVICE_REMOVAL. Reboot notifiers run before device_shutdown(): keeping
  * ends here, the devices kept now are unregistered, and the linked ones are
  * unregistered with their links, as before keeping existed.
  */
@@ -13918,24 +13919,6 @@ static int tbv_ibdev_reboot_event(struct notifier_block *nb,
 	if (was)
 		pr_info("system going down: ib_devices are no longer kept without a link\n");
 	tbv_ibdev_unregister_kept(state, NULL);
-	return NOTIFY_DONE;
-}
-
-/*
- * PCI bus events: BUS_NOTIFY_UNBIND_DRIVER comes before the NHI driver's
- * remove(), which takes the domain, its XDomains and so our services down.
- * Registered and removed with no lock of ours held: the callback takes
- * rail_register_lock under the bus notifier's rwsem.
- */
-static int tbv_ibdev_nhi_event(struct notifier_block *nb,
-			       unsigned long action, void *data)
-{
-	struct tbv_state *state =
-		container_of(nb, struct tbv_state, ibdev_nhi_nb);
-
-	if (action == BUS_NOTIFY_UNBIND_DRIVER ||
-	    action == BUS_NOTIFY_DEL_DEVICE)
-		tbv_ibdev_nhi_unbinding(state, data);
 	return NOTIFY_DONE;
 }
 
@@ -14334,8 +14317,6 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 	struct tbv_rail *catchup;
 	int ret;
 
-	INIT_LIST_HEAD(&state->ibdevs);
-	INIT_LIST_HEAD(&state->mad_ibdevs);
 	INIT_WORK(&state->ibdev_unpark_work, tbv_ibdev_unpark_work);
 	state->register_verbs = register_verbs;
 	if (!register_verbs)
@@ -14345,15 +14326,12 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 	if (ret)
 		return ret;
 
-	/* Before any device registers: nhi_watched is fixed then. */
-	state->ibdev_nhi_nb.notifier_call = tbv_ibdev_nhi_event;
-	if (!bus_register_notifier(&pci_bus_type, &state->ibdev_nhi_nb))
-		state->ibdev_nhi_nb_registered = true;
-	else
-		pr_warn("cannot watch NHI driver unbinds; ib_devices go with their links\n");
 	/*
-	 * With no lock of ours held: the callback takes rail_register_lock
-	 * under the reboot notifier chain's rwsem.
+	 * The NHI notifier is up already whenever services bind
+	 * (tbv_services_start(), before this), so nhi_watched is fixed for
+	 * every device; without services there is no XDomain device to keep.
+	 * The reboot notifier: with no lock of ours held, as the callback
+	 * takes rail_register_lock under the reboot notifier chain's rwsem.
 	 */
 	state->ibdev_reboot_nb.notifier_call = tbv_ibdev_reboot_event;
 	if (!register_reboot_notifier(&state->ibdev_reboot_nb))
@@ -14462,10 +14440,6 @@ void tbv_ibdev_stop(struct tbv_state *state)
 			tbv_ibdev_unregister(dev);
 		}
 	} while (dev);
-	if (state->ibdev_nhi_nb_registered) {
-		bus_unregister_notifier(&pci_bus_type, &state->ibdev_nhi_nb);
-		state->ibdev_nhi_nb_registered = false;
-	}
 	if (state->ibdev_reboot_nb_registered) {
 		unregister_reboot_notifier(&state->ibdev_reboot_nb);
 		state->ibdev_reboot_nb_registered = false;

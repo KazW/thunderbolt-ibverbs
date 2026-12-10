@@ -20,8 +20,16 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 	mutex_init(&state->lock);
 	mutex_init(&state->rail_register_lock);
 	mutex_init(&state->ibdev_netdev_lock);
+	mutex_init(&state->service_release_lock);
 	INIT_LIST_HEAD(&state->peers);
 	INIT_LIST_HEAD(&state->configured_links);
+	/*
+	 * Here, not in tbv_ibdev_start(): the NHI notifier, up from
+	 * tbv_services_start() on, walks them (tbv_ibdev_nhi_unbinding()),
+	 * with register_verbs=0 too.
+	 */
+	INIT_LIST_HEAD(&state->ibdevs);
+	INIT_LIST_HEAD(&state->mad_ibdevs);
 	xa_init(&state->verbs_mrs_xa);
 	xa_init(&state->verbs_qps_xa);
 	state->next_peer_id = 1;
@@ -32,6 +40,7 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 						   WQ_HIGHPRI,
 					   0);
 	if (!state->workqueue) {
+		mutex_destroy(&state->service_release_lock);
 		mutex_destroy(&state->ibdev_netdev_lock);
 		mutex_destroy(&state->rail_register_lock);
 		mutex_destroy(&state->lock);
@@ -62,6 +71,7 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 err_destroy_wq:
 	destroy_workqueue(state->workqueue);
 	state->workqueue = NULL;
+	mutex_destroy(&state->service_release_lock);
 	mutex_destroy(&state->ibdev_netdev_lock);
 	mutex_destroy(&state->rail_register_lock);
 	mutex_destroy(&state->lock);
@@ -96,6 +106,7 @@ void tbv_core_exit(struct tbv_state *state)
 		pr_warn("unloading with live QP registry entries\n");
 	xa_destroy(&state->verbs_mrs_xa);
 	xa_destroy(&state->verbs_qps_xa);
+	mutex_destroy(&state->service_release_lock);
 	mutex_destroy(&state->ibdev_netdev_lock);
 	mutex_destroy(&state->rail_register_lock);
 	mutex_destroy(&state->lock);

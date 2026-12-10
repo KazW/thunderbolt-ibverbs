@@ -8,6 +8,9 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/thunderbolt.h>
@@ -413,6 +416,9 @@ static int tbv_register_native_dirs(struct tbv_state *state, u32 prtcstns)
 	return 0;
 }
 
+static int tbv_service_nhi_event(struct notifier_block *nb,
+				 unsigned long action, void *data);
+
 int tbv_services_start(struct tbv_state *state, bool bind_services,
 		       const struct tbv_service_config *service_cfg)
 {
@@ -438,14 +444,37 @@ int tbv_services_start(struct tbv_state *state, bool bind_services,
 	if (ret)
 		goto err_clear;
 
-	ret = tb_register_service_driver(&tbv_service_driver);
-	if (ret)
+	/*
+	 * The NHI notifier comes first, whether verbs register or not: from
+	 * the first probe on, an NHI unbind must unbind our services on it
+	 * before its MMIO goes (tbv_service_release_nhi()). Without it no
+	 * service binds. The driver registers, and its first probes run,
+	 * under service_release_lock: an NHI unbind meanwhile waits, then
+	 * finds services_registered and unbinds what was bound.
+	 */
+	state->nhi_nb.notifier_call = tbv_service_nhi_event;
+	ret = bus_register_notifier(&pci_bus_type, &state->nhi_nb);
+	if (ret) {
+		pr_err("cannot watch NHI driver unbinds (%d); not binding services\n",
+		       ret);
 		goto err_unregister_native;
+	}
+	state->nhi_nb_registered = true;
 
-	state->services_registered = true;
+	mutex_lock(&state->service_release_lock);
+	ret = tb_register_service_driver(&tbv_service_driver);
+	if (!ret)
+		state->services_registered = true;
+	mutex_unlock(&state->service_release_lock);
+	if (ret)
+		goto err_unwatch;
+
 	pr_info("Thunderbolt service binding enabled\n");
 	return 0;
 
+err_unwatch:
+	bus_unregister_notifier(&pci_bus_type, &state->nhi_nb);
+	state->nhi_nb_registered = false;
 err_unregister_native:
 	tbv_unregister_native_dirs(state);
 err_clear:
@@ -501,8 +530,11 @@ void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi)
 {
 	unsigned int i;
 
-	if (!nhi || !state->services_registered)
+	if (!nhi)
 		return;
+	mutex_lock(&state->service_release_lock);
+	if (!state->services_registered)
+		goto out;
 	for (i = 0; i < TBV_SERVICE_RELEASE_MAX; i++) {
 		struct tbv_service_nhi_match m = { .nhi = nhi };
 
@@ -510,7 +542,7 @@ void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi)
 						    NULL, &m,
 						    tbv_service_match_nhi) < 0);
 		if (!m.found)
-			return;
+			goto out;
 		dev_info(m.found, "its NHI %s is going away; unbinding the service now\n",
 			 dev_name(nhi));
 		device_release_driver(m.found);
@@ -518,15 +550,49 @@ void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi)
 	}
 	pr_warn("NHI %s: services still bound after %u unbinds\n",
 		dev_name(nhi), i);
+out:
+	mutex_unlock(&state->service_release_lock);
+}
+
+/*
+ * PCI bus events. BUS_NOTIFY_UNBIND_DRIVER comes before a driver's
+ * remove() (and BUS_NOTIFY_DEL_DEVICE before a removed device's), so for
+ * an NHI before nhi_remove() takes the domain down and its BAR is
+ * unmapped: our services on it and its ib_devices go now
+ * (tbv_ibdev_nhi_unbinding()). Any PCI device's unbind comes here; only
+ * an NHI with services or devices of ours has anything to undo.
+ * Registered and removed with no lock of ours held: the callback takes
+ * rail_register_lock and service_release_lock under the bus notifier's
+ * rwsem.
+ */
+static int tbv_service_nhi_event(struct notifier_block *nb,
+				 unsigned long action, void *data)
+{
+	struct tbv_state *state = container_of(nb, struct tbv_state, nhi_nb);
+
+	if (action == BUS_NOTIFY_UNBIND_DRIVER ||
+	    action == BUS_NOTIFY_DEL_DEVICE)
+		tbv_ibdev_nhi_unbinding(state, data);
+	return NOTIFY_DONE;
 }
 
 void tbv_services_stop(struct tbv_state *state)
 {
+	mutex_lock(&state->service_release_lock);
 	if (state->services_registered) {
 		tb_unregister_service_driver(&tbv_service_driver);
 		state->services_registered = false;
 	}
+	mutex_unlock(&state->service_release_lock);
 	tbv_peer_wait_rail_teardowns(state);
+	/*
+	 * Last: until every service is unbound and every rail freed, an NHI
+	 * unbind must still be seen.
+	 */
+	if (state->nhi_nb_registered) {
+		bus_unregister_notifier(&pci_bus_type, &state->nhi_nb);
+		state->nhi_nb_registered = false;
+	}
 
 	tbv_native_control_stop(state);
 	tbv_unregister_native_dirs(state);

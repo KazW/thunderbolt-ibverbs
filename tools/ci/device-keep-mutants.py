@@ -354,11 +354,11 @@ MUTANTS = {
     'rail-up-no-unpark': ('kernel/ibdev.c', [
         ("\t\tqueue_work(state->workqueue, &state->ibdev_unpark_work);\n\treturn ret;",
          "\t\tret = ret;\n\treturn ret;")]),
-    'nhi-unbind-ignored': ('kernel/ibdev.c', [
+    'nhi-unbind-ignored': ('kernel/service.c', [
         ("if (action == BUS_NOTIFY_UNBIND_DRIVER ||\n\t    action == BUS_NOTIFY_DEL_DEVICE)",
          "if (action == BUS_NOTIFY_DEL_DEVICE)")]),
-    'stop-keeps-nhi-notifier': ('kernel/ibdev.c', [
-        ("\t\tbus_unregister_notifier(&pci_bus_type, &state->ibdev_nhi_nb);\n", "")]),
+    'stop-keeps-nhi-notifier': ('kernel/service.c', [
+        ("\t\tbus_unregister_notifier(&pci_bus_type, &state->nhi_nb);\n", "")]),
     'hw-stats-unlocked': ('kernel/ibdev.c', [
         ("\tmutex_lock(&dev->state->lock);\n\tif (!dev->rail) {\n\t\tmutex_unlock(&dev->state->lock);",
          "\tif (!dev->rail) {\n\t\tmutex_unlock(&dev->state->lock);")]),
@@ -418,7 +418,7 @@ MUTANTS = {
          "\tlist_add_tail(&dev->mad_node, &state->mad_ibdevs);")]),
     'mad-node-uninitialized': ('kernel/ibdev.c', [
         ("\tINIT_LIST_HEAD(&dev->mad_node);\n", "")]),
-    'mad-list-uninitialized': ('kernel/ibdev.c', [
+    'mad-list-uninitialized': ('kernel/core.c', [
         ("\tINIT_LIST_HEAD(&state->mad_ibdevs);\n", "")]),
     'mad-wc-sender-pkey': ('kernel/ibdev.c', [
         ("\t */\n\twc.pkey_index = 0;", "\t */\n\twc.pkey_index = pkey_index;")]),
@@ -495,7 +495,7 @@ MUTANTS = {
         ("\ttbv_service_release_nhi(state, nhi);\n\ttbv_ibdev_unregister_kept(state, nhi);\n",
          "\ttbv_service_release_nhi(state, nhi);\n")]),
     'service-release-unregistered-driver': ('kernel/service.c', [
-        ("\tif (!nhi || !state->services_registered)\n\t\treturn;", "\tif (!nhi)\n\t\treturn;")]),
+        ("\tif (!state->services_registered)\n\t\tgoto out;\n", "")]),
     'service-release-any-nhi': ('kernel/service.c', [
         ("\tif (!nhi || nhi != m->nhi)\n\t\treturn 0;", "\tif (!nhi)\n\t\treturn 0;")]),
     # Review 4, findings 1 and 2: a removed XDomain's domain is never read.
@@ -522,9 +522,47 @@ MUTANTS = {
          "\t\tdevice_release_driver(m.found);\n")]),
     'service-release-no-unbind': ('kernel/service.c', [
         ("\t\tdevice_release_driver(m.found);\n", "")]),
-    'exit-services-before-notifier': ('kernel/main.c', [
+    'exit-services-before-ibdevs': ('kernel/main.c', [
         ("\ttbv_ibdev_stop(&tbv_driver_state);\n\ttbv_services_stop(&tbv_driver_state);",
          "\ttbv_services_stop(&tbv_driver_state);\n\ttbv_ibdev_stop(&tbv_driver_state);")]),
+    # Review 4, finding 4: the NHI notifier is the services', whatever
+    # register_verbs, up before the driver and down after it.
+    'services-no-nhi-notifier': ('kernel/service.c', [
+        ("\tret = bus_register_notifier(&pci_bus_type, &state->nhi_nb);", "\tret = 0;")]),
+    'services-bind-without-notifier': ('kernel/service.c', [
+        ("\t\tgoto err_unregister_native;\n\t}\n\tstate->nhi_nb_registered = true;",
+         "\t}\n\tstate->nhi_nb_registered = !ret;")]),
+    'services-notifier-only-with-verbs': ('kernel/service.c', [
+        ("\tstate->nhi_nb.notifier_call = tbv_service_nhi_event;\n\tret = bus_register_notifier(&pci_bus_type, &state->nhi_nb);",
+         "\tstate->nhi_nb.notifier_call = tbv_service_nhi_event;\n\tret = state->register_verbs ? bus_register_notifier(&pci_bus_type, &state->nhi_nb) : 0;")]),
+    'services-register-unlocked': ('kernel/service.c', [
+        ("\tmutex_lock(&state->service_release_lock);\n\tret = tb_register_service_driver(&tbv_service_driver);",
+         "\tret = tb_register_service_driver(&tbv_service_driver);"),
+        ("\t\tstate->services_registered = true;\n\tmutex_unlock(&state->service_release_lock);",
+         "\t\tstate->services_registered = true;")]),
+    'services-registered-before-driver': ('kernel/service.c', [
+        ("\tret = tb_register_service_driver(&tbv_service_driver);\n\tif (!ret)\n\t\tstate->services_registered = true;",
+         "\tstate->services_registered = true;\n\tret = tb_register_service_driver(&tbv_service_driver);")]),
+    'services-failure-keeps-notifier': ('kernel/service.c', [
+        ("err_unwatch:\n\tbus_unregister_notifier(&pci_bus_type, &state->nhi_nb);\n", "err_unwatch:\n")]),
+    'services-stop-unlocked': ('kernel/service.c', [
+        ("\tmutex_lock(&state->service_release_lock);\n\tif (state->services_registered) {",
+         "\tif (state->services_registered) {"),
+        ("\t\tstate->services_registered = false;\n\t}\n\tmutex_unlock(&state->service_release_lock);",
+         "\t\tstate->services_registered = false;\n\t}")]),
+    'services-stop-notifier-first': ('kernel/service.c', [
+        ("\tmutex_lock(&state->service_release_lock);\n\tif (state->services_registered) {\n\t\ttb_unregister_service_driver(",
+         "\tif (state->nhi_nb_registered)\n\t\tbus_unregister_notifier(&pci_bus_type, &state->nhi_nb);\n\tmutex_lock(&state->service_release_lock);\n\tif (state->services_registered) {\n\t\ttb_unregister_service_driver("),
+        ("\tif (state->nhi_nb_registered) {\n\t\tbus_unregister_notifier(&pci_bus_type, &state->nhi_nb);\n\t\tstate->nhi_nb_registered = false;\n\t}\n",
+         "\tstate->nhi_nb_registered = false;\n")]),
+    'release-walk-unlocked': ('kernel/service.c', [
+        ("\tmutex_lock(&state->service_release_lock);\n\tif (!state->services_registered)",
+         "\tif (!state->services_registered)"),
+        ("out:\n\tmutex_unlock(&state->service_release_lock);\n", "out:\n\t;\n")]),
+    'release-returns-locked': ('kernel/service.c', [
+        ("\t\tif (!m.found)\n\t\t\tgoto out;", "\t\tif (!m.found)\n\t\t\treturn;")]),
+    'lists-initialized-with-verbs-only': ('kernel/core.c', [
+        ("\tINIT_LIST_HEAD(&state->ibdevs);\n", "")]),
 }
 
 

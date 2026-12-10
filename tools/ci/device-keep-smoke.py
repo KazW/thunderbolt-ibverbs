@@ -53,6 +53,7 @@ native_control_c = (ROOT / 'kernel/native_control.c').read_text()
 tbv_h = (ROOT / 'kernel/tbv.h').read_text()
 service_c = (ROOT / 'kernel/service.c').read_text()
 main_c = (ROOT / 'kernel/main.c').read_text()
+core_c = (ROOT / 'kernel/core.c').read_text()
 
 
 def func(source, name):
@@ -156,24 +157,55 @@ remove = func(peer_c, 'tbv_peer_remove_rail')
 assert re.search(r'tbv_ibdev_rail_event\(state, rail, false\);\s*/\*[\s\S]*?\*/\s*'
                  r'tbv_ibdev_release_rail_qps\(state, rail\);', remove), \
     "peer.c: a kept device's QPs are released right after the down edge"
-# The NHI's driver unbind (before its remove()) ends the keeping.
-nhi_event = func(ibdev, 'tbv_ibdev_nhi_event')
+# The NHI's driver unbind (before its remove()) ends the keeping and
+# unbinds our services on it.
+nhi_event = func(service_c, 'tbv_service_nhi_event')
 assert 'action == BUS_NOTIFY_UNBIND_DRIVER' in nhi_event and \
     'tbv_ibdev_nhi_unbinding(state, data);' in nhi_event, \
-    'ibdev.c: the NHI unbind notifier'
+    'service.c: the NHI unbind notifier'
 unbinding = func(ibdev, 'tbv_ibdev_nhi_unbinding')
 # What it marks and picks runs in the C (tbv_ibdev_next_kept_locked()).
 start = func(ibdev, 'tbv_ibdev_start')
-assert at(start, 'bus_register_notifier(&pci_bus_type, &state->ibdev_nhi_nb)', 'start') < \
-    at(start, 'state->register_enabled = true;', 'start'), \
-    'ibdev.c: the NHI notifier is up before any device registers'
 stop = func(ibdev, 'tbv_ibdev_stop')
 assert re.search(r'dev = list_first_entry\(&state->ibdevs, struct tbv_ibdev,\s*node\);\s*'
                  r'tbv_ibdev_unlist_locked\(state, dev\);', stop) and \
     at(stop, 'tbv_ibdev_unregister(dev);', 'stop') < \
-    at(stop, 'bus_unregister_notifier(&pci_bus_type, &state->ibdev_nhi_nb);', 'stop') < \
     at(stop, 'cancel_work_sync(&state->ibdev_unpark_work);', 'stop'), \
     'ibdev.c: unload unregisters every listed device, kept ones too'
+# Review 4, finding 4: the NHI notifier is the services' own, up whenever
+# services bind (register_verbs=0 too), before our service driver
+# registers, which it does under service_release_lock with
+# services_registered; a failure to register it binds no service. Unload
+# removes it last, after the driver (under the lock) and the rails.
+svc_start = func(service_c, 'tbv_services_start')
+svc_stop = func(service_c, 'tbv_services_stop')
+assert 'register_verbs' not in svc_start and 'verbs_registered' not in svc_start and \
+    at(svc_start, 'if (!bind_services) {', 'services start') < \
+    at(svc_start, 'ret = bus_register_notifier(&pci_bus_type, &state->nhi_nb);', 'services start') < \
+    at(svc_start, 'ret = tb_register_service_driver(&tbv_service_driver);', 'services start'), \
+    'service.c: the NHI notifier is up before our service driver, whenever services bind'
+assert re.search(r'ret = bus_register_notifier\(&pci_bus_type, &state->nhi_nb\);\s*'
+                 r'if \(ret\) \{[^}]*goto err_unregister_native;\s*\}\s*state->nhi_nb_registered = true;', svc_start), \
+    'service.c: no service binds without the NHI notifier'
+assert re.search(r'mutex_lock\(&state->service_release_lock\);\s*'
+                 r'ret = tb_register_service_driver\(&tbv_service_driver\);\s*'
+                 r'if \(!ret\)\s*state->services_registered = true;\s*'
+                 r'mutex_unlock\(&state->service_release_lock\);', svc_start) and \
+    re.search(r'err_unwatch:\s*bus_unregister_notifier\(&pci_bus_type, &state->nhi_nb\);', svc_start), \
+    'service.c: our service driver registers under service_release_lock, and a failure removes the notifier'
+assert re.search(r'mutex_lock\(&state->service_release_lock\);\s*if \(state->services_registered\) \{\s*'
+                 r'tb_unregister_service_driver\(&tbv_service_driver\);\s*'
+                 r'state->services_registered = false;\s*\}\s*mutex_unlock\(&state->service_release_lock\);', svc_stop) and \
+    at(svc_stop, 'tb_unregister_service_driver(', 'services stop') < \
+    at(svc_stop, 'tbv_peer_wait_rail_teardowns(state);', 'services stop') < \
+    at(svc_stop, 'bus_unregister_notifier(&pci_bus_type, &state->nhi_nb);', 'services stop'), \
+    'service.c: unload unregisters our service driver under the lock, waits for the rails, then removes the notifier'
+assert 'bus_register_notifier' not in ibdev and 'bus_unregister_notifier' not in ibdev, \
+    'ibdev.c: a second PCI notifier'
+init_fn = func(main_c, 'tbv_init')
+assert at(init_fn, 'ret = tbv_services_start(&tbv_driver_state, bind_services,', 'init') < \
+    at(init_fn, 'ret = tbv_ibdev_start(&tbv_driver_state, register_verbs);', 'init'), \
+    'main.c: the NHI notifier (services) is up before any ib_device registers: nhi_watched is fixed'
 assert re.search(r'list_for_each_entry\(dev, &state->ibdevs, node\)',
                  func(ibdev, 'tbv_ibdev_detach_matching_netdev')), \
     'ibdev.c: a netdev change reaches kept devices too'
@@ -262,12 +294,11 @@ assert unbinding.count('tbv_ibdev_unregister_kept(state, nhi);') == 2 and \
     unbinding.rindex('tbv_ibdev_unregister_kept(state, nhi);'), \
     'ibdev.c: the NHI unbind marks its devices, unbinds our services on it, then unregisters what was kept'
 release_nhi = func(service_c, 'tbv_service_release_nhi')
-assert re.search(r'if \(!nhi \|\| !state->services_registered\)\s*return;', release_nhi), \
-    'service.c: the NHI release walks our driver only while it is registered'
-assert re.search(r'driver_for_each_device\(&tbv_service_driver\.driver, NULL, &m,\s*'
-                 r'tbv_service_match_nhi\);\s*if \(!m\.found\)\s*return;', release_nhi) and \
-    re.search(r'device_release_driver\(m\.found\);\s*put_device\(m\.found\);', release_nhi), \
-    'service.c: the NHI release unbinds each matching service and drops its reference'
+# The walk, the lock and the references run in the C below; that every
+# path out of the walk drops the lock, here.
+assert release_nhi.count('return;') == 1 and release_nhi.count('mutex_unlock(') == 1 and \
+    re.search(r'out:\s*mutex_unlock\(&state->service_release_lock\);\s*\}$', release_nhi), \
+    'service.c: the NHI release leaves through the unlock'
 match_nhi = func(service_c, 'tbv_service_match_nhi')
 assert 'binding' not in match_nhi and '->tb' not in match_nhi, \
     'service.c: a service matches by its XDomain\'s NHI, through tbv_service_xd_nhi() (never its binding, freed by a remove under way)'
@@ -292,7 +323,7 @@ assert at(xd_nhi, 'READ_ONCE(xd->removing)', 'xd nhi') < at(xd_nhi, 'xd->tb', 'x
 exit_fn = func(main_c, 'tbv_exit')
 assert at(exit_fn, 'tbv_ibdev_stop(&tbv_driver_state);', 'exit') < \
     at(exit_fn, 'tbv_services_stop(&tbv_driver_state);', 'exit'), \
-    'main.c: the NHI notifier goes (tbv_ibdev_stop()) before our service driver'
+    'main.c: unload unregisters the ib_devices before our services go'
 unreg_kept = func(ibdev, 'tbv_ibdev_unregister_kept')
 assert re.search(r'dev = tbv_ibdev_next_kept_locked\(state, nhi\);\s*if \(dev\)\s*'
                  r'tbv_ibdev_unlist_locked\(state, dev\);\s*mutex_unlock\(&state->rail_register_lock\);'
@@ -351,9 +382,13 @@ assert re.search(r'mutex_lock\(&state->lock\);\s*(?:/\*[^*]*\*/\s*)?list_del_ini
     'ibdev.c: a device leaves state->mad_ibdevs under state->lock when unlisted'
 assert len(re.findall(r'list_(?:add_tail|del_init|add|del)\(&dev->mad_node', ibdev)) == 2, \
     'ibdev.c: state->mad_ibdevs changed outside tbv_ibdev_list_locked()/tbv_ibdev_unlist_locked()'
+core_init = func(core_c, 'tbv_core_init')
 assert 'INIT_LIST_HEAD(&dev->mad_node);' in register_one and \
-    at(start, 'INIT_LIST_HEAD(&state->mad_ibdevs);', 'start') < at(start, 'if (!register_verbs)', 'start'), \
-    'ibdev.c: the MAD list and node are set up before use'
+    'INIT_LIST_HEAD(&state->mad_ibdevs);' in core_init and \
+    'INIT_LIST_HEAD(&state->ibdevs);' in core_init and \
+    'mutex_init(&state->service_release_lock);' in core_init and \
+    'INIT_LIST_HEAD(&state->' not in start, \
+    'core.c: the device lists and the release lock are set up at load, before the NHI notifier (services) can walk them'
 # tbv_mad_ibdev_locked() reads dev->netdev under state->lock alone.
 assert 'WRITE_ONCE(dev->netdev, ndev);' in func(ibdev, 'tbv_ibdev_attach_netdev') and \
     'WRITE_ONCE(dev->netdev, NULL);' in func(ibdev, 'tbv_ibdev_detach_netdev'), \
@@ -2427,7 +2462,9 @@ static struct tb_service_driver tbv_service_driver;
 struct tbv_state {
 	u32 native_domain_mask;
 	bool services_registered;
+	struct mutex service_release_lock;
 };
+static struct tbv_state state;
 /*
  * The services on the tb bus: the bound ones are our driver's devices.
  * A walk over our driver while it is not registered (its private data
@@ -2442,6 +2479,8 @@ SHIM int driver_for_each_device(struct device_driver *drv, struct device *start,
 	int i;
 
 	assert(drv == &tbv_service_driver.driver && drv->registered && !start);
+	/* Never beside the driver's registration or unregistration. */
+	assert(state.service_release_lock.held);
 	walks++;
 	for (i = 0; i < nsvcs && !ret; i++)
 		if (svcs[i].dev.driver == drv)
@@ -2453,6 +2492,7 @@ SHIM void device_release_driver(struct device *d)
 {
 	assert(d->refs > 0);
 	assert(d->driver == &tbv_service_driver.driver);
+	assert(state.service_release_lock.held);
 	assert(nreleased < 8);
 	d->driver = NULL;
 	released[nreleased++] = (int)(tb_to_service(d) - svcs);
@@ -2468,7 +2508,6 @@ static struct device nhi[2];
 static struct tb_nhi tb_nhis[2] = { { &nhi[0] }, { &nhi[1] } };
 static struct tb tbs[2] = { { &tb_nhis[0], 0 }, { &tb_nhis[1], 1 } };
 static struct tb_xdomain xds[4];
-static struct tbv_state state;
 
 static void setup(void)
 {
@@ -2525,6 +2564,7 @@ static void test_release_nhi(void)
 	/* NHI 0 unbinds: its two services go, NHI 1's stay; no reference left. */
 	setup();
 	tbv_service_release_nhi(&state, &nhi[0]);
+	assert(!state.service_release_lock.held);
 	assert(nreleased == 2 && released[0] == 0 && released[1] == 1);
 	assert(svcs[2].dev.driver && svcs[3].dev.driver);
 	/* One walk per service, and one that finds none. */
@@ -2549,12 +2589,15 @@ static void test_release_nhi(void)
 	tbv_service_release_nhi(&state, &nhi[1]);
 	assert(!nreleased);
 
-	/* Our driver unregistered (unload): no walk at all. */
+	/*
+	 * Our driver unregistered (unload, under the lock): no walk at all,
+	 * and the lock is dropped.
+	 */
 	setup();
 	state.services_registered = false;
 	tbv_service_driver.driver.registered = false;
 	tbv_service_release_nhi(&state, &nhi[0]);
-	assert(!walks && !nreleased);
+	assert(!walks && !nreleased && !state.service_release_lock.held);
 	/* No device. */
 	setup();
 	tbv_service_release_nhi(&state, NULL);
