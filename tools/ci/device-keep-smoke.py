@@ -1396,6 +1396,34 @@ static void test_post_while_link_going(void)
 	assert(!tbv_qp_post_waits(&qp));
 	qp.state = IB_QPS_RTS;
 	assert(tbv_qp_post_waits(&qp));
+
+	/*
+	 * Review 4, finding 6: nor on a link the removal never parks a QP of
+	 * (tbv_qp_link_lost_locked() gives UNBIND): a loop cable back to this
+	 * host, or a peer whose host is not known yet. Its post is decided as
+	 * on any bound QP.
+	 */
+	memset(peers[1].remote_host_id, 5, 16);
+	assert(!tbv_qp_post_waits(&qp));
+	mutex_lock(&state.lock);
+	assert(!tbv_qp_link_going_locked(&qp));
+	mutex_unlock(&state.lock);
+	memset(peers[1].remote_host_id, 0xb, 16);
+	assert(tbv_qp_post_waits(&qp));
+	peers[1].remote_host_known = false;
+	assert(!tbv_qp_post_waits(&qp));
+	peers[1].remote_host_known = true;
+	assert(tbv_qp_post_waits(&qp));
+	/* The same during a reset (no bindable rail of the peer). */
+	rails[1].removing = false;
+	rails[1].ready = false;
+	assert(tbv_qp_post_waits(&qp));
+	memset(peers[1].remote_host_id, 5, 16);
+	assert(!tbv_qp_post_waits(&qp));
+	memset(peers[1].remote_host_id, 0xb, 16);
+	peers[1].remote_host_known = false;
+	assert(!tbv_qp_post_waits(&qp));
+	peers[1].remote_host_known = true;
 }
 
 static void test_kept_mads(void)
@@ -2444,7 +2472,7 @@ int main(void)
 	test_bind_at_rtr();
 	test_create_on_resetting();
 	test_routed_at_rtr();
-	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP, or on one whose link is going away or resetting, stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP whose GID table holds its destination GID, else the first with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; a reply to a GID no host lists goes to the host the last MAD from it came from, for a bounded time, until no link leads there; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a device with no bindable link of its own, kept or with its link resetting or going away, is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
+	puts("device keep: PASS (a device whose link goes away is kept while its NHI is; its QPs move to another link to their host, or wait unbound and bind to a link that comes back; routed, DMA-BUF, ERR and loop QPs fail; a link back on the NHI and lane takes the kept device; an unbound QP's frames take its host's links; a post on a waiting QP, or on one whose link to another known host is going away or resetting, stays for its ACK timer, or fails at once without one; a kept device keeps its netdev and sends its MADs over another link; every MAD received on a link goes to the first registered device with a GSI QP whose GID table holds its destination GID, else the first with a GSI QP on the RoCE netdev, kept or not, the next once it is unlisted, a loopback rail's to its own; a reply to a GID no host lists goes to the host the last MAD from it came from, for a bounded time, until no link leads there; the last port event matches the device's rail in either order; a reboot stops keeping and takes the kept devices; a QP created on a device with no bindable link of its own, kept or with its link resetting or going away, is unbound, binds at RTR by destination to any device's link, direct or routed, fails at RTR with no link or no GRH, and then moves or waits as a QP on another device's link)");
 	return 0;
 }
 '''

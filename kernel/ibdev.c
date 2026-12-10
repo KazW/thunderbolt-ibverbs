@@ -4036,8 +4036,11 @@ static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *tqp)
  * (removing: the removal moves the QP to another link to its host or parks
  * it to wait for one, tbv_qp_release_foreign_rail(), a few ms after the
  * device is kept), or no rail of its peer is bindable (the link
- * resetting). The same QPs as tbv_qp_waits_for_link_locked(): a plain
- * direct data QP, open, not in ERR.
+ * resetting). The same QPs as tbv_qp_waits_for_link_locked() and the
+ * park (TBV_QP_LOST_WAIT in tbv_qp_link_lost_locked()): a plain direct
+ * data QP, open, not in ERR, on a link to a known host that is not this
+ * one. A loop cable back to this host, or a peer whose host is not known
+ * yet, is never parked, so a post there is decided as before.
  */
 static bool tbv_qp_link_going_locked(const struct tbv_qp *tqp)
 {
@@ -4049,6 +4052,9 @@ static bool tbv_qp_link_going_locked(const struct tbv_qp *tqp)
 	if (!rail || !rail->peer || tqp->type == IB_QPT_GSI ||
 	    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||
 	    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))
+		return false;
+	if (!rail->peer->remote_host_known ||
+	    tbv_peer_is_self_locked(rail->peer))
 		return false;
 	if (rail->removing)
 		return true;
