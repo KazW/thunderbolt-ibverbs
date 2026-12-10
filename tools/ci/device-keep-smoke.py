@@ -19,7 +19,11 @@ a GSI QP and the RoCE netdev, kept or linked, whatever link they came on,
 the next once it is unlisted, a loopback rail's own; and where a reply to a GID no
 host lists goes: to the host the last MAD from that GID came from (the
 MAD sender cache: noted on receive, bounded in size and age, dropped when
-no link leads to the host), with three hosts.
+no link leads to the host), with three hosts. A second C program runs
+service.c: a probe on a service whose XDomain is unplugged or removed (left
+registered, its domain freed, by an NHI unbind on v7.3) is refused before
+the domain is read, and the NHI release unbinds only our services on that
+NHI's live XDomains.
 
 What the C below cannot run is checked in the source: the order of the
 removal (device kept, then its QPs released), the port events with no lock
@@ -265,10 +269,26 @@ assert re.search(r'driver_for_each_device\(&tbv_service_driver\.driver, NULL, &m
     re.search(r'device_release_driver\(m\.found\);\s*put_device\(m\.found\);', release_nhi), \
     'service.c: the NHI release unbinds each matching service and drops its reference'
 match_nhi = func(service_c, 'tbv_service_match_nhi')
-assert 'xd->tb->nhi->dev != m->nhi)\n\t\treturn 0;' in match_nhi and \
-    re.search(r'm->found = get_device\(dev\);\s*return 1;', match_nhi) and \
-    'binding' not in match_nhi, \
-    'service.c: a service matches by its XDomain\'s NHI (never its binding, freed by a remove under way)'
+assert 'binding' not in match_nhi and '->tb' not in match_nhi, \
+    'service.c: a service matches by its XDomain\'s NHI, through tbv_service_xd_nhi() (never its binding, freed by a remove under way)'
+# Review 4, finding 1: a probe on a removed XDomain (left registered by an
+# NHI unbind on v7.3, its domain freed) reads nothing of it but its flags,
+# and is refused before any ring is allocated. What the check answers runs
+# in the C below (tbv_service_probe_check()); here, that the probe asks it
+# before anything else of the XDomain, and that it asks the flags first.
+probe = func(service_c, 'tbv_service_probe')
+probe_check_at = at(probe, 'ret = tbv_service_probe_check(tbv_service_state, xd, &nhi);', 'probe')
+assert 'xd->' not in probe[:probe_check_at] and \
+    probe_check_at < at(probe, 'binding = kzalloc(', 'probe') and \
+    re.search(r'ret = tbv_service_probe_check\(tbv_service_state, xd, &nhi\);\s*if \(ret\) \{[^}]*return ret;', probe), \
+    'service.c: the probe checks the XDomain before it reads it or binds'
+probe_check = func(service_c, 'tbv_service_probe_check')
+assert re.search(r'\{\s*\*nhi = tbv_service_xd_nhi\(xd\);\s*if \(!\*nhi\)\s*return -ENODEV;', probe_check) and \
+    at(probe_check, 'if (!*nhi)', 'probe check') < at(probe_check, 'tbv_service_native_domain_allowed(', 'probe check'), \
+    'service.c: the probe check reads the XDomain\'s flags before its domain'
+xd_nhi = func(service_c, 'tbv_service_xd_nhi')
+assert at(xd_nhi, 'READ_ONCE(xd->removing)', 'xd nhi') < at(xd_nhi, 'xd->tb', 'xd nhi'), \
+    'service.c: tbv_service_xd_nhi() reads the flags before the domain'
 exit_fn = func(main_c, 'tbv_exit')
 assert at(exit_fn, 'tbv_ibdev_stop(&tbv_driver_state);', 'exit') < \
     at(exit_fn, 'tbv_services_stop(&tbv_driver_state);', 'exit'), \
@@ -2348,3 +2368,205 @@ int main(void)
 '''
 run_c('device-keep', shim.replace('@MAD_SRC_DECL@', mad_src_decl) + lost_enum + '\n' +
       unpost_enum + '\n' + mad_src_age + '\n' + body + test)
+
+# --- Run: our services on an NHI that goes away (service.c) ----------------
+#
+# Review 4: a probe on, and the NHI release's walk over, services left on a
+# removed XDomain. On v7.3 an NHI unbind leaves its XDomains registered with
+# their domain freed: the freed struct tb may still read as the old NHI's,
+# so these tests give a removed XDomain a domain that looks live and check
+# that only its flags decide.
+
+svc_body = funcs(service_c, (
+    'tbv_service_xd_nhi', 'tbv_service_native_domain_allowed',
+    'tbv_service_probe_check', 'tbv_service_match_nhi',
+    'tbv_service_release_nhi',
+))
+svc_decls = '\n'.join((
+    re.search(r'^struct tbv_service_nhi_match \{[\s\S]*?^\};', service_c, re.M).group(0),
+    re.search(r'^#define TBV_SERVICE_RELEASE_MAX\s+\d+$', service_c, re.M).group(0),
+))
+
+svc_shim = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t u32;
+#define SHIM static __attribute__((unused))
+#define READ_ONCE(x) (x)
+#define BIT(n) (1UL << (n))
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+SHIM void tbv_smoke_log(const char *fmt, ...) { (void)fmt; }
+#define pr_warn(...) tbv_smoke_log(__VA_ARGS__)
+#define dev_info(d, ...) ((void)(d), tbv_smoke_log(__VA_ARGS__))
+/* A warning fails the run. */
+#define WARN_ON_ONCE(c) assert(!(c))
+/* A lock taken twice, or dropped unheld, fails the run. */
+struct mutex { int held; };
+SHIM void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
+SHIM void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
+struct device_driver { bool registered; };
+/* refs: references beyond the device's own. */
+struct device { int refs; struct device_driver *driver; };
+SHIM const char *dev_name(const struct device *d) { (void)d; return "nhi"; }
+SHIM struct device *get_device(struct device *d) { if (d) d->refs++; return d; }
+SHIM void put_device(struct device *d) { assert(d->refs > 0); d->refs--; }
+struct tb_nhi { struct device *dev; };
+struct tb { struct tb_nhi *nhi; int index; };
+struct tb_xdomain { struct tb *tb; bool is_unplugged; bool removing; };
+struct tb_service { struct device dev; struct tb_xdomain *parent; };
+SHIM struct tb_service *tb_to_service(struct device *d)
+{ return container_of(d, struct tb_service, dev); }
+SHIM struct tb_xdomain *tb_service_parent(struct tb_service *s) { return s->parent; }
+struct tb_service_driver { struct device_driver driver; };
+static struct tb_service_driver tbv_service_driver;
+struct tbv_state {
+	u32 native_domain_mask;
+	bool services_registered;
+};
+/*
+ * The services on the tb bus: the bound ones are our driver's devices.
+ * A walk over our driver while it is not registered (its private data
+ * freed) fails the run.
+ */
+static struct tb_service svcs[4];
+static int nsvcs, walks, released[8], nreleased;
+SHIM int driver_for_each_device(struct device_driver *drv, struct device *start,
+				void *data, int (*fn)(struct device *, void *))
+{
+	int ret = 0;
+	int i;
+
+	assert(drv == &tbv_service_driver.driver && drv->registered && !start);
+	walks++;
+	for (i = 0; i < nsvcs && !ret; i++)
+		if (svcs[i].dev.driver == drv)
+			ret = fn(&svcs[i].dev, data);
+	return ret;
+}
+/* Unbinds our driver from @d, which the caller holds a reference on. */
+SHIM void device_release_driver(struct device *d)
+{
+	assert(d->refs > 0);
+	assert(d->driver == &tbv_service_driver.driver);
+	assert(nreleased < 8);
+	d->driver = NULL;
+	released[nreleased++] = (int)(tb_to_service(d) - svcs);
+}
+'''
+
+svc_test = r'''
+/*
+ * Two NHIs; XDomains 0 and 1 on NHI 0's domain (index 0), 2 and 3 on NHI
+ * 1's (index 1); one service of ours bound on each.
+ */
+static struct device nhi[2];
+static struct tb_nhi tb_nhis[2] = { { &nhi[0] }, { &nhi[1] } };
+static struct tb tbs[2] = { { &tb_nhis[0], 0 }, { &tb_nhis[1], 1 } };
+static struct tb_xdomain xds[4];
+static struct tbv_state state;
+
+static void setup(void)
+{
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		xds[i] = (struct tb_xdomain){ .tb = &tbs[i / 2] };
+		svcs[i] = (struct tb_service){
+			.dev = { .driver = &tbv_service_driver.driver },
+			.parent = &xds[i] };
+	}
+	nsvcs = 4;
+	walks = 0;
+	nreleased = 0;
+	tbv_service_driver.driver.registered = true;
+	state = (struct tbv_state){ .native_domain_mask = ~0u,
+				    .services_registered = true };
+}
+
+static void test_probe_check(void)
+{
+	struct device *found;
+
+	/* Live XDomains: bound, with their NHI. */
+	setup();
+	assert(!tbv_service_probe_check(&state, &xds[0], &found) && found == &nhi[0]);
+	assert(!tbv_service_probe_check(&state, &xds[3], &found) && found == &nhi[1]);
+	/*
+	 * Removed: an NHI unbind on v7.3 left it registered, its domain
+	 * freed (here still reading as NHI 0's). A modprobe or sysfs bind
+	 * after it is refused, with no NHI.
+	 */
+	xds[0].removing = true;
+	assert(tbv_service_probe_check(&state, &xds[0], &found) == -ENODEV && !found);
+	xds[0].removing = false;
+	/* Unplugged (a cable pull whose unregister has not run yet): the same. */
+	xds[0].is_unplugged = true;
+	assert(tbv_service_probe_check(&state, &xds[0], &found) == -ENODEV && !found);
+	xds[0].is_unplugged = false;
+	assert(!tbv_service_probe_check(&state, &xds[0], &found) && found == &nhi[0]);
+	/* native_domain_mask still applies to live XDomains. */
+	state.native_domain_mask = BIT(1);
+	assert(tbv_service_probe_check(&state, &xds[0], &found) == -ENODEV);
+	assert(!tbv_service_probe_check(&state, &xds[2], &found) && found == &nhi[1]);
+	/* An allowed domain does not let a removed XDomain through. */
+	xds[2].removing = true;
+	assert(tbv_service_probe_check(&state, &xds[2], &found) == -ENODEV && !found);
+}
+
+static void test_release_nhi(void)
+{
+	int i;
+
+	/* NHI 0 unbinds: its two services go, NHI 1's stay; no reference left. */
+	setup();
+	tbv_service_release_nhi(&state, &nhi[0]);
+	assert(nreleased == 2 && released[0] == 0 && released[1] == 1);
+	assert(svcs[2].dev.driver && svcs[3].dev.driver);
+	/* One walk per service, and one that finds none. */
+	assert(walks == 3);
+	for (i = 0; i < 4; i++)
+		assert(!svcs[i].dev.refs);
+
+	/*
+	 * A service still bound on a removed or unplugged XDomain whose
+	 * freed domain reads as NHI 0's: skipped, nothing read past its flags.
+	 */
+	setup();
+	xds[2].tb = &tbs[0];
+	xds[2].removing = true;
+	xds[3].tb = &tbs[0];
+	xds[3].is_unplugged = true;
+	tbv_service_release_nhi(&state, &nhi[0]);
+	assert(nreleased == 2 && released[0] == 0 && released[1] == 1);
+	assert(svcs[2].dev.driver && svcs[3].dev.driver);
+	/* Nor taken for any other NHI. */
+	nreleased = 0;
+	tbv_service_release_nhi(&state, &nhi[1]);
+	assert(!nreleased);
+
+	/* Our driver unregistered (unload): no walk at all. */
+	setup();
+	state.services_registered = false;
+	tbv_service_driver.driver.registered = false;
+	tbv_service_release_nhi(&state, &nhi[0]);
+	assert(!walks && !nreleased);
+	/* No device. */
+	setup();
+	tbv_service_release_nhi(&state, NULL);
+	assert(!walks && !nreleased);
+}
+
+int main(void)
+{
+	test_probe_check();
+	test_release_nhi();
+	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read; the NHI release unbinds only our services on that NHI's live XDomains, and none once our driver is unregistered)");
+	return 0;
+}
+'''
+run_c('device-keep-service', svc_shim + svc_decls + '\n' + svc_body + svc_test)

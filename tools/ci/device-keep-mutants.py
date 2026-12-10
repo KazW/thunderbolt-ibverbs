@@ -17,8 +17,8 @@ directory.
 Not covered, as the smoke cannot run them: the RDMA core (registration,
 ib_dispatch_event(), the GID table, rdma_cm, ib_cm and the MAD layer),
 the PCI bus and reboot notifiers and a real NHI unbind or shutdown
-(tbv_service_release_nhi() and the driver core under it: checked in the
-source only), RTNL and the netdev notifier, RCU and memory ordering
+(the driver core: tbv_service_release_nhi() runs over a stand-in driver
+and device list), RTNL and the netdev notifier, RCU and memory ordering
 (synchronize_rcu() only counts), the netdev attach and detach, the ACK
 timer and requester timeout that send a kept post again, and the
 workqueue that binds waiting QPs (tbv_qp_rebind_waiting() itself is
@@ -37,6 +37,9 @@ or its link resetting) tbv_ibdev_link_bindable_locked(),
 tbv_qp_creates_unbound_locked(), tbv_qp_rtr_needs_dest() and
 tbv_qp_select_dest_rail_locked() with tbv_qp_route_locked() (the routing
 table itself is a stand-in; route-exclusive-smoke runs the real one).
+A second C program runs service.c: tbv_service_probe_check() and
+tbv_service_xd_nhi() (a probe on an unplugged or removed XDomain), and
+tbv_service_release_nhi() with tbv_service_match_nhi().
 tbv_create_qp() and tbv_modify_qp() asking them are checked in the source
 only, by the smoke's Python half. Mutants that would only crash the C (a
 NULL rail dereferenced) are left out: the runner counts a crash as a
@@ -494,8 +497,26 @@ MUTANTS = {
     'service-release-unregistered-driver': ('kernel/service.c', [
         ("\tif (!nhi || !state->services_registered)\n\t\treturn;", "\tif (!nhi)\n\t\treturn;")]),
     'service-release-any-nhi': ('kernel/service.c', [
-        ("\tif (!xd || !xd->tb || !xd->tb->nhi || xd->tb->nhi->dev != m->nhi)\n\t\treturn 0;",
-         "\tif (!xd || !xd->tb || !xd->tb->nhi)\n\t\treturn 0;")]),
+        ("\tif (!nhi || nhi != m->nhi)\n\t\treturn 0;", "\tif (!nhi)\n\t\treturn 0;")]),
+    # Review 4, findings 1 and 2: a removed XDomain's domain is never read.
+    'xd-nhi-ignores-removing': ('kernel/service.c', [
+        ("\tif (!xd || READ_ONCE(xd->is_unplugged) || READ_ONCE(xd->removing))\n\t\treturn NULL;",
+         "\tif (!xd || READ_ONCE(xd->is_unplugged))\n\t\treturn NULL;")]),
+    'xd-nhi-ignores-unplugged': ('kernel/service.c', [
+        ("\tif (!xd || READ_ONCE(xd->is_unplugged) || READ_ONCE(xd->removing))\n\t\treturn NULL;",
+         "\tif (!xd || READ_ONCE(xd->removing))\n\t\treturn NULL;")]),
+    'match-reads-removed-domain': ('kernel/service.c', [
+        ("\tstruct device *nhi = svc ? tbv_service_xd_nhi(tb_service_parent(svc)) :\n\t\t\t\t   NULL;",
+         "\tstruct device *nhi = svc ? tb_service_parent(svc)->tb->nhi->dev : NULL;")]),
+    'probe-no-check': ('kernel/service.c', [
+        ("\tret = tbv_service_probe_check(tbv_service_state, xd, &nhi);\n\tif (ret) {",
+         "\tret = 0;\n\tif (!tbv_service_native_domain_allowed(tbv_service_state, xd)) {")]),
+    'probe-check-domain-first': ('kernel/service.c', [
+        ("\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;",
+         "\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;\n\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;")]),
+    'probe-check-ignores-domain': ('kernel/service.c', [
+        ("\tif (!tbv_service_native_domain_allowed(state, xd))\n\t\treturn -ENODEV;\n\treturn 0;",
+         "\treturn 0;")]),
     'service-release-leaks-ref': ('kernel/service.c', [
         ("\t\tdevice_release_driver(m.found);\n\t\tput_device(m.found);\n",
          "\t\tdevice_release_driver(m.found);\n")]),

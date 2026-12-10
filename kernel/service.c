@@ -70,6 +70,26 @@ static u32 tbv_service_native_lane(const struct tb_service_id *id)
 	return (u32)id->driver_data;
 }
 
+/*
+ * The NHI of @xd's domain, or NULL once @xd is unplugged or being removed
+ * (tb_xdomain_remove() sets removing). Read nothing else of a removed
+ * XDomain: on v7.3 the NHI's removal leaves its XDomains and their
+ * services registered after the domain (xd->tb) is freed and the NHI's
+ * BAR unmapped, so a probe on such a service (a modprobe or sysfs bind
+ * after the NHI unbound) or a walk over our bound services would read
+ * freed memory through xd->tb and allocate rings on an NHI that is gone.
+ * The flags themselves live in the XDomain, which its device keeps.
+ */
+static struct device *tbv_service_xd_nhi(const struct tb_xdomain *xd)
+{
+	if (!xd || READ_ONCE(xd->is_unplugged) || READ_ONCE(xd->removing))
+		return NULL;
+	if (!xd->tb || !xd->tb->nhi)
+		return NULL;
+	return xd->tb->nhi->dev;
+}
+
+/* @xd is live (tbv_service_xd_nhi() found its NHI). */
 static bool tbv_service_native_domain_allowed(const struct tbv_state *state,
 					      const struct tb_xdomain *xd)
 {
@@ -100,6 +120,24 @@ static u32 tbv_service_path_id(const struct tb_service *svc,
 	return (svc->prtcid << 8) | lane;
 }
 
+/*
+ * Whether a probe may bind a service on @xd, before anything of it but its
+ * flags is read: not once @xd is unplugged or being removed (its domain
+ * may be freed, tbv_service_xd_nhi()), and only on an allowed domain.
+ * Returns 0 with the XDomain's NHI in @nhi, else -ENODEV.
+ */
+static int tbv_service_probe_check(struct tbv_state *state,
+				   const struct tb_xdomain *xd,
+				   struct device **nhi)
+{
+	*nhi = tbv_service_xd_nhi(xd);
+	if (!*nhi)
+		return -ENODEV;
+	if (!tbv_service_native_domain_allowed(state, xd))
+		return -ENODEV;
+	return 0;
+}
+
 static int tbv_service_probe(struct tb_service *svc,
 			     const struct tb_service_id *id)
 {
@@ -108,6 +146,7 @@ static int tbv_service_probe(struct tb_service *svc,
 	struct tbv_rail_key key;
 	struct tbv_peer *peer;
 	struct tbv_rail *rail;
+	struct device *nhi;
 	u32 native_lane = tbv_service_native_lane(id);
 	u32 path_id;
 	int ret;
@@ -121,8 +160,11 @@ static int tbv_service_probe(struct tb_service *svc,
 	if (native_lane >= tbv_config_native_lane_count(tbv_service_state))
 		return -ENODEV;
 
-	if (!tbv_service_native_domain_allowed(tbv_service_state, xd))
-		return -ENODEV;
+	ret = tbv_service_probe_check(tbv_service_state, xd, &nhi);
+	if (ret) {
+		dev_dbg(&svc->dev, "not bound: its XDomain is going away or its domain is not allowed\n");
+		return ret;
+	}
 
 	binding = kzalloc(sizeof(*binding), GFP_KERNEL);
 	if (!binding)
@@ -417,14 +459,20 @@ struct tbv_service_nhi_match {
 	struct device *found;
 };
 
-/* Stops at the first service of ours on an XDomain of NHI m->nhi. */
+/*
+ * Stops at the first service of ours on an XDomain of NHI m->nhi. Called
+ * for every service we have bound, on any NHI, at every PCI driver unbind:
+ * one left on a removed XDomain (tbv_service_xd_nhi()) is skipped without
+ * reading its freed domain.
+ */
 static int tbv_service_match_nhi(struct device *dev, void *data)
 {
 	struct tbv_service_nhi_match *m = data;
 	struct tb_service *svc = tb_to_service(dev);
-	struct tb_xdomain *xd = svc ? tb_service_parent(svc) : NULL;
+	struct device *nhi = svc ? tbv_service_xd_nhi(tb_service_parent(svc)) :
+				   NULL;
 
-	if (!xd || !xd->tb || !xd->tb->nhi || xd->tb->nhi->dev != m->nhi)
+	if (!nhi || nhi != m->nhi)
 		return 0;
 	m->found = get_device(dev);
 	return 1;
@@ -442,9 +490,12 @@ static int tbv_service_match_nhi(struct device *dev, void *data)
  * calls tb_xdomain_remove() on each XDomain, and nothing then unregisters
  * the XDomains or their services. Their drivers' remove() never runs, and
  * their rings outlive the NHI's MMIO (thunderbolt_net then panics on its
- * next transmit). A service unbound here is not bound again: its XDomain
- * goes next. Called from the PCI bus notifier with no lock of ours held;
- * the driver core takes each service's device lock, under the NHI's.
+ * next transmit). A service unbound here stays registered on such a
+ * kernel, on an XDomain that is removed next (and whose domain is freed):
+ * a later bind of it, a modprobe or a sysfs bind, is refused by
+ * tbv_service_probe_check(). Called from the PCI bus notifier with no
+ * lock of ours held; the driver core takes each service's device lock,
+ * under the NHI's.
  */
 void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi)
 {
