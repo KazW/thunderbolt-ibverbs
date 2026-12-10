@@ -1592,18 +1592,57 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * Whether native work may enable @rail's tunnel now, asked under
+ * control_lock and state->lock right before tbv_path_enable_tunnel():
+ * -ESHUTDOWN once its native work is being stopped
+ * (tbv_native_control_cancel_rail() sets native_work_stop under
+ * state->lock) or the rail is being removed (removing, set under
+ * state->lock at the start of tbv_peer_remove_rail(), before the stop);
+ * the work then ends without a retry. -EAGAIN while it resets or is not
+ * negotiated, as tbv_native_control_check_negotiated().
+ */
+static int tbv_native_control_tunnel_check_locked(struct tbv_state *state,
+						  const struct tbv_rail *rail)
+{
+	lockdep_assert_held(&state->lock);
+
+	if (READ_ONCE(rail->native_work_stop) || rail->removing)
+		return -ESHUTDOWN;
+	if (rail->resetting || !rail->native_negotiated)
+		return -EAGAIN;
+	return 0;
+}
+
 static int tbv_native_control_enable_tunnel_once(struct tbv_peer *peer,
 						 struct tbv_rail *rail)
 {
+	struct tbv_state *state = peer->state;
 	int ret;
 
 	/*
 	 * Tunnel activation programs the same XDomain control path as native
 	 * HELLO/READY traffic.  Serialize it with those transactions so two
 	 * rails on one link do not race Thunderbolt config-space operations.
+	 *
+	 * tb_xdomain_enable_paths() takes tb->lock. A removal of the rail
+	 * waits for this work (tbv_native_control_cancel_rail()), and may do
+	 * so where tb->lock is held until it returns: a probe that unwinds in
+	 * the XDomain's state work, which tb_stop() cancels under tb->lock at
+	 * the NHI's remove(). So the stop is checked here, last, under the
+	 * lock the stop is written under. The check and the tb->lock cannot
+	 * be one step (state->lock held into tb->lock would order it before
+	 * tb->lock, and a removal under tb->lock takes state->lock): a stop
+	 * that comes after the check finds this work in tb->lock or waiting
+	 * for it. From an NHI unbind that wait ends, as no tb_stop() runs
+	 * yet: the PCI notifier's release (tbv_service_release_nhi()) holds
+	 * the notifier, and so the NHI's remove(), until every probe under
+	 * way on the NHI has returned, its unwind included.
 	 */
 	mutex_lock(&peer->control_lock);
-	ret = tbv_native_control_check_negotiated(rail);
+	mutex_lock(&state->lock);
+	ret = tbv_native_control_tunnel_check_locked(state, rail);
+	mutex_unlock(&state->lock);
 	if (!ret)
 		ret = tbv_path_enable_tunnel(&rail->path, peer->xd,
 					     rail->remote_transmit_path);
@@ -1659,6 +1698,9 @@ static void tbv_native_control_work(struct work_struct *work)
 		attempt = ++rail->native_tunnel_attempts;
 		ret = tbv_native_control_enable_tunnel_once(peer, rail);
 		rail->native_last_error = ret;
+		/* Stopped or removed: no retry, no tunnel. */
+		if (ret == -ESHUTDOWN)
+			goto out;
 		if (ret) {
 			if (attempt < TBV_NATIVE_TUNNEL_RETRIES) {
 				retry = true;

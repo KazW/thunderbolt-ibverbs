@@ -655,6 +655,33 @@ MUTANTS = {
         ("\trail->nhi = nhi;\n", "")]),
     'deferred-list-uninitialized': ('kernel/core.c', [
         ("\tINIT_LIST_HEAD(&state->deferred_rails);\n", "")]),
+    # Review 5, finding 2: native work stops before it waits on tb->lock.
+    'tunnel-check-ignores-stop': ('kernel/native_control.c', [
+        ("\tif (READ_ONCE(rail->native_work_stop) || rail->removing)\n\t\treturn -ESHUTDOWN;",
+         "\tif (rail->removing)\n\t\treturn -ESHUTDOWN;")]),
+    'tunnel-check-ignores-removing': ('kernel/native_control.c', [
+        ("\tif (READ_ONCE(rail->native_work_stop) || rail->removing)\n\t\treturn -ESHUTDOWN;",
+         "\tif (READ_ONCE(rail->native_work_stop))\n\t\treturn -ESHUTDOWN;")]),
+    'tunnel-check-stop-retries': ('kernel/native_control.c', [
+        ("\tif (READ_ONCE(rail->native_work_stop) || rail->removing)\n\t\treturn -ESHUTDOWN;",
+         "\tif (READ_ONCE(rail->native_work_stop) || rail->removing)\n\t\treturn -EAGAIN;")]),
+    'tunnel-check-reset-first': ('kernel/native_control.c', [
+        ("\tif (READ_ONCE(rail->native_work_stop) || rail->removing)\n\t\treturn -ESHUTDOWN;\n\tif (rail->resetting || !rail->native_negotiated)\n\t\treturn -EAGAIN;",
+         "\tif (rail->resetting || !rail->native_negotiated)\n\t\treturn -EAGAIN;\n\tif (READ_ONCE(rail->native_work_stop) || rail->removing)\n\t\treturn -ESHUTDOWN;")]),
+    'tunnel-check-ignores-reset': ('kernel/native_control.c', [
+        ("\tif (rail->resetting || !rail->native_negotiated)\n\t\treturn -EAGAIN;\n\treturn 0;",
+         "\tif (!rail->native_negotiated)\n\t\treturn -EAGAIN;\n\treturn 0;")]),
+    'tunnel-check-unlocked-assert': ('kernel/native_control.c', [
+        ("\tlockdep_assert_held(&state->lock);\n\n\tif (READ_ONCE(rail->native_work_stop) || rail->removing)",
+         "\tmutex_lock(&state->lock);\n\tmutex_unlock(&state->lock);\n\n\tif (READ_ONCE(rail->native_work_stop) || rail->removing)")]),
+    'tunnel-enable-old-check': ('kernel/native_control.c', [
+        ("\tmutex_lock(&state->lock);\n\tret = tbv_native_control_tunnel_check_locked(state, rail);\n\tmutex_unlock(&state->lock);\n",
+         "\tret = tbv_native_control_check_negotiated(rail);\n")]),
+    'tunnel-check-unlocked': ('kernel/native_control.c', [
+        ("\tmutex_lock(&state->lock);\n\tret = tbv_native_control_tunnel_check_locked(state, rail);\n\tmutex_unlock(&state->lock);\n",
+         "\tret = tbv_native_control_tunnel_check_locked(state, rail);\n")]),
+    'tunnel-stop-retries': ('kernel/native_control.c', [
+        ("\t\tif (ret == -ESHUTDOWN)\n\t\t\tgoto out;\n", "")]),
 }
 
 

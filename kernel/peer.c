@@ -315,8 +315,9 @@ void tbv_peer_wait_rail_teardowns(struct tbv_state *state)
  * while the driver of the rail's NHI is unbinding: the work would destroy
  * the path (tb_ring_free(), tb_xdomain_disable_paths()) after
  * nhi_remove() has freed the domain and unmapped the BAR. The removal
- * waits instead, without a bound, holding the unbind; no tb->lock is held
- * there.
+ * waits instead, without a bound, holding the unbind. Nothing it waits
+ * for may wait on tb->lock while tb->lock waits on it: see
+ * tbv_peer_remove_rail().
  */
 static bool tbv_peer_remove_hands_off(struct tbv_state *state,
 				      const struct tbv_rail *rail,
@@ -397,11 +398,19 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 	 * returns, so the wait has no bound then, and warns every
 	 * TBV_RAIL_REMOVE_WARN_MS. From the PCI notifier it runs under the
 	 * NHI's device lock, the bus notifier's rwsem, service_release_lock
-	 * and the service's device lock, with no other lock of ours and no
-	 * tb->lock. What holds the references takes none of those: QPs (the
-	 * passes below move or park them; the device's own are gone with
-	 * it), frames (the ring stop completes them), build jobs (kicked);
-	 * native control work is cancelled above.
+	 * and the service's device lock, with no other lock of ours. From a
+	 * probe that unwinds because its NHI was marked, it runs under the
+	 * service's device lock in the XDomain's state work, which tb_stop()
+	 * cancels under tb->lock: but only after the notifier returns, and
+	 * the notifier's release waits for that probe
+	 * (tbv_service_release_nhi()), so tb->lock is not held by the NHI's
+	 * removal while this waits. What holds the references takes none of
+	 * those locks: QPs (the passes below move or park them; the device's
+	 * own are gone with it), frames (the ring stop completes them), build
+	 * jobs (kicked). Native control work, cancelled above, takes tb->lock
+	 * to enable a tunnel; it checks the stop under state->lock just
+	 * before (tbv_native_control_tunnel_check_locked()), and one already
+	 * past that check gets tb->lock, as no tb_stop() holds it yet.
 	 */
 	start = jiffies;
 	while (!wait_for_completion_timeout(&rail->refs_zero,

@@ -375,6 +375,30 @@ assert re.search(r'\{\s*\*nhi = tbv_service_xd_nhi\(xd\);\s*if \(!\*nhi\)\s*retu
 xd_nhi = func(service_c, 'tbv_service_xd_nhi')
 assert at(xd_nhi, 'READ_ONCE(xd->removing)', 'xd nhi') < at(xd_nhi, 'xd->tb', 'xd nhi'), \
     'service.c: tbv_service_xd_nhi() reads the flags before the domain'
+# Review 5, finding 2: native work checks the stop right before it enables
+# a tunnel (tb->lock), under control_lock and state->lock, the lock the
+# stop and removing are written under; what it answers runs in the
+# service C half (tbv_native_control_tunnel_check_locked()). A stop ends
+# the work with no retry.
+tunnel_once = func(native_control_c, 'tbv_native_control_enable_tunnel_once')
+assert re.search(r'mutex_lock\(&peer->control_lock\);\s*mutex_lock\(&state->lock\);\s*'
+                 r'ret = tbv_native_control_tunnel_check_locked\(state, rail\);\s*'
+                 r'mutex_unlock\(&state->lock\);\s*if \(!ret\)\s*'
+                 r'ret = tbv_path_enable_tunnel\(&rail->path, peer->xd,\s*rail->remote_transmit_path\);\s*'
+                 r'mutex_unlock\(&peer->control_lock\);', tunnel_once) and \
+    tunnel_once.count('tbv_path_enable_tunnel(') == 1, \
+    'native_control.c: the tunnel is enabled only right after the stop is checked under state->lock'
+native_work = func(native_control_c, 'tbv_native_control_work')
+assert re.search(r'ret = tbv_native_control_enable_tunnel_once\(peer, rail\);\s*'
+                 r'rail->native_last_error = ret;\s*/\*[^*]*\*/\s*if \(ret == -ESHUTDOWN\)\s*goto out;\s*if \(ret\) \{',
+                 native_work), \
+    'native_control.c: native work that finds its rail stopped ends without a retry'
+assert re.search(r'mutex_lock\(&state->lock\);\s*WRITE_ONCE\(rail->native_work_stop, true\);\s*mutex_unlock\(&state->lock\);',
+                 func(native_control_c, 'tbv_native_control_cancel_rail')) and \
+    re.search(r'mutex_lock\(&state->lock\);\s*rail->removing = true;\s*mutex_unlock\(&state->lock\);[\s\S]*'
+              r'tbv_native_control_cancel_rail\(rail\);', remove), \
+    'peer.c, native_control.c: removing and the stop are set under state->lock, removing first'
+assert 'no tb->lock is held there' not in peer_c, 'peer.c: the false tb->lock comment is back'
 exit_fn = func(main_c, 'tbv_exit')
 assert at(exit_fn, 'tbv_ibdev_stop(&tbv_driver_state);', 'exit') < \
     at(exit_fn, 'tbv_services_stop(&tbv_driver_state);', 'exit'), \
@@ -2505,6 +2529,9 @@ svc_body = funcs(service_c, (
 )) + '\n\n' + funcs(peer_c, (
     # Review 4, finding 3: a rail's removal while its NHI unbinds.
     'tbv_peer_nhi_teardown_pending', 'tbv_peer_remove_hands_off',
+)) + '\n\n' + funcs(native_control_c, (
+    # Review 5, finding 2: native work stops before it waits on tb->lock.
+    'tbv_native_control_tunnel_check_locked',
 ))
 rail_remove_wait = re.search(r'^#define TBV_RAIL_REMOVE_WAIT_MS\s+\d+$', peer_c, re.M).group(0)
 nhi_unbinding_max = re.search(r'^#define TBV_NHI_UNBINDING_MAX \d+$', tbv_h, re.M).group(0)
@@ -2529,6 +2556,7 @@ SHIM void tbv_smoke_log(const char *fmt, ...) { (void)fmt; }
 #define dev_info(d, ...) ((void)(d), tbv_smoke_log(__VA_ARGS__))
 /* A warning fails the run. */
 #define WARN_ON_ONCE(c) assert(!(c))
+#define lockdep_assert_held(l) assert((l)->held)
 /* A lock taken twice, or dropped unheld, fails the run. */
 struct mutex { int held; };
 SHIM void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
@@ -2615,6 +2643,7 @@ struct tbv_state {
 struct tbv_rail {
 	struct device *nhi;
 	struct list_head deferred_node;
+	bool native_work_stop, removing, resetting, native_negotiated;
 };
 static struct tbv_state state;
 /*
@@ -2916,13 +2945,45 @@ static void test_rail_removal(void)
 	assert(!state.lock.held);
 }
 
+/*
+ * Review 5, finding 2: native work asks right before it enables a tunnel
+ * (tb_xdomain_enable_paths() takes tb->lock), so a removal that cancels
+ * it is not left waiting on tb->lock: a stop or a removal ends it, with
+ * no retry; a reset or no negotiation retries as before.
+ */
+static void test_tunnel_check(void)
+{
+	struct tbv_rail r = { .native_negotiated = true };
+
+	setup();
+	mutex_lock(&state.lock);
+	assert(!tbv_native_control_tunnel_check_locked(&state, &r));
+	r.native_work_stop = true;
+	assert(tbv_native_control_tunnel_check_locked(&state, &r) == -ESHUTDOWN);
+	r.native_work_stop = false;
+	r.removing = true;
+	assert(tbv_native_control_tunnel_check_locked(&state, &r) == -ESHUTDOWN);
+	/* A stop wins over a reset: no retry. */
+	r.resetting = true;
+	assert(tbv_native_control_tunnel_check_locked(&state, &r) == -ESHUTDOWN);
+	r.removing = false;
+	assert(tbv_native_control_tunnel_check_locked(&state, &r) == -EAGAIN);
+	r.resetting = false;
+	r.native_negotiated = false;
+	assert(tbv_native_control_tunnel_check_locked(&state, &r) == -EAGAIN);
+	r.native_work_stop = true;
+	assert(tbv_native_control_tunnel_check_locked(&state, &r) == -ESHUTDOWN);
+	mutex_unlock(&state.lock);
+}
+
 int main(void)
 {
 	test_probe_check();
 	test_release_nhi();
 	test_unbinding_mark();
 	test_rail_removal();
-	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, waits for a probe under way on one (unbinding it if it bound, after its unwind if it saw the mark), leaves other drivers' alone, and walks nothing once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before)");
+	test_tunnel_check();
+	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, waits for a probe under way on one (unbinding it if it bound, after its unwind if it saw the mark), leaves other drivers' alone, and walks nothing once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before; native work enables no tunnel once its rail is stopped or removing, and retries none)");
 	return 0;
 }
 '''
