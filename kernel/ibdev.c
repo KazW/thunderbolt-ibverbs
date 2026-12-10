@@ -3700,11 +3700,34 @@ tbv_loop_cable_other_end_locked(struct tbv_state *state,
 
 /*
  * Another link to the host @rail leads to, for a QP bound to @rail, which
- * is going away: a referenced, counted rail of the link picked as for a
- * new binding, or NULL. Never the other end of @rail's own loop cable,
- * which goes with it. Not for a routed QP (the routing table decides
- * where its relay is) nor with DMA-BUF verbs (a transfer runs on the bound
- * rail itself).
+ * is going away: the link (peer) picked as for a new binding, preferring
+ * @home's NHI, with a bindable rail, or NULL. Never the other end of
+ * @rail's own loop cable, which goes with it. Not for a routed QP (the
+ * routing table decides where its relay is) nor with DMA-BUF verbs (a
+ * transfer runs on the bound rail itself). Takes nothing.
+ */
+static struct tbv_peer *
+tbv_qp_sibling_peer_locked(const struct tbv_qp *tqp,
+			   const struct tbv_peer *home,
+			   const struct tbv_rail *rail)
+{
+	lockdep_assert_held(&tqp->owner->lock);
+
+	if (READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||
+	    tqp->type == IB_QPT_GSI || !rail->peer ||
+	    !rail->peer->remote_host_known ||
+	    READ_ONCE(tqp->state) == IB_QPS_ERR)
+		return NULL;
+	return tbv_pick_peer_for_host_locked(tqp->owner,
+					     rail->peer->remote_host_id, home,
+					     rail, tqp->rail_binding_counted,
+					     tbv_loop_cable_other_end_locked(
+						     tqp->owner, rail), false);
+}
+
+/*
+ * A referenced, counted rail of the link tbv_qp_sibling_peer_locked()
+ * picks for @tqp, bound to @rail, which is going away; or NULL.
  */
 static struct tbv_rail *
 tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
@@ -3716,16 +3739,7 @@ tbv_qp_sibling_rail_locked(struct tbv_qp *tqp, struct tbv_ibdev *dev,
 	lockdep_assert_held(&tqp->owner->lock);
 
 	*counted = false;
-	if (READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||
-	    tqp->type == IB_QPT_GSI || !rail->peer ||
-	    !rail->peer->remote_host_known ||
-	    READ_ONCE(tqp->state) == IB_QPS_ERR)
-		return NULL;
-	peer = tbv_pick_peer_for_host_locked(tqp->owner,
-					     rail->peer->remote_host_id, home,
-					     rail, tqp->rail_binding_counted,
-					     tbv_loop_cable_other_end_locked(
-						     tqp->owner, rail), false);
+	peer = tbv_qp_sibling_peer_locked(tqp, home, rail);
 	if (!peer)
 		return NULL;
 	return tbv_select_peer_rail_locked(peer, false, counted);
@@ -4062,11 +4076,16 @@ static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *tqp)
  * (removing: the removal moves the QP to another link to its host or parks
  * it to wait for one, tbv_qp_release_foreign_rail(), a few ms after the
  * device is kept), or no rail of its peer is bindable (the link
- * resetting). The same QPs as tbv_qp_waits_for_link_locked() and the
- * park (TBV_QP_LOST_WAIT in tbv_qp_link_lost_locked()): a plain direct
- * data QP, open, not in ERR, on a link to a known host that is not this
- * one. A loop cable back to this host, or a peer whose host is not known
- * yet, is never parked, so a post there is decided as before.
+ * resetting). The same QPs as tbv_qp_waits_for_link_locked(): a plain
+ * direct data QP, open, not in ERR.
+ *
+ * While the rail is removing, only where the removal carries the QP on:
+ * the peer's host must be known (else it is neither moved nor parked);
+ * on a loop cable back to this host (a self peer, never parked) only if
+ * another link to this host would take it
+ * (tbv_qp_sibling_peer_locked(), the move's own pick, never the cable's
+ * other end). A reset keeps the link, whatever host it leads to, so a
+ * post during one is kept for the timer either way.
  */
 static bool tbv_qp_link_going_locked(const struct tbv_qp *tqp)
 {
@@ -4079,11 +4098,14 @@ static bool tbv_qp_link_going_locked(const struct tbv_qp *tqp)
 	    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||
 	    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))
 		return false;
-	if (!rail->peer->remote_host_known ||
-	    tbv_peer_is_self_locked(rail->peer))
-		return false;
-	if (rail->removing)
+	if (rail->removing) {
+		if (!rail->peer->remote_host_known)
+			return false;
+		if (tbv_peer_is_self_locked(rail->peer))
+			return tbv_qp_sibling_peer_locked(tqp, rail->peer,
+							  rail) != NULL;
 		return true;
+	}
 	list_for_each_entry(pos, &rail->peer->rails, node)
 		if (tbv_rail_bindable_locked(pos))
 			return false;

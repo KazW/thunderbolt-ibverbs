@@ -202,8 +202,8 @@ MUTANTS = {
         ("\treturn tbv_qp_waits_for_link_locked(tqp) ||\n\t       tbv_qp_link_going_locked(tqp);",
          "\treturn tbv_qp_link_going_locked(tqp);")]),
     'link-going-ignores-removing': ('kernel/ibdev.c', [
-        ("\tif (rail->removing)\n\t\treturn true;\n\tlist_for_each_entry(pos, &rail->peer->rails, node)",
-         "\tlist_for_each_entry(pos, &rail->peer->rails, node)")]),
+        ("\tif (rail->removing) {\n\t\tif (!rail->peer->remote_host_known)",
+         "\tif (0) {\n\t\tif (!rail->peer->remote_host_known)")]),
     'link-going-ignores-reset': ('kernel/ibdev.c', [
         ("\tlist_for_each_entry(pos, &rail->peer->rails, node)\n\t\tif (tbv_rail_bindable_locked(pos))\n\t\t\treturn false;\n\treturn true;",
          "\t(void)pos;\n\treturn false;")]),
@@ -213,25 +213,34 @@ MUTANTS = {
     'link-going-gsi': ('kernel/ibdev.c', [
         ("\tif (!rail || !rail->peer || tqp->type == IB_QPT_GSI ||", "\tif (!rail || !rail->peer ||")]),
     'link-going-routed': ('kernel/ibdev.c', [
-        ("\t    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||",
-         "\t    tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||")]),
+        ("\t    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing) {",
+         "\t    tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing) {")]),
     'link-going-dmabuf': ('kernel/ibdev.c', [
-        ("\t    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||",
-         "\t    READ_ONCE(tqp->route_dst) ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||")]),
+        ("\t    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing) {",
+         "\t    READ_ONCE(tqp->route_dst) ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing) {")]),
     'link-going-err': ('kernel/ibdev.c', [
-        ("\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||",
-         "\t    READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||")]),
+        ("\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing) {",
+         "\t    READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing) {")]),
     'link-going-closing': ('kernel/ibdev.c', [
-        ("\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||",
-         "\t    READ_ONCE(tqp->state) == IB_QPS_ERR)\n\t\treturn false;\n\tif (!rail->peer->remote_host_known ||")]),
-    # Review 4, finding 6: a loop cable back to this host, or a peer whose
-    # host is not known, is never parked, so its post is not kept either.
+        ("\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing) {",
+         "\t    READ_ONCE(tqp->state) == IB_QPS_ERR)\n\t\treturn false;\n\tif (rail->removing) {")]),
+    # Review 4, finding 6 (narrowed by review 5, finding 6): while removing,
+    # a peer whose host is not known, or a loop cable back to this host
+    # with no other link to it, is neither moved nor parked, so its post
+    # is not kept either; a reset keeps any post.
     'link-going-self-peer': ('kernel/ibdev.c', [
-        ("\tif (!rail->peer->remote_host_known ||\n\t    tbv_peer_is_self_locked(rail->peer))\n\t\treturn false;",
-         "\tif (!rail->peer->remote_host_known)\n\t\treturn false;")]),
+        ("\t\tif (tbv_peer_is_self_locked(rail->peer))\n\t\t\treturn tbv_qp_sibling_peer_locked(tqp, rail->peer,\n\t\t\t\t\t\t\t  rail) != NULL;\n", "")]),
+    'link-going-self-never': ('kernel/ibdev.c', [
+        ("\t\t\treturn tbv_qp_sibling_peer_locked(tqp, rail->peer,\n\t\t\t\t\t\t\t  rail) != NULL;",
+         "\t\t\treturn false;")]),
     'link-going-unknown-host': ('kernel/ibdev.c', [
-        ("\tif (!rail->peer->remote_host_known ||\n\t    tbv_peer_is_self_locked(rail->peer))\n\t\treturn false;",
-         "\tif (tbv_peer_is_self_locked(rail->peer))\n\t\treturn false;")]),
+        ("\t\tif (!rail->peer->remote_host_known)\n\t\t\treturn false;\n", "")]),
+    'link-going-reset-checks-host': ('kernel/ibdev.c', [
+        ("\t\treturn true;\n\t}\n\tlist_for_each_entry(pos, &rail->peer->rails, node)",
+         "\t\treturn true;\n\t}\n\tif (!rail->peer->remote_host_known ||\n\t    tbv_peer_is_self_locked(rail->peer))\n\t\treturn false;\n\tlist_for_each_entry(pos, &rail->peer->rails, node)")]),
+    'sibling-peer-takes-other-end': ('kernel/ibdev.c', [
+        ("\t\t\t\t\t     tbv_loop_cable_other_end_locked(\n\t\t\t\t\t\t     tqp->owner, rail), false);",
+         "\t\t\t\t\t     NULL, false);")]),
     'waits-wrapper-never': ('kernel/ibdev.c', [
         ("\twaits = tbv_qp_post_waits_locked(tqp);\n", "\twaits = false;\n")]),
 

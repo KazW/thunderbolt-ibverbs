@@ -18,7 +18,8 @@ body = functions(ibdev, ('tbv_rail_bindable_locked', 'tbv_qp_rr_distance',
                          'tbv_peer_is_self_locked',
                          'tbv_peer_same_nhi')) + "\n" + split_functions(
     ('tbv_select_peer_rail_locked', 'tbv_pick_peer_for_host_locked',
-     'tbv_loop_cable_other_end_locked', 'tbv_qp_sibling_rail_locked')) + \
+     'tbv_loop_cable_other_end_locked', 'tbv_qp_sibling_peer_locked',
+     'tbv_qp_sibling_rail_locked')) + \
     "\n" + functions(native_control,
                      ('tbv_native_control_note_loop_twin_locked',))
 shim = r'''
