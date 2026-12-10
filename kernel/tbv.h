@@ -451,6 +451,19 @@ struct tbv_rail {
 	/* Finishes a removal whose references outlived the bounded wait. */
 	struct work_struct teardown_work;
 	/*
+	 * Such a removal is under way: on state->deferred_rails (under
+	 * state->lock) until its path is destroyed, so that an unbind of its
+	 * NHI waits for it (tbv_peer_wait_nhi_teardowns()).
+	 */
+	bool teardown_deferred;
+	struct list_head deferred_node;
+	/*
+	 * The NHI the rail's rings are on, set by the service probe: compared
+	 * with the NHIs whose driver is unbinding (tbv_nhi_is_unbinding()),
+	 * never dereferenced. NULL without an XDomain.
+	 */
+	struct device *nhi;
+	/*
 	 * Path reset (tbv_native_control_reset_work()): the remote end went
 	 * away or restarted. resetting (under state->lock) keeps the rail out
 	 * of data selection and native control until reset_work has taken the
@@ -767,6 +780,8 @@ struct tbv_state {
 	bool ibdev_reboot_nb_registered;
 	/* Rail removals handed to teardown_work, still waiting for refs. */
 	atomic_t deferred_rail_teardowns;
+	/* The same rails (rail->deferred_node), under state->lock. */
+	struct list_head deferred_rails;
 };
 
 struct dentry;
@@ -827,6 +842,8 @@ void tbv_services_stop(struct tbv_state *state);
 void tbv_service_release_nhi(struct tbv_state *state, struct device *nhi);
 void tbv_ibdev_nhi_unbinding(struct tbv_state *state, struct device *nhi);
 bool tbv_nhi_is_unbinding(struct tbv_state *state, const struct device *nhi);
+void tbv_peer_wait_nhi_teardowns(struct tbv_state *state,
+				 const struct device *nhi);
 int tbv_native_control_start(struct tbv_state *state);
 void tbv_native_control_stop(struct tbv_state *state);
 const char *tbv_native_control_mode_name(const struct tbv_state *state);

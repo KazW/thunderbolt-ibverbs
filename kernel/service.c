@@ -249,6 +249,7 @@ static int tbv_service_probe(struct tb_service *svc,
 		goto err_put_peer;
 	}
 
+	rail->nhi = nhi;
 	rail->link_speed = xd->link_speed;
 	rail->link_width = xd->link_width;
 
@@ -663,7 +664,9 @@ static bool tbv_nhi_note_event(struct tbv_state *state, unsigned long action,
  * remove() (and BUS_NOTIFY_DEL_DEVICE before a removed device's), so for
  * an NHI before nhi_remove() takes the domain down and its BAR is
  * unmapped: the NHI is marked unbinding (tbv_nhi_note_event()), then our
- * services on it and its ib_devices go (tbv_ibdev_nhi_unbinding()). Any
+ * services on it and its ib_devices go (tbv_ibdev_nhi_unbinding()), and
+ * the removals of its rails finished in the background end
+ * (tbv_peer_wait_nhi_teardowns()). Any
  * PCI device's unbind comes here; only an NHI with services or devices of
  * ours has anything to undo. Registered and removed with no lock of ours
  * held: the callback takes rail_register_lock and service_release_lock
@@ -674,8 +677,10 @@ static int tbv_service_nhi_event(struct notifier_block *nb,
 {
 	struct tbv_state *state = container_of(nb, struct tbv_state, nhi_nb);
 
-	if (tbv_nhi_note_event(state, action, data))
+	if (tbv_nhi_note_event(state, action, data)) {
 		tbv_ibdev_nhi_unbinding(state, data);
+		tbv_peer_wait_nhi_teardowns(state, data);
+	}
 	return NOTIFY_DONE;
 }
 

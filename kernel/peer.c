@@ -2,6 +2,7 @@
 
 #define pr_fmt(fmt) "thunderbolt_ibverbs: " fmt
 
+#include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/moduleparam.h>
 #include <linux/pci.h>
@@ -205,6 +206,12 @@ static void tbv_peer_free_rail(struct tbv_rail *rail)
 	mutex_unlock(&peer->state->lock);
 
 	tbv_path_destroy(&rail->path, peer->xd);
+	if (rail->teardown_deferred) {
+		/* Its NHI's unbind may wait for this: the path is gone now. */
+		mutex_lock(&peer->state->lock);
+		list_del_init(&rail->deferred_node);
+		mutex_unlock(&peer->state->lock);
+	}
 	ida_free(&peer->rail_ids, rail->rail_id);
 	kfree(rail);
 }
@@ -240,6 +247,51 @@ static void tbv_peer_rail_teardown_work(struct work_struct *work)
 		wake_up_var(&state->deferred_rail_teardowns);
 }
 
+/* Whether a removal handed to teardown_work is under way on NHI @nhi. */
+static bool tbv_peer_nhi_teardown_pending(struct tbv_state *state,
+					  const struct device *nhi)
+{
+	struct tbv_rail *rail;
+	bool pending = false;
+
+	mutex_lock(&state->lock);
+	list_for_each_entry(rail, &state->deferred_rails, deferred_node) {
+		if (rail->nhi == nhi) {
+			pending = true;
+			break;
+		}
+	}
+	mutex_unlock(&state->lock);
+	return pending;
+}
+
+/*
+ * The driver of NHI @nhi is unbinding, and our services on it are
+ * released (the PCI notifier, service.c): waits, without a bound, for the
+ * removals of its rails that were handed to teardown_work before, by a
+ * cable pull or a service unbind whose references outlived the bounded
+ * wait. Their work destroys the path (tb_ring_free(),
+ * tb_xdomain_disable_paths()), which must happen before nhi_remove()
+ * frees the domain and unmaps the BAR. The work keeps releasing the
+ * rail's QPs and kicking the rails while it waits, and the removal
+ * stopped the rings before handing off; a reference that never drops
+ * holds the unbind here, with a warning every 10 s, instead of a
+ * use-after-free later.
+ */
+void tbv_peer_wait_nhi_teardowns(struct tbv_state *state,
+				 const struct device *nhi)
+{
+	unsigned int waited_ms = 0;
+
+	while (tbv_peer_nhi_teardown_pending(state, nhi)) {
+		msleep(100);
+		waited_ms += 100;
+		if (!(waited_ms % 10000))
+			pr_warn("NHI %s: unbind waiting %u s for rail removals that still have references\n",
+				dev_name(nhi), waited_ms / 1000);
+	}
+}
+
 /* Module exit: deferred rail removals reference the module's code. */
 void tbv_peer_wait_rail_teardowns(struct tbv_state *state)
 {
@@ -254,11 +306,31 @@ void tbv_peer_wait_rail_teardowns(struct tbv_state *state)
 #define TBV_RAIL_REMOVE_WAIT_MS		5000
 /* When it stops the rings of a link whose frames do not drain. */
 #define TBV_RAIL_REMOVE_ABORT_MS	1000
+/* How often a removal that does not hand off warns while it waits. */
+#define TBV_RAIL_REMOVE_WARN_MS		10000
+
+/*
+ * Whether a removal still waiting for @rail's references @ms after it
+ * began hands the rest to teardown_work (tbv_peer_remove_rail()). Not
+ * while the driver of the rail's NHI is unbinding: the work would destroy
+ * the path (tb_ring_free(), tb_xdomain_disable_paths()) after
+ * nhi_remove() has freed the domain and unmapped the BAR. The removal
+ * waits instead, without a bound, holding the unbind; no tb->lock is held
+ * there.
+ */
+static bool tbv_peer_remove_hands_off(struct tbv_state *state,
+				      const struct tbv_rail *rail,
+				      unsigned int ms)
+{
+	return ms >= TBV_RAIL_REMOVE_WAIT_MS &&
+	       !tbv_nhi_is_unbinding(state, rail->nhi);
+}
 
 void tbv_peer_remove_rail(struct tbv_rail *rail)
 {
 	struct tbv_peer *peer;
 	struct tbv_state *state;
+	unsigned int next_warn = TBV_RAIL_REMOVE_WAIT_MS;
 	unsigned long start;
 	bool aborted = false;
 
@@ -314,17 +386,29 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 
 	/*
 	 * Bounded: removal can run with the Thunderbolt domain lock held (a
-	 * cable pull) or under the service's device lock (unbind), and a
-	 * wait without end there wedges the whole domain. Wake the build
-	 * work; after a second stop the rings, whose frames may never
-	 * complete; after the limit hand the rest to teardown_work.
+	 * cable pull, on kernels that unregister the XDomain under it) or
+	 * under the service's device lock (unbind), and a wait without end
+	 * there wedges the whole domain. Wake the build work; after a second
+	 * stop the rings, whose frames may never complete; after the limit
+	 * hand the rest to teardown_work.
+	 *
+	 * Except while the rail's NHI is unbinding
+	 * (tbv_peer_remove_hands_off()): the NHI's MMIO goes once this
+	 * returns, so the wait has no bound then, and warns every
+	 * TBV_RAIL_REMOVE_WARN_MS. From the PCI notifier it runs under the
+	 * NHI's device lock, the bus notifier's rwsem, service_release_lock
+	 * and the service's device lock, with no other lock of ours and no
+	 * tb->lock. What holds the references takes none of those: QPs (the
+	 * passes below move or park them; the device's own are gone with
+	 * it), frames (the ring stop completes them), build jobs (kicked);
+	 * native control work is cancelled above.
 	 */
 	start = jiffies;
 	while (!wait_for_completion_timeout(&rail->refs_zero,
 					    msecs_to_jiffies(100))) {
 		unsigned int ms = jiffies_to_msecs(jiffies - start);
 
-		if (ms >= TBV_RAIL_REMOVE_WAIT_MS) {
+		if (tbv_peer_remove_hands_off(state, rail, ms)) {
 			pr_err("peer %u rail %u: %u references held %u ms after removal; finishing it in the background\n",
 			       peer->peer_id, rail->rail_id,
 			       refcount_read(&rail->refcnt), ms);
@@ -335,12 +419,20 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 					peer->nr_rails--;
 			}
 			refcount_inc(&peer->refcnt);
+			rail->teardown_deferred = true;
+			list_add_tail(&rail->deferred_node, &state->deferred_rails);
 			mutex_unlock(&state->lock);
 			atomic_inc(&state->deferred_rail_teardowns);
 			INIT_WORK(&rail->teardown_work,
 				  tbv_peer_rail_teardown_work);
 			queue_work(system_unbound_wq, &rail->teardown_work);
 			return;
+		}
+		if (ms >= next_warn) {
+			pr_warn("peer %u rail %u: %u references held %u ms after removal; its NHI is going away, so waiting for them\n",
+				peer->peer_id, rail->rail_id,
+				refcount_read(&rail->refcnt), ms);
+			next_warn = ms + TBV_RAIL_REMOVE_WARN_MS;
 		}
 		if (!aborted && ms >= TBV_RAIL_REMOVE_ABORT_MS) {
 			pr_warn("peer %u rail %u: %u references held %u ms after removal; stopping its rings\n",

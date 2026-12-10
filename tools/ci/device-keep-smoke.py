@@ -160,7 +160,7 @@ assert re.search(r'tbv_ibdev_rail_event\(state, rail, false\);\s*/\*[\s\S]*?\*/\
 # The NHI's driver unbind (before its remove()) ends the keeping and
 # unbinds our services on it.
 nhi_event = func(service_c, 'tbv_service_nhi_event')
-assert re.search(r'if \(tbv_nhi_note_event\(state, action, data\)\)\s*'
+assert re.search(r'if \(tbv_nhi_note_event\(state, action, data\)\) \{\s*'
                  r'tbv_ibdev_nhi_unbinding\(state, data\);', nhi_event), \
     'service.c: the NHI unbind notifier marks the NHI, then releases what is on it'
 unbinding = func(ibdev, 'tbv_ibdev_nhi_unbinding')
@@ -313,6 +313,48 @@ assert 'xd->' not in probe[:probe_check_at] and \
     probe_check_at < at(probe, 'binding = kzalloc(', 'probe') and \
     re.search(r'ret = tbv_service_probe_check\(tbv_service_state, xd, &nhi\);\s*if \(ret\) \{[^}]*return ret;', probe), \
     'service.c: the probe checks the XDomain before it reads it or binds'
+# Review 4, finding 3: a rail's removal while its NHI unbinds never hands
+# off to teardown_work, which would free its rings and tunnel after the
+# NHI's remove(); the decision runs in the C below
+# (tbv_peer_remove_hands_off()). Removals handed off before are waited
+# for by the notifier, after the release: listed under state->lock until
+# their path is destroyed. The probe notes the rail's NHI.
+remove_loop = remove[at(remove, 'start = jiffies;', 'removal'):]
+assert re.search(r'unsigned int ms = jiffies_to_msecs\(jiffies - start\);\s*'
+                 r'if \(tbv_peer_remove_hands_off\(state, rail, ms\)\) \{', remove_loop) and \
+    'TBV_RAIL_REMOVE_WAIT_MS' not in remove_loop.replace('next_warn = ms + TBV_RAIL_REMOVE_WARN_MS', ''), \
+    'peer.c: the removal hands off only as tbv_peer_remove_hands_off() decides'
+assert re.search(r'if \(!aborted && ms >= TBV_RAIL_REMOVE_ABORT_MS\) \{[^}]*tbv_path_abort\(&rail->path\);', remove_loop) and \
+    re.search(r'tbv_ibdev_release_rail_qps\(state, rail\);\s*tbv_ibdev_kick_rails\(state, aborted\);\s*\}', remove_loop), \
+    'peer.c: a removal that waits on stops the rings and keeps releasing QPs'
+assert re.search(r'mutex_lock\(&state->lock\);[^}]*\}\s*refcount_inc\(&peer->refcnt\);\s*'
+                 r'rail->teardown_deferred = true;\s*'
+                 r'list_add_tail\(&rail->deferred_node, &state->deferred_rails\);\s*'
+                 r'mutex_unlock\(&state->lock\);', remove_loop), \
+    'peer.c: a removal handed off is listed for its NHI\'s unbind, under state->lock'
+free_rail = func(peer_c, 'tbv_peer_free_rail')
+assert re.search(r'tbv_path_destroy\(&rail->path, peer->xd\);\s*if \(rail->teardown_deferred\) \{\s*'
+                 r'(?:/\*[^*]*\*/\s*)?mutex_lock\(&peer->state->lock\);\s*'
+                 r'list_del_init\(&rail->deferred_node\);\s*mutex_unlock\(&peer->state->lock\);\s*\}\s*'
+                 r'ida_free\(', free_rail), \
+    'peer.c: a handed-off rail leaves the list once its path is destroyed, not before'
+assert re.search(r'mutex_lock\(&state->lock\);\s*list_for_each_entry\(rail, &state->deferred_rails, deferred_node\) \{'
+                 r'[\s\S]*\}\s*mutex_unlock\(&state->lock\);\s*return pending;',
+                 func(peer_c, 'tbv_peer_nhi_teardown_pending')), \
+    'peer.c: the handed-off removals are walked under state->lock'
+wait_nhi = func(peer_c, 'tbv_peer_wait_nhi_teardowns')
+assert re.search(r'while \(tbv_peer_nhi_teardown_pending\(state, nhi\)\) \{\s*msleep\(100\);', wait_nhi) and \
+    'lock' not in wait_nhi, \
+    'peer.c: the unbind waits for its NHI\'s handed-off removals, sleeping with no lock held'
+assert 'INIT_LIST_HEAD(&state->deferred_rails);' in func(core_c, 'tbv_core_init'), \
+    'core.c: the handed-off removals list is set up at load'
+assert re.search(r'rail = tbv_peer_add_rail\(peer, &key, native_lane\);\s*if \(IS_ERR\(rail\)\) \{[^}]*\}\s*'
+                 r'rail->nhi = nhi;', probe), \
+    'service.c: the probe notes the rail\'s NHI before it allocates rings'
+assert re.search(r'if \(tbv_nhi_note_event\(state, action, data\)\) \{\s*'
+                 r'tbv_ibdev_nhi_unbinding\(state, data\);\s*'
+                 r'tbv_peer_wait_nhi_teardowns\(state, data\);\s*\}', nhi_event), \
+    'service.c: the NHI unbind waits for its handed-off rail removals after the release'
 # Review 4, finding 5: the probe asks again once set up, as a mark that came
 # meanwhile found nothing of it to release; and it unwinds.
 assert re.search(r'if \(tbv_nhi_is_unbinding\(tbv_service_state, nhi\)\) \{[^}]*'
@@ -2424,7 +2466,11 @@ svc_body = funcs(service_c, (
     # Review 4, finding 5: the NHI unbinding marks.
     'tbv_nhi_mark_unbinding', 'tbv_nhi_clear_unbinding',
     'tbv_nhi_is_unbinding', 'tbv_nhi_note_event',
+)) + '\n\n' + funcs(peer_c, (
+    # Review 4, finding 3: a rail's removal while its NHI unbinds.
+    'tbv_peer_nhi_teardown_pending', 'tbv_peer_remove_hands_off',
 ))
+rail_remove_wait = re.search(r'^#define TBV_RAIL_REMOVE_WAIT_MS\s+\d+$', peer_c, re.M).group(0)
 nhi_unbinding_max = re.search(r'^#define TBV_NHI_UNBINDING_MAX \d+$', tbv_h, re.M).group(0)
 svc_decls = '\n'.join((
     re.search(r'^struct tbv_service_nhi_match \{[\s\S]*?^\};', service_c, re.M).group(0),
@@ -2468,6 +2514,17 @@ enum bus_notifier_event {
 	BUS_NOTIFY_DRIVER_NOT_BOUND,
 };
 @NHI_UNBINDING_MAX@
+@RAIL_REMOVE_WAIT@
+struct list_head { struct list_head *next, *prev; };
+SHIM void INIT_LIST_HEAD(struct list_head *h) { h->next = h->prev = h; }
+SHIM void list_add_tail(struct list_head *n, struct list_head *h)
+{ n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n; }
+SHIM void list_del_init(struct list_head *n)
+{ n->prev->next = n->next; n->next->prev = n->prev; INIT_LIST_HEAD(n); }
+#define list_for_each_entry(pos, h, m) \
+	for (pos = container_of((h)->next, typeof(*pos), m); \
+	     &pos->m != (h); \
+	     pos = container_of(pos->m.next, typeof(*pos), m))
 struct device_driver { bool registered; };
 /* refs: references beyond the device's own. */
 struct device { int refs; struct device_driver *driver; };
@@ -2484,11 +2541,17 @@ SHIM struct tb_xdomain *tb_service_parent(struct tb_service *s) { return s->pare
 struct tb_service_driver { struct device_driver driver; };
 static struct tb_service_driver tbv_service_driver;
 struct tbv_state {
+	struct mutex lock;
 	u32 native_domain_mask;
 	bool services_registered;
 	struct mutex service_release_lock;
 	spinlock_t nhi_unbinding_lock;
 	struct device *nhi_unbinding[TBV_NHI_UNBINDING_MAX];
+	struct list_head deferred_rails;
+};
+struct tbv_rail {
+	struct device *nhi;
+	struct list_head deferred_node;
 };
 static struct tbv_state state;
 /*
@@ -2551,6 +2614,7 @@ static void setup(void)
 	tbv_service_driver.driver.registered = true;
 	state = (struct tbv_state){ .native_domain_mask = ~0u,
 				    .services_registered = true };
+	INIT_LIST_HEAD(&state.deferred_rails);
 }
 
 static void test_probe_check(void)
@@ -2695,14 +2759,66 @@ static void test_unbinding_mark(void)
 	assert(!state.nhi_unbinding_lock.held);
 }
 
+static void test_rail_removal(void)
+{
+	struct tbv_rail r0 = { .nhi = &nhi[0] };
+	struct tbv_rail r1 = { .nhi = &nhi[1] };
+	struct tbv_rail loop = { .nhi = NULL };
+
+	/*
+	 * No unbind: a removal whose references stay waits
+	 * TBV_RAIL_REMOVE_WAIT_MS, then hands the rest to teardown_work (a
+	 * cable pull must not wedge the domain).
+	 */
+	setup();
+	assert(!tbv_peer_remove_hands_off(&state, &r0, 0));
+	assert(!tbv_peer_remove_hands_off(&state, &r0, TBV_RAIL_REMOVE_WAIT_MS - 1));
+	assert(tbv_peer_remove_hands_off(&state, &r0, TBV_RAIL_REMOVE_WAIT_MS));
+	/*
+	 * NHI 0's driver unbinding: its rails' removals never hand off (the
+	 * work would free the rings and tunnel after the NHI is gone); the
+	 * other NHI's and a rail without an NHI do, as before.
+	 */
+	assert(tbv_nhi_note_event(&state, BUS_NOTIFY_UNBIND_DRIVER, &nhi[0]));
+	assert(!tbv_peer_remove_hands_off(&state, &r0, TBV_RAIL_REMOVE_WAIT_MS));
+	assert(!tbv_peer_remove_hands_off(&state, &r0, 3600u * 1000));
+	assert(tbv_peer_remove_hands_off(&state, &r1, TBV_RAIL_REMOVE_WAIT_MS));
+	assert(!tbv_peer_remove_hands_off(&state, &r1, TBV_RAIL_REMOVE_WAIT_MS - 1));
+	assert(tbv_peer_remove_hands_off(&state, &loop, TBV_RAIL_REMOVE_WAIT_MS));
+	/* Unbound: as before. */
+	assert(!tbv_nhi_note_event(&state, BUS_NOTIFY_UNBOUND_DRIVER, &nhi[0]));
+	assert(tbv_peer_remove_hands_off(&state, &r0, TBV_RAIL_REMOVE_WAIT_MS));
+	assert(!state.nhi_unbinding_lock.held);
+
+	/*
+	 * Removals handed off before the unbind: the unbind of their NHI
+	 * waits for each until its path is destroyed (it leaves the list).
+	 */
+	setup();
+	assert(!tbv_peer_nhi_teardown_pending(&state, &nhi[0]));
+	list_add_tail(&r1.deferred_node, &state.deferred_rails);
+	assert(!tbv_peer_nhi_teardown_pending(&state, &nhi[0]));
+	assert(tbv_peer_nhi_teardown_pending(&state, &nhi[1]));
+	list_add_tail(&r0.deferred_node, &state.deferred_rails);
+	assert(tbv_peer_nhi_teardown_pending(&state, &nhi[0]));
+	list_del_init(&r1.deferred_node);
+	assert(!tbv_peer_nhi_teardown_pending(&state, &nhi[1]));
+	assert(tbv_peer_nhi_teardown_pending(&state, &nhi[0]));
+	list_del_init(&r0.deferred_node);
+	assert(!tbv_peer_nhi_teardown_pending(&state, &nhi[0]));
+	assert(!state.lock.held);
+}
+
 int main(void)
 {
 	test_probe_check();
 	test_release_nhi();
 	test_unbinding_mark();
-	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, and none once our driver is unregistered)");
+	test_rail_removal();
+	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, and none once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before)");
 	return 0;
 }
 '''
-run_c('device-keep-service', svc_shim.replace('@NHI_UNBINDING_MAX@', nhi_unbinding_max) +
+run_c('device-keep-service', svc_shim.replace('@NHI_UNBINDING_MAX@', nhi_unbinding_max)
+      .replace('@RAIL_REMOVE_WAIT@', rail_remove_wait) +
       svc_decls + '\n' + svc_body + svc_test)

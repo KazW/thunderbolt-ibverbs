@@ -569,8 +569,8 @@ MUTANTS = {
     'probe-no-recheck': ('kernel/service.c', [
         ("\tif (tbv_nhi_is_unbinding(tbv_service_state, nhi)) {", "\tif (0) {")]),
     'notifier-releases-unmarked': ('kernel/service.c', [
-        ("\tif (tbv_nhi_note_event(state, action, data))\n\t\ttbv_ibdev_nhi_unbinding(state, data);",
-         "\tif (action == BUS_NOTIFY_UNBIND_DRIVER || action == BUS_NOTIFY_DEL_DEVICE)\n\t\ttbv_ibdev_nhi_unbinding(state, data);")]),
+        ("\tif (tbv_nhi_note_event(state, action, data)) {",
+         "\tif (action == BUS_NOTIFY_UNBIND_DRIVER || action == BUS_NOTIFY_DEL_DEVICE) {")]),
     'unbinding-not-marked': ('kernel/service.c', [
         ("\t\tif (!tbv_nhi_mark_unbinding(state, dev))\n",
          "\t\tif ((void)tbv_nhi_mark_unbinding, 0)\n")]),
@@ -595,6 +595,42 @@ MUTANTS = {
         ("\t\tfound = state->nhi_unbinding[i] == nhi;", "\t\tfound = state->nhi_unbinding[i] != NULL;")]),
     'unbinding-clear-keeps-slot': ('kernel/service.c', [
         ("\t\t\tstate->nhi_unbinding[i] = NULL;", "\t\t\tbreak;")]),
+    # Review 4, finding 3: no removal hands off while its NHI unbinds, and
+    # the unbind waits for the removals handed off before.
+    'remove-hands-off-while-unbinding': ('kernel/peer.c', [
+        ("\treturn ms >= TBV_RAIL_REMOVE_WAIT_MS &&\n\t       !tbv_nhi_is_unbinding(state, rail->nhi);",
+         "\treturn ms >= TBV_RAIL_REMOVE_WAIT_MS;")]),
+    'remove-never-hands-off': ('kernel/peer.c', [
+        ("\treturn ms >= TBV_RAIL_REMOVE_WAIT_MS &&\n\t       !tbv_nhi_is_unbinding(state, rail->nhi);",
+         "\treturn false && ms;")]),
+    'remove-loop-bounded': ('kernel/peer.c', [
+        ("\t\tif (tbv_peer_remove_hands_off(state, rail, ms)) {", "\t\tif (ms >= TBV_RAIL_REMOVE_WAIT_MS) {")]),
+    'remove-unbinding-no-abort': ('kernel/peer.c', [
+        ("\t\tif (!aborted && ms >= TBV_RAIL_REMOVE_ABORT_MS) {", "\t\tif (!aborted && ms >= TBV_RAIL_REMOVE_ABORT_MS && 0) {")]),
+    'handoff-not-listed': ('kernel/peer.c', [
+        ("\t\t\tlist_add_tail(&rail->deferred_node, &state->deferred_rails);\n", "")]),
+    'handoff-listed-unlocked': ('kernel/peer.c', [
+        ("\t\t\tlist_add_tail(&rail->deferred_node, &state->deferred_rails);\n\t\t\tmutex_unlock(&state->lock);",
+         "\t\t\tmutex_unlock(&state->lock);\n\t\t\tlist_add_tail(&rail->deferred_node, &state->deferred_rails);")]),
+    'free-rail-unlisted-before-destroy': ('kernel/peer.c', [
+        ("\ttbv_path_destroy(&rail->path, peer->xd);\n\tif (rail->teardown_deferred) {",
+         "\tif (rail->teardown_deferred) {"),
+        ("\t\tmutex_unlock(&peer->state->lock);\n\t}\n\tida_free(",
+         "\t\tmutex_unlock(&peer->state->lock);\n\t}\n\ttbv_path_destroy(&rail->path, peer->xd);\n\tida_free(")]),
+    'free-rail-stays-listed': ('kernel/peer.c', [
+        ("\t\tlist_del_init(&rail->deferred_node);\n", "")]),
+    'teardown-pending-any-nhi': ('kernel/peer.c', [
+        ("\t\tif (rail->nhi == nhi) {", "\t\tif (rail->nhi) {")]),
+    'teardown-pending-unlocked': ('kernel/peer.c', [
+        ("\tmutex_lock(&state->lock);\n\tlist_for_each_entry(rail, &state->deferred_rails, deferred_node) {",
+         "\tlist_for_each_entry(rail, &state->deferred_rails, deferred_node) {"),
+        ("\t}\n\tmutex_unlock(&state->lock);\n\treturn pending;", "\t}\n\treturn pending;")]),
+    'unbind-no-teardown-wait': ('kernel/service.c', [
+        ("\t\ttbv_peer_wait_nhi_teardowns(state, data);\n", "")]),
+    'probe-no-rail-nhi': ('kernel/service.c', [
+        ("\trail->nhi = nhi;\n", "")]),
+    'deferred-list-uninitialized': ('kernel/core.c', [
+        ("\tINIT_LIST_HEAD(&state->deferred_rails);\n", "")]),
 }
 
 

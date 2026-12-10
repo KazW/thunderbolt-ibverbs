@@ -24,6 +24,7 @@ int tbv_core_init(struct tbv_state *state, const struct tbv_config *cfg)
 	spin_lock_init(&state->nhi_unbinding_lock);
 	INIT_LIST_HEAD(&state->peers);
 	INIT_LIST_HEAD(&state->configured_links);
+	INIT_LIST_HEAD(&state->deferred_rails);
 	/*
 	 * Here, not in tbv_ibdev_start(): the NHI notifier, up from
 	 * tbv_services_start() on, walks them (tbv_ibdev_nhi_unbinding()),
