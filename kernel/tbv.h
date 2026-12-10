@@ -507,6 +507,14 @@ struct tbv_rail {
 	 */
 	struct tbv_ibdev *ibdev;
 	atomic_t native_qp_bind_count;
+	/*
+	 * Diagnostics only (tbv_ibdev_rail_users()): rail references held
+	 * by DMA-BUF transfers queued on the rail (tbv_dmabuf_submit() to
+	 * the end of its work), and by ib_device publications under way
+	 * (tbv_rail_get_publish()).
+	 */
+	atomic_t dmabuf_jobs;
+	atomic_t publishes;
 	u32 rail_id;
 	u32 link_speed;
 	u32 link_width;
@@ -885,6 +893,41 @@ struct tbv_rail *tbv_peer_add_rail(struct tbv_peer *peer,
 				   u32 native_lane);
 void tbv_peer_remove_rail(struct tbv_rail *rail);
 void tbv_rail_put(struct tbv_rail *rail);
+
+/*
+ * A rail reference held across a publication of the rail's ib_device
+ * (tbv_ibdev_rail_event(joined)), counted for a removal's warnings.
+ */
+static inline void tbv_rail_get_publish(struct tbv_rail *rail)
+{
+	refcount_inc(&rail->refcnt);
+	atomic_inc(&rail->publishes);
+}
+
+static inline void tbv_rail_put_publish(struct tbv_rail *rail)
+{
+	atomic_dec(&rail->publishes);
+	tbv_rail_put(rail);
+}
+
+/*
+ * What holds a rail's references, as far as it is cheap to count, for the
+ * warnings of a removal that waits (tbv_ibdev_rail_users()). The counts
+ * are read without the holders' locks: a snapshot. Not counted: frames
+ * relayed through the rail, forwarding-table entries (dropped by the
+ * removal before it waits), DMA-BUF receive batches and short-lived
+ * references taken around a post, a retry or a cancel.
+ */
+struct tbv_rail_users {
+	u32 qps;		/* QPs bound to the rail */
+	u32 frames;		/* data frames posted, not completed */
+	u32 dmabuf_jobs;	/* DMA-BUF transfers queued on it */
+	u32 publishes;		/* ib_device publications under way */
+	u32 works;		/* reset and stale works queued or running */
+};
+
+void tbv_ibdev_rail_users(struct tbv_state *state, struct tbv_rail *rail,
+			  struct tbv_rail_users *users);
 void tbv_peer_wait_rail_teardowns(struct tbv_state *state);
 void tbv_path_default_config(struct tbv_path_config *cfg);
 void tbv_path_init_optional_symbols(void);

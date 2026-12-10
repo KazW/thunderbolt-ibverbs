@@ -495,7 +495,7 @@ static int tbv_native_control_mark_remote_ready(struct tbv_state *state,
 			 * sleep and can reach back into our ops.
 			 */
 			if (tbv_rail_data_ready(rail) && !rail->removing) {
-				refcount_inc(&rail->refcnt);
+				tbv_rail_get_publish(rail);
 				publish = rail;
 			}
 			goto out;
@@ -506,7 +506,7 @@ out:
 	mutex_unlock(&state->lock);
 	if (publish) {
 		tbv_ibdev_rail_event(state, publish, true);
-		tbv_rail_put(publish);
+		tbv_rail_put_publish(publish);
 		tbv_route_links_changed(state);
 	}
 	return ret;
@@ -536,7 +536,7 @@ static int tbv_native_control_mark_local_ready_sent(
 			rail->native_last_error = 0;
 			ret = 0;
 			if (tbv_rail_data_ready(rail) && !rail->removing) {
-				refcount_inc(&rail->refcnt);
+				tbv_rail_get_publish(rail);
 				publish = rail;
 			}
 			goto out;
@@ -547,7 +547,7 @@ out:
 	mutex_unlock(&state->lock);
 	if (publish) {
 		tbv_ibdev_rail_event(state, publish, true);
-		tbv_rail_put(publish);
+		tbv_rail_put_publish(publish);
 		tbv_route_links_changed(state);
 	}
 	return ret;
@@ -1727,10 +1727,10 @@ static void tbv_native_control_work(struct work_struct *work)
 		 */
 		mutex_lock(&state->lock);
 		if (tbv_rail_data_ready(rail) && !rail->removing) {
-			refcount_inc(&rail->refcnt);
+			tbv_rail_get_publish(rail);
 			mutex_unlock(&state->lock);
 			tbv_ibdev_rail_event(state, rail, true);
-			tbv_rail_put(rail);
+			tbv_rail_put_publish(rail);
 		} else {
 			mutex_unlock(&state->lock);
 		}
@@ -1768,10 +1768,10 @@ static void tbv_native_control_work(struct work_struct *work)
 		 */
 		mutex_lock(&state->lock);
 		if (tbv_rail_data_ready(rail) && !rail->removing) {
-			refcount_inc(&rail->refcnt);
+			tbv_rail_get_publish(rail);
 			mutex_unlock(&state->lock);
 			tbv_ibdev_rail_event(state, rail, true);
-			tbv_rail_put(rail);
+			tbv_rail_put_publish(rail);
 		} else {
 			mutex_unlock(&state->lock);
 		}

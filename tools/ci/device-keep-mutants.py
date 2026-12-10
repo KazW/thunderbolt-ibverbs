@@ -680,6 +680,25 @@ MUTANTS = {
     'tunnel-check-unlocked': ('kernel/native_control.c', [
         ("\tmutex_lock(&state->lock);\n\tret = tbv_native_control_tunnel_check_locked(state, rail);\n\tmutex_unlock(&state->lock);\n",
          "\tret = tbv_native_control_tunnel_check_locked(state, rail);\n")]),
+    # Review 5, finding 3: what holds a rail's references, in the warning.
+    'remove-warn-no-users': ('kernel/peer.c', [
+        ("\ttbv_ibdev_rail_users(rail->peer->state, rail, &users);", "\tmemset(&users, 0, sizeof(users));")]),
+    'remove-unbounded-warn-plain': ('kernel/peer.c', [
+        ("\t\tif (ms >= next_warn) {\n\t\t\ttbv_peer_warn_rail_users(rail, ms,",
+         "\t\tif (ms >= next_warn) {\n\t\t\tpr_warn(\"%u\", ms);\n\t\t\t(void)(rail, ms,")]),
+    'rail-users-every-qp': ('kernel/ibdev.c', [
+        ("\t\tif (READ_ONCE(tqp->rail) == rail)\n\t\t\tusers->qps++;", "\t\tif (READ_ONCE(tqp->rail))\n\t\t\tusers->qps++;")]),
+    'rail-users-no-works': ('kernel/ibdev.c', [
+        ("\tusers->works = !!work_busy(&rail->reset_work) +\n\t\t       !!work_busy(&rail->stale_work);", "")]),
+    'publish-put-uncounted': ('kernel/ibdev.c', [
+        ("\t\ttbv_rail_put_publish(catchup);", "\t\ttbv_rail_put(catchup);")]),
+    'publish-get-uncounted': ('kernel/native_control.c', [
+        ("\t\t\ttbv_rail_get_publish(rail);\n\t\t\tmutex_unlock(&state->lock);\n\t\t\ttbv_ibdev_rail_event(state, rail, true);\n\t\t\ttbv_rail_put_publish(rail);\n\t\t} else {\n\t\t\tmutex_unlock(&state->lock);\n\t\t}\n\t}\n\n\tif (state->enable_tunnels &&",
+         "\t\t\trefcount_inc(&rail->refcnt);\n\t\t\tmutex_unlock(&state->lock);\n\t\t\ttbv_ibdev_rail_event(state, rail, true);\n\t\t\ttbv_rail_put(rail);\n\t\t} else {\n\t\t\tmutex_unlock(&state->lock);\n\t\t}\n\t}\n\n\tif (state->enable_tunnels &&")]),
+    'dmabuf-jobs-not-dropped': ('kernel/verbs_dmabuf.c', [
+        ("\tatomic_dec(&job->route->dmabuf_jobs);\n", "")]),
+    'dmabuf-jobs-not-counted': ('kernel/verbs_dmabuf.c', [
+        ("\tatomic_inc(&rail->dmabuf_jobs);\n", "")]),
     'tunnel-stop-retries': ('kernel/native_control.c', [
         ("\t\tif (ret == -ESHUTDOWN)\n\t\t\tgoto out;\n", "")]),
 }

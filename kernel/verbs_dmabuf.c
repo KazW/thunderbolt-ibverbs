@@ -3063,6 +3063,7 @@ static void tbv_dmabuf_tx_work(struct work_struct *work)
 	job->buffer.finish(job->buffer.context, ret);
 	tbv_perf_span(&job->perf, "tx_finish", perf_finish, ret, 0);
 	tbv_perf_span(&job->perf, "tx_wr", job->perf_queued_ns, ret, 0);
+	atomic_dec(&job->route->dmabuf_jobs);
 	tbv_rail_put(job->route);
 	kfree(job);
 }
@@ -3098,6 +3099,7 @@ int tbv_dmabuf_submit(struct tbv_state *state, struct tbv_rail *rail,
 		job->perf.opcode = hdr->opcode;
 	}
 	refcount_inc(&rail->refcnt);
+	atomic_inc(&rail->dmabuf_jobs);
 	/* Queueing under the lock keeps a later WR behind one posted here. */
 	mutex_lock(&dmabuf_engine.submit_lock);
 	if (atomic_inc_return(&dmabuf_engine.tx_jobs) == 1)

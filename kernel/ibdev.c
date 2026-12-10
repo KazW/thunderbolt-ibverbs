@@ -4017,6 +4017,32 @@ void tbv_ibdev_release_rail_qps(struct tbv_state *state, struct tbv_rail *rail)
 }
 
 /*
+ * What holds @rail's references, as far as it is cheap to count
+ * (struct tbv_rail_users), for the warnings of a removal that waits for
+ * them. QPs bound to it are counted under the QP table's lock; the rest
+ * are counters read as they are.
+ */
+void tbv_ibdev_rail_users(struct tbv_state *state, struct tbv_rail *rail,
+			  struct tbv_rail_users *users)
+{
+	unsigned long index;
+	unsigned long flags;
+	struct tbv_qp *tqp;
+
+	memset(users, 0, sizeof(*users));
+	xa_lock_irqsave(&state->verbs_qps_xa, flags);
+	xa_for_each(&state->verbs_qps_xa, index, tqp)
+		if (READ_ONCE(tqp->rail) == rail)
+			users->qps++;
+	xa_unlock_irqrestore(&state->verbs_qps_xa, flags);
+	users->frames = tbv_rail_pending_data_frames(rail);
+	users->dmabuf_jobs = max_t(int, atomic_read(&rail->dmabuf_jobs), 0);
+	users->publishes = max_t(int, atomic_read(&rail->publishes), 0);
+	users->works = !!work_busy(&rail->reset_work) +
+		       !!work_busy(&rail->stale_work);
+}
+
+/*
  * Whether @tqp, unbound, waits for a link to its host (TBV_QP_LOST_WAIT):
  * open, not in ERR, a plain direct data QP whose last host is known.
  */
@@ -14189,7 +14215,7 @@ static void tbv_ibdev_netdev_retry_work(struct work_struct *work)
 				ready = tbv_ibdev_rail_publish_ready_locked(state, rail);
 				if (!ready)
 					continue;
-				refcount_inc(&rail->refcnt);
+				tbv_rail_get_publish(rail);
 				target = rail;
 				break;
 			}
@@ -14217,7 +14243,7 @@ static void tbv_ibdev_netdev_retry_work(struct work_struct *work)
 
 		if (!skip)
 			tbv_ibdev_rail_event(state, target, true);
-		tbv_rail_put(target);
+		tbv_rail_put_publish(target);
 	}
 }
 
@@ -14385,7 +14411,7 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 				ready = tbv_ibdev_rail_publish_ready_locked(state, rail);
 				if (!ready)
 					continue;
-				refcount_inc(&rail->refcnt);
+				tbv_rail_get_publish(rail);
 				catchup = rail;
 				break;
 			}
@@ -14402,7 +14428,7 @@ int tbv_ibdev_start(struct tbv_state *state, bool register_verbs)
 		 * pinning the same lane. Other rails should still publish.
 		 */
 		tbv_ibdev_rail_event(state, catchup, true);
-		tbv_rail_put(catchup);
+		tbv_rail_put_publish(catchup);
 	}
 	return 0;
 }

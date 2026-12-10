@@ -56,6 +56,7 @@ tbv_h = (ROOT / 'kernel/tbv.h').read_text()
 service_c = (ROOT / 'kernel/service.c').read_text()
 main_c = (ROOT / 'kernel/main.c').read_text()
 core_c = (ROOT / 'kernel/core.c').read_text()
+dmabuf_c = (ROOT / 'kernel/verbs_dmabuf.c').read_text()
 
 
 def func(source, name):
@@ -399,6 +400,35 @@ assert re.search(r'mutex_lock\(&state->lock\);\s*WRITE_ONCE\(rail->native_work_s
               r'tbv_native_control_cancel_rail\(rail\);', remove), \
     'peer.c, native_control.c: removing and the stop are set under state->lock, removing first'
 assert 'no tb->lock is held there' not in peer_c, 'peer.c: the false tb->lock comment is back'
+# Review 5, finding 3: a removal that waits for its rail's references
+# says what holds them: the warning every 10 s of the wait without a
+# bound (and of a removal finished in the background) counts the bound
+# QPs, data frames in flight, DMA-BUF jobs, ib_device publications and
+# reset works.
+assert re.search(r'if \(ms >= next_warn\) \{\s*tbv_peer_warn_rail_users\(rail, ms,', remove_loop) and \
+    re.search(r'tbv_peer_warn_rail_users\(rail,\s*TBV_RAIL_REMOVE_WAIT_MS \+ waited \* 1000,',
+              func(peer_c, 'tbv_peer_rail_teardown_work')), \
+    'peer.c: a removal that waits warns with what holds its rail'
+warn_users = func(peer_c, 'tbv_peer_warn_rail_users')
+assert 'tbv_ibdev_rail_users(rail->peer->state, rail, &users);' in warn_users and \
+    all(f'users.{f}' in warn_users for f in ('qps', 'frames', 'dmabuf_jobs', 'publishes', 'works')), \
+    'peer.c: the warning prints every count'
+rail_users = func(ibdev, 'tbv_ibdev_rail_users')
+assert re.search(r'xa_lock_irqsave\(&state->verbs_qps_xa, flags\);\s*xa_for_each\(&state->verbs_qps_xa, index, tqp\)\s*'
+                 r'if \(READ_ONCE\(tqp->rail\) == rail\)\s*users->qps\+\+;\s*xa_unlock_irqrestore', rail_users) and \
+    'users->frames = tbv_rail_pending_data_frames(rail);' in rail_users and \
+    'atomic_read(&rail->dmabuf_jobs)' in rail_users and 'atomic_read(&rail->publishes)' in rail_users and \
+    'work_busy(&rail->reset_work)' in rail_users and 'work_busy(&rail->stale_work)' in rail_users, \
+    'ibdev.c: tbv_ibdev_rail_users() counts what holds a rail'
+for name, src in (('native_control.c', native_control_c), ('ibdev.c', ibdev)):
+    assert not re.search(r'tbv_ibdev_rail_event\(state, \w+, true\);\s*tbv_rail_put\(', src) and \
+        src.count('tbv_rail_get_publish(') == src.count('tbv_rail_put_publish('), \
+        f'{name}: a publication holds its rail reference through tbv_rail_get_publish() and drops it with tbv_rail_put_publish()'
+assert re.search(r'refcount_inc\(&rail->refcnt\);\s*atomic_inc\(&rail->dmabuf_jobs\);',
+                 func(dmabuf_c, 'tbv_dmabuf_submit')) and \
+    re.search(r'atomic_dec\(&job->route->dmabuf_jobs\);\s*tbv_rail_put\(job->route\);',
+              func(dmabuf_c, 'tbv_dmabuf_tx_work')), \
+    'verbs_dmabuf.c: a DMA-BUF job is counted on its rail for as long as it holds it'
 exit_fn = func(main_c, 'tbv_exit')
 assert at(exit_fn, 'tbv_ibdev_stop(&tbv_driver_state);', 'exit') < \
     at(exit_fn, 'tbv_services_stop(&tbv_driver_state);', 'exit'), \

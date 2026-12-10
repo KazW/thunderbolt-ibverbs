@@ -216,6 +216,30 @@ static void tbv_peer_free_rail(struct tbv_rail *rail)
 	kfree(rail);
 }
 
+/* How long removal waits for a rail's references before handing it off. */
+#define TBV_RAIL_REMOVE_WAIT_MS		5000
+/* When it stops the rings of a link whose frames do not drain. */
+#define TBV_RAIL_REMOVE_ABORT_MS	1000
+/* How often a removal that does not hand off warns while it waits. */
+#define TBV_RAIL_REMOVE_WARN_MS		10000
+
+/*
+ * A removal still waiting for @rail's references @ms after it began:
+ * warns with what holds them, as far as it is cheap to count
+ * (tbv_ibdev_rail_users()), and @why.
+ */
+static void tbv_peer_warn_rail_users(struct tbv_rail *rail, unsigned int ms,
+				     const char *why)
+{
+	struct tbv_rail_users users;
+
+	tbv_ibdev_rail_users(rail->peer->state, rail, &users);
+	pr_warn("peer %u rail %u: %u references held %u ms after removal (bound QPs %u, data frames in flight %u, DMA-BUF jobs %u, ib_device publications %u, reset works %u); %s\n",
+		rail->peer->peer_id, rail->rail_id,
+		refcount_read(&rail->refcnt), ms, users.qps, users.frames,
+		users.dmabuf_jobs, users.publishes, users.works, why);
+}
+
 /*
  * A removal whose references outlived the bounded wait in
  * tbv_peer_remove_rail(). The rail is off peer->rails already, so the link
@@ -233,9 +257,9 @@ static void tbv_peer_rail_teardown_work(struct work_struct *work)
 
 	while (!wait_for_completion_timeout(&rail->refs_zero, 10 * HZ)) {
 		waited += 10;
-		pr_warn("peer %u rail %u: removal still waiting for %u references after %u s more\n",
-			peer->peer_id, rail->rail_id,
-			refcount_read(&rail->refcnt), waited);
+		tbv_peer_warn_rail_users(rail,
+					 TBV_RAIL_REMOVE_WAIT_MS + waited * 1000,
+					 "still finishing it in the background");
 		tbv_ibdev_release_rail_qps(state, rail);
 		tbv_ibdev_kick_rails(state, true);
 	}
@@ -301,13 +325,6 @@ void tbv_peer_wait_rail_teardowns(struct tbv_state *state)
 		pr_warn("unload waiting for %d rail removals that still have references\n",
 			atomic_read(&state->deferred_rail_teardowns));
 }
-
-/* How long removal waits for a rail's references before handing it off. */
-#define TBV_RAIL_REMOVE_WAIT_MS		5000
-/* When it stops the rings of a link whose frames do not drain. */
-#define TBV_RAIL_REMOVE_ABORT_MS	1000
-/* How often a removal that does not hand off warns while it waits. */
-#define TBV_RAIL_REMOVE_WARN_MS		10000
 
 /*
  * Whether a removal still waiting for @rail's references @ms after it
@@ -438,9 +455,8 @@ void tbv_peer_remove_rail(struct tbv_rail *rail)
 			return;
 		}
 		if (ms >= next_warn) {
-			pr_warn("peer %u rail %u: %u references held %u ms after removal; its NHI is going away, so waiting for them\n",
-				peer->peer_id, rail->rail_id,
-				refcount_read(&rail->refcnt), ms);
+			tbv_peer_warn_rail_users(rail, ms,
+						 "its NHI is going away, so waiting for them (the NHI unbind is held until they drop)");
 			next_warn = ms + TBV_RAIL_REMOVE_WARN_MS;
 		}
 		if (!aborted && ms >= TBV_RAIL_REMOVE_ABORT_MS) {
