@@ -2275,16 +2275,19 @@ static bool tbv_qp_can_unpost_locked(struct tbv_qp *tqp,
  * What becomes of a send whose first post failed with nothing of it sent
  * (tbv_qp_unpost_send()); @can_unpost: it can leave without a trace
  * (tbv_qp_can_unpost_locked()); @waits: it found no path and its QP waits
- * unbound for a link to its host (tbv_qp_waits_for_link_locked());
- * @resends: its ACK timer would send it again (retryable, QP running, an
- * ACK timeout).
+ * unbound for a link to its host, or is still bound to a link that is
+ * going away or resetting (tbv_qp_post_waits_locked()); @resends: its ACK
+ * timer would send it again (retryable, QP running, an ACK timeout).
  *
  * A waiting QP with an ACK timer keeps the send posted, as one lost on the
  * way: the timer sends it again, each attempt without a path counting a
  * retry, so it leaves once a link to its host is back or ends in
  * RETRY_EXC_ERR, as the sends it had out do. A fresh send is always last
  * on its queue, so without this the post would fail with -ENOTCONN at
- * once while the sends before it still wait.
+ * once while the sends before it still wait. The same holds between its
+ * device being kept and the QP being moved or parked (its rail removing),
+ * and while its link resets: the move or the binding to a link that comes
+ * back sends it again at once, else the timer does.
  *
  * A waiting QP without an ACK timer has nothing that would send it again
  * (no timeout means no resend: fb07b41, eccaabb), so it is decided as on
@@ -2308,8 +2311,9 @@ static enum tbv_unpost tbv_unpost_send_decide(bool can_unpost, bool waits,
  * of failing: one @retried already (its first dispatch went out), as
  * before; or a first one whose QP @waits for a link and @resends (an ACK
  * timeout, running: tbv_qp_resends_after_reset_locked()); a send is kept
- * posted the same way (tbv_unpost_send_decide()); @waits is only set for a
- * dispatch that found no path. Without a timeout nothing would dispatch
+ * posted the same way (tbv_unpost_send_decide()); @waits
+ * (tbv_qp_post_waits_locked()) is only set for a dispatch that found no
+ * path. Without a timeout nothing would dispatch
  * it again: its post fails, as on any QP.
  */
 static bool tbv_read_requeue_decide(bool retried, bool waits, bool resends)
@@ -4027,18 +4031,62 @@ static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *tqp)
 }
 
 /*
- * tbv_qp_waits_for_link_locked(), for a post that found no path; it holds
- * no lock. The answer may be stale by the time the post acts on it: a QP
+ * Whether @tqp, still bound, is on a link that cannot carry it now and
+ * whose removal or return decides for it soon: its rail is going away
+ * (removing: the removal moves the QP to another link to its host or parks
+ * it to wait for one, tbv_qp_release_foreign_rail(), a few ms after the
+ * device is kept), or no rail of its peer is bindable (the link
+ * resetting). The same QPs as tbv_qp_waits_for_link_locked(): a plain
+ * direct data QP, open, not in ERR.
+ */
+static bool tbv_qp_link_going_locked(const struct tbv_qp *tqp)
+{
+	struct tbv_rail *rail = tqp->rail;
+	struct tbv_rail *pos;
+
+	lockdep_assert_held(&tqp->owner->lock);
+
+	if (!rail || !rail->peer || tqp->type == IB_QPT_GSI ||
+	    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||
+	    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))
+		return false;
+	if (rail->removing)
+		return true;
+	list_for_each_entry(pos, &rail->peer->rails, node)
+		if (tbv_rail_bindable_locked(pos))
+			return false;
+	return true;
+}
+
+/*
+ * Whether a post on @tqp that found no path waits for a link (the @waits
+ * of tbv_unpost_send_decide() and tbv_read_requeue_decide()); it does when
+ * the QP waits unbound for one (tbv_qp_waits_for_link_locked()) or is
+ * still bound to a link that is going away or resetting
+ * (tbv_qp_link_going_locked()). In the second case the post comes between
+ * the device being kept and the QP being moved or parked, or during a
+ * reset: taken back, it would fail with -ENOTCONN although the move, the
+ * park and the timer would have carried it.
+ */
+static bool tbv_qp_post_waits_locked(const struct tbv_qp *tqp)
+{
+	return tbv_qp_waits_for_link_locked(tqp) ||
+	       tbv_qp_link_going_locked(tqp);
+}
+
+/*
+ * tbv_qp_post_waits_locked(), for a post that found no path; it holds no
+ * lock. The answer may be stale by the time the post acts on it: a QP
  * bound meanwhile sends a kept send on its next timeout; one in ERR
  * meanwhile is not kept, as tbv_qp_unpost_send() checks the state again;
  * neither loses the send.
  */
-static bool tbv_qp_waits_for_link(struct tbv_qp *tqp)
+static bool tbv_qp_post_waits(struct tbv_qp *tqp)
 {
 	bool waits;
 
 	mutex_lock(&tqp->owner->lock);
-	waits = tbv_qp_waits_for_link_locked(tqp);
+	waits = tbv_qp_post_waits_locked(tqp);
 	mutex_unlock(&tqp->owner->lock);
 	return waits;
 }
@@ -8429,7 +8477,7 @@ static int tbv_qp_dispatch_pending_reads(struct tbv_qp *tqp,
 
 		mutex_lock(&tqp->owner->lock);
 		path = tbv_select_native_data_path_for_qp_locked(tqp);
-		waits = !path && tbv_qp_waits_for_link_locked(tqp);
+		waits = !path && tbv_qp_post_waits_locked(tqp);
 		mutex_unlock(&tqp->owner->lock);
 		if (!path) {
 			atomic64_inc(&tqp->owner->data_wr_no_path);
@@ -9175,8 +9223,11 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	}
 	ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
 	if (ret) {
-		/* No path while its QP waits for a link: the timer resends. */
-		bool waits = ret == -ENOTCONN && tbv_qp_waits_for_link(tqp);
+		/*
+		 * No path while its QP waits for a link, or its link is
+		 * going away or resetting: the timer resends.
+		 */
+		bool waits = ret == -ENOTCONN && tbv_qp_post_waits(tqp);
 
 		switch (tbv_qp_unpost_send(tqp, ctx, waits)) {
 		case TBV_UNPOST_DONE:

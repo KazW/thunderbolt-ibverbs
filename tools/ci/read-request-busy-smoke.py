@@ -116,8 +116,11 @@ static bool tbv_qp_resends_after_reset_locked(struct tbv_qp *q)
 	return !q->closing && q->state != IB_QPS_RESET &&
 	       q->state != IB_QPS_ERR && tbv_qp_tx_timeout_jiffies_locked(q);
 }
-/* No QP here waits unbound for a link: device-keep-smoke runs that. */
-static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *q)
+/*
+ * No post here waits for a link (its QP unbound, or on a link going away
+ * or resetting): device-keep-smoke runs that.
+ */
+static bool tbv_qp_post_waits_locked(const struct tbv_qp *q)
 { (void)q; return false; }
 /* retry_cnt 7: ACK timeout x 8. */
 static unsigned long tbv_qp_rx_timeout_jiffies_locked(struct tbv_qp *q,

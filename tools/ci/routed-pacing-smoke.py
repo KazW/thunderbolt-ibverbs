@@ -377,8 +377,11 @@ static bool tbv_dev_force_tx_busy(void) {{ return false; }}
 static u8 tbv_qp_send_max_retries(const struct tbv_qp *q) {{ (void)q; return 7; }}
 static bool tbv_qp_resends_after_reset_locked(const struct tbv_qp *q)
 {{ return !q->no_resend; }}
-/* No QP here waits unbound for a link: device-keep-smoke runs that. */
-static bool tbv_qp_waits_for_link_locked(const struct tbv_qp *q)
+/*
+ * No post here waits for a link (its QP unbound, or on a link going away
+ * or resetting): device-keep-smoke runs that.
+ */
+static bool tbv_qp_post_waits_locked(const struct tbv_qp *q)
 {{ (void)q; return false; }}
 /* An RC QP: flushed in ERR or closing, failed as retries exhausted otherwise. */
 static int tbv_qp_reset_loss_status_locked(const struct tbv_qp *q)

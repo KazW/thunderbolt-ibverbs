@@ -24,7 +24,8 @@ timer and requester timeout that send a kept post again, and the
 workqueue that binds waiting QPs (tbv_qp_rebind_waiting() itself is
 run). The C half runs the
 decisions: tbv_unpost_send_decide(), tbv_read_requeue_decide(),
-tbv_qp_waits_for_link(), tbv_select_gsi_path_locked(),
+tbv_qp_post_waits() with tbv_qp_link_going_locked(),
+tbv_select_gsi_path_locked(),
 tbv_ibdev_report_port(), tbv_ibdev_next_kept_locked(),
 tbv_ibdev_reboot_locked(), tbv_mad_ibdev_locked() with
 tbv_ibdev_holds_gid() and tbv_ibdev_unlist_locked() (which device's GSI QP
@@ -187,8 +188,39 @@ MUTANTS = {
         ("return retried || (waits && resends);", "return retried;")]),
     'read-wait-requeued-without-timer': ('kernel/ibdev.c', [
         ("return retried || (waits && resends);", "return retried || waits;")]),
+    # Hardware T4: a post while its QP is still bound to a link going away
+    # or resetting.
+    'post-waits-ignores-going': ('kernel/ibdev.c', [
+        ("\treturn tbv_qp_waits_for_link_locked(tqp) ||\n\t       tbv_qp_link_going_locked(tqp);",
+         "\treturn tbv_qp_waits_for_link_locked(tqp);")]),
+    'post-waits-ignores-unbound': ('kernel/ibdev.c', [
+        ("\treturn tbv_qp_waits_for_link_locked(tqp) ||\n\t       tbv_qp_link_going_locked(tqp);",
+         "\treturn tbv_qp_link_going_locked(tqp);")]),
+    'link-going-ignores-removing': ('kernel/ibdev.c', [
+        ("\tif (rail->removing)\n\t\treturn true;\n\tlist_for_each_entry(pos, &rail->peer->rails, node)",
+         "\tlist_for_each_entry(pos, &rail->peer->rails, node)")]),
+    'link-going-ignores-reset': ('kernel/ibdev.c', [
+        ("\tlist_for_each_entry(pos, &rail->peer->rails, node)\n\t\tif (tbv_rail_bindable_locked(pos))\n\t\t\treturn false;\n\treturn true;",
+         "\t(void)pos;\n\treturn false;")]),
+    'link-going-any-rail-up': ('kernel/ibdev.c', [
+        ("\tlist_for_each_entry(pos, &rail->peer->rails, node)\n\t\tif (tbv_rail_bindable_locked(pos))\n\t\t\treturn false;\n\treturn true;",
+         "\t(void)pos;\n\treturn true;")]),
+    'link-going-gsi': ('kernel/ibdev.c', [
+        ("\tif (!rail || !rail->peer || tqp->type == IB_QPT_GSI ||", "\tif (!rail || !rail->peer ||")]),
+    'link-going-routed': ('kernel/ibdev.c', [
+        ("\t    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing)",
+         "\t    tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing)")]),
+    'link-going-dmabuf': ('kernel/ibdev.c', [
+        ("\t    READ_ONCE(tqp->route_dst) || tbv_dmabuf_verbs_enabled() ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing)",
+         "\t    READ_ONCE(tqp->route_dst) ||\n\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing)")]),
+    'link-going-err': ('kernel/ibdev.c', [
+        ("\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing)",
+         "\t    READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing)")]),
+    'link-going-closing': ('kernel/ibdev.c', [
+        ("\t    READ_ONCE(tqp->state) == IB_QPS_ERR || READ_ONCE(tqp->closing))\n\t\treturn false;\n\tif (rail->removing)",
+         "\t    READ_ONCE(tqp->state) == IB_QPS_ERR)\n\t\treturn false;\n\tif (rail->removing)")]),
     'waits-wrapper-never': ('kernel/ibdev.c', [
-        ("\twaits = tbv_qp_waits_for_link_locked(tqp);\n", "\twaits = false;\n")]),
+        ("\twaits = tbv_qp_post_waits_locked(tqp);\n", "\twaits = false;\n")]),
 
     # --- A kept device's netdev and MADs (finding 2) ---
     'gsi-kept-no-route': ('kernel/ibdev.c', [
@@ -339,11 +371,11 @@ MUTANTS = {
          "\t/* So does the multi-hop forwarding table. */")]),
     # Finding 1: the post paths ask whether the QP waits.
     'post-send-no-waits': ('kernel/ibdev.c', [
-        ("bool waits = ret == -ENOTCONN && tbv_qp_waits_for_link(tqp);", "bool waits = false;")]),
+        ("bool waits = ret == -ENOTCONN && tbv_qp_post_waits(tqp);", "bool waits = false;")]),
     'post-send-waits-any-error': ('kernel/ibdev.c', [
-        ("bool waits = ret == -ENOTCONN && tbv_qp_waits_for_link(tqp);", "bool waits = tbv_qp_waits_for_link(tqp);")]),
+        ("bool waits = ret == -ENOTCONN && tbv_qp_post_waits(tqp);", "bool waits = tbv_qp_post_waits(tqp);")]),
     'read-dispatch-no-waits': ('kernel/ibdev.c', [
-        ("\t\twaits = !path && tbv_qp_waits_for_link_locked(tqp);\n", "")]),
+        ("\t\twaits = !path && tbv_qp_post_waits_locked(tqp);\n", "")]),
     'unpost-posted-not-queued': ('kernel/ibdev.c', [
         ("\t} else if (result == TBV_UNPOST_POSTED) {\n\t\ttbv_send_mark_queued(send, jiffies);\n\t\ttbv_qp_schedule_timeout_locked(tqp);\n\t}",
          "\t}")]),
