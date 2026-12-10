@@ -186,8 +186,20 @@ bool tbv_nhi_is_unbinding(struct tbv_state *state, const struct device *nhi)
  * flags is read: not once @xd is unplugged or being removed (its domain
  * may be freed, tbv_service_xd_nhi()), nor while its NHI's driver is
  * unbinding (between the release of our services on it and its remove(),
- * tbv_nhi_is_unbinding()), and only on an allowed domain. Returns 0 with
- * the XDomain's NHI in @nhi, else -ENODEV.
+ * tbv_nhi_is_unbinding()), nor once the NHI has no driver, and only on an
+ * allowed domain. Returns 0 with the XDomain's NHI in @nhi, else -ENODEV.
+ *
+ * The NHI's driver is read for an unbind our notifier did not see: one
+ * whose BUS_NOTIFY_UNBIND_DRIVER came before the notifier registered (a
+ * modprobe during an NHI unbind), so nothing marked it. The driver core
+ * clears it (under the NHI's device lock) only after the NHI's remove(),
+ * whose tb_stop() has flagged the XDomains removing by then on every
+ * kernel we know; this catches an XDomain left unflagged. What it cannot
+ * catch: a probe from such a modprobe between that UNBIND_DRIVER and the
+ * NHI's remove() flagging the XDomain, while the driver is still set.
+ * That service stays bound past the remove(), as before the notifier.
+ * The NHI's struct device outlives its driver (it goes with the PCI
+ * device), and is reached only through a live XDomain.
  */
 static int tbv_service_probe_check(struct tbv_state *state,
 				   const struct tb_xdomain *xd,
@@ -197,6 +209,8 @@ static int tbv_service_probe_check(struct tbv_state *state,
 	if (!*nhi)
 		return -ENODEV;
 	if (tbv_nhi_is_unbinding(state, *nhi))
+		return -ENODEV;
+	if (!READ_ONCE((*nhi)->driver))
 		return -ENODEV;
 	if (!tbv_service_native_domain_allowed(state, xd))
 		return -ENODEV;

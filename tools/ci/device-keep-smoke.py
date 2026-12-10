@@ -373,6 +373,8 @@ probe_check = func(service_c, 'tbv_service_probe_check')
 assert re.search(r'\{\s*\*nhi = tbv_service_xd_nhi\(xd\);\s*if \(!\*nhi\)\s*return -ENODEV;', probe_check) and \
     at(probe_check, 'if (!*nhi)', 'probe check') < at(probe_check, 'tbv_service_native_domain_allowed(', 'probe check'), \
     'service.c: the probe check reads the XDomain\'s flags before its domain'
+assert at(probe_check, 'if (!*nhi)', 'probe check') < at(probe_check, 'READ_ONCE((*nhi)->driver)', 'probe check'), \
+    'service.c: the probe check reads the NHI\'s driver only through a live XDomain'
 xd_nhi = func(service_c, 'tbv_service_xd_nhi')
 assert at(xd_nhi, 'READ_ONCE(xd->removing)', 'xd nhi') < at(xd_nhi, 'xd->tb', 'xd nhi'), \
     'service.c: tbv_service_xd_nhi() reads the flags before the domain'
@@ -2619,7 +2621,7 @@ SHIM void list_del_init(struct list_head *n)
 /* The Thunderbolt bus (tb_bus_type, not exported to modules). */
 struct bus_type { int unused; };
 static struct bus_type tb_bus;
-struct device_driver { bool registered; const struct bus_type *bus; };
+struct device_driver { bool registered; const struct bus_type *bus; const char *name; };
 /*
  * service: a tb_service (else another device on the bus, an XDomain).
  * locked: its device lock is held; locks: how often it was taken.
@@ -2646,6 +2648,8 @@ struct tb_service_driver { struct device_driver driver; };
 static struct tb_service_driver tbv_service_driver;
 /* Another driver's (thunderbolt_net's, bound by a sysfs bind). */
 static struct device_driver other_driver;
+/* The NHIs' driver (nhi_driver in the thunderbolt core). */
+static struct device_driver nhi_driver = { .name = "thunderbolt" };
 SHIM void device_lock(struct device *d)
 {
 	assert(!d->locked);
@@ -2725,6 +2729,7 @@ static void setup(void)
 {
 	int i;
 
+	nhi[0] = nhi[1] = (struct device){ .driver = &nhi_driver };
 	for (i = 0; i < 4; i++) {
 		xds[i] = (struct tb_xdomain){ .tb = &tbs[i / 2] };
 		svcs[i] = (struct tb_service){
@@ -2774,6 +2779,26 @@ static void test_probe_check(void)
 	/* An allowed domain does not let a removed XDomain through. */
 	xds[2].removing = true;
 	assert(tbv_service_probe_check(&state, &xds[2], &found) == -ENODEV && !found);
+
+	/*
+	 * Review 5, finding 4: an NHI whose driver is gone (an unbind our
+	 * notifier never saw, so never marked) takes no service, even on an
+	 * XDomain still unflagged; the other NHI's still bind.
+	 */
+	setup();
+	nhi[0].driver = NULL;
+	assert(tbv_service_probe_check(&state, &xds[0], &found) == -ENODEV);
+	assert(!tbv_service_probe_check(&state, &xds[2], &found) && found == &nhi[1]);
+	/*
+	 * The usual case once the NHI has unbound: its XDomain is removed,
+	 * and only the flags are read (the NHI is not even reported).
+	 */
+	xds[0].removing = true;
+	found = &nhi[1];
+	assert(tbv_service_probe_check(&state, &xds[0], &found) == -ENODEV && !found);
+	xds[0].removing = false;
+	nhi[0].driver = &nhi_driver;
+	assert(!tbv_service_probe_check(&state, &xds[0], &found) && found == &nhi[0]);
 }
 
 static void test_release_nhi(void)
@@ -3013,7 +3038,7 @@ int main(void)
 	test_unbinding_mark();
 	test_rail_removal();
 	test_tunnel_check();
-	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again; the NHI release unbinds only our services on that NHI's live XDomains, waits for a probe under way on one (unbinding it if it bound, after its unwind if it saw the mark), leaves other drivers' alone, and walks nothing once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before; native work enables no tunnel once its rail is stopped or removing, and retries none)");
+	puts("device keep services: PASS (a probe on an unplugged or removed XDomain is refused before its domain is read, and on an NHI whose driver is unbinding until it has unbound, gone, or bound again, or whose driver is gone; the NHI release unbinds only our services on that NHI's live XDomains, waits for a probe under way on one (unbinding it if it bound, after its unwind if it saw the mark), leaves other drivers' alone, and walks nothing once our driver is unregistered; a rail's removal never hands off to teardown_work while its NHI unbinds, and the unbind waits for removals of its rails handed off before; native work enables no tunnel once its rail is stopped or removing, and retries none)");
 	return 0;
 }
 '''

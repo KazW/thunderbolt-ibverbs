@@ -588,6 +588,12 @@ MUTANTS = {
     'lists-initialized-with-verbs-only': ('kernel/core.c', [
         ("\tINIT_LIST_HEAD(&state->ibdevs);\n", "")]),
     # Review 4, finding 5: an NHI marked unbinding takes no new service.
+    # Review 5, finding 4: an NHI with no driver takes no service.
+    'probe-ignores-nhi-driver': ('kernel/service.c', [
+        ("\tif (!READ_ONCE((*nhi)->driver))\n\t\treturn -ENODEV;\n", "")]),
+    'probe-nhi-driver-before-flags': ('kernel/service.c', [
+        ("\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n",
+         "\tif (xd->tb && xd->tb->nhi && !READ_ONCE(xd->tb->nhi->dev->driver))\n\t\treturn -ENODEV;\n\t*nhi = tbv_service_xd_nhi(xd);\n\tif (!*nhi)\n\t\treturn -ENODEV;\n")]),
     'probe-ignores-unbinding': ('kernel/service.c', [
         ("\tif (tbv_nhi_is_unbinding(state, *nhi))\n\t\treturn -ENODEV;\n", "")]),
     'probe-no-recheck': ('kernel/service.c', [
