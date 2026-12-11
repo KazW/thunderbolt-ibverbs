@@ -298,7 +298,7 @@ int main(void)
 	q.schedules = 0;
 	assert(tbv_qp_dispatch_pending_reads(&q, NULL) == 0);
 	assert(sends == 1 && send_order[0] == 10 && a.dispatched && !a.busy_jiffies);
-	assert(!b.dispatched && q.schedules && q.scheduled_delay == 1);
+	assert(!b.dispatched && q.schedules && q.scheduled_delay == 0);
 	/* The held send leaves (timeout_work); then the later READ. */
 	list_del_init(&w11.hold_node);
 	assert(tbv_qp_dispatch_pending_reads(&q, NULL) == 0);

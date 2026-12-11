@@ -46,9 +46,9 @@
 #define TBV_IBDEV_MAX_QP 256
 #define TBV_IBDEV_MAX_QP_WR 1024
 #define TBV_IBDEV_MAX_CQ 256
-#define TBV_IBDEV_MAX_SGE 4
+#define TBV_IBDEV_MAX_SGE 32
 #define TBV_IBDEV_MAX_READ_CTX 128
-#define TBV_IBDEV_MAX_QP_RD_ATOM 16
+#define TBV_IBDEV_MAX_QP_RD_ATOM 64
 #define TBV_IBDEV_QPN_MIN 0x900
 #define TBV_IBDEV_QPN_MAX 0x00ffffff
 #define TBV_IBDEV_PAGE_SIZE_CAP (SZ_4K | SZ_2M | SZ_1G)
@@ -1180,7 +1180,8 @@ static void tbv_qp_schedule_timeout_delay_locked(struct tbv_qp *tqp,
 
 	lockdep_assert_held(&tqp->lock);
 
-	if (!delay || tqp->closing || (tqp->timeout_work_armed && !replace))
+	if ((!delay && !replace) || tqp->closing ||
+	    (tqp->timeout_work_armed && !replace))
 		return;
 
 	tqp->timeout_work_armed = true;
@@ -6037,7 +6038,7 @@ static void tbv_read_resp_ctx_put(struct tbv_read_resp_ctx *ctx)
 	if (!ctx)
 		return;
 	if (refcount_dec_and_test(&ctx->refs)) {
-		vfree(ctx->data);
+		kvfree(ctx->data);
 		tbv_path_put_response(ctx->rx_path);
 		tbv_mr_put(ctx->mr);
 		tbv_qp_put(ctx->tqp);
@@ -7125,6 +7126,57 @@ static void tbv_get_send_segments(struct tbv_send_segment *dst,
 	}
 }
 
+static int tbv_prepare_one_segment(struct tbv_qp *tqp, const struct ib_sge *sge,
+				   u32 *total, bool require_local_write,
+				   struct tbv_mr **mr_out, u64 *addr_out,
+				   u32 *len_out)
+{
+	struct tbv_mr *mr;
+	u64 mr_end;
+	u64 end;
+
+	if (check_add_overflow(*total, sge->length, total) ||
+	    *total > tbv_qp_max_msg_size(tqp))
+		return -EMSGSIZE;
+	if (check_add_overflow(sge->addr, (u64)sge->length, &end))
+		return -EINVAL;
+
+	if (tbv_qp_accepts_kernel_dma_lkey(tqp, sge->lkey)) {
+		if (!ib_virt_dma_to_ptr(sge->addr))
+			return -EFAULT;
+		*mr_out = NULL;
+		*addr_out = sge->addr;
+		*len_out = sge->length;
+		return 0;
+	}
+
+	mr = tbv_mr_get(tqp->owner, sge->lkey);
+	if (!mr)
+		return -EINVAL;
+	if (mr->base.pd != tqp->base.pd) {
+		tbv_mr_put(mr);
+		return -EACCES;
+	}
+	if (mr->dma_mr) {
+		tbv_mr_put(mr);
+		return -EOPNOTSUPP;
+	}
+	if (check_add_overflow(mr->start, mr->length, &mr_end) ||
+	    sge->addr < mr->start || end > mr_end) {
+		tbv_mr_put(mr);
+		return -EFAULT;
+	}
+	if (require_local_write && !(mr->access & IB_ACCESS_LOCAL_WRITE)) {
+		tbv_mr_put(mr);
+		return -EACCES;
+	}
+
+	*mr_out = mr;
+	*addr_out = sge->addr;
+	*len_out = sge->length;
+	return 0;
+}
+
 static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 				     const struct ib_send_wr *wr,
 				     struct tbv_send_segment *segs,
@@ -7144,59 +7196,15 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 
 	for (i = 0; i < wr->num_sge; i++) {
 		const struct ib_sge *sge = &wr->sg_list[i];
-		struct tbv_mr *mr;
-		u64 mr_end;
-		u64 end;
 
 		if (!sge->length)
 			continue;
-		if (check_add_overflow(total, sge->length, &total) ||
-		    total > tbv_qp_max_msg_size(tqp)) {
-			ret = -EMSGSIZE;
+		ret = tbv_prepare_one_segment(tqp, sge, &total, false,
+					      &segs[nsegs].mr,
+					      &segs[nsegs].addr,
+					      &segs[nsegs].length);
+		if (ret)
 			goto err_release;
-		}
-		if (check_add_overflow(sge->addr, (u64)sge->length, &end)) {
-			ret = -EINVAL;
-			goto err_release;
-		}
-
-		if (tbv_qp_accepts_kernel_dma_lkey(tqp, sge->lkey)) {
-			if (!ib_virt_dma_to_ptr(sge->addr)) {
-				ret = -EFAULT;
-				goto err_release;
-			}
-			segs[nsegs].mr = NULL;
-			segs[nsegs].addr = sge->addr;
-			segs[nsegs].length = sge->length;
-			nsegs++;
-			continue;
-		}
-
-		mr = tbv_mr_get(tqp->owner, sge->lkey);
-		if (!mr) {
-			ret = -EINVAL;
-			goto err_release;
-		}
-		if (mr->base.pd != tqp->base.pd) {
-			tbv_mr_put(mr);
-			ret = -EACCES;
-			goto err_release;
-		}
-		if (mr->dma_mr) {
-			tbv_mr_put(mr);
-			ret = -EOPNOTSUPP;
-			goto err_release;
-		}
-		if (check_add_overflow(mr->start, mr->length, &mr_end) ||
-		    sge->addr < mr->start || end > mr_end) {
-			tbv_mr_put(mr);
-			ret = -EFAULT;
-			goto err_release;
-		}
-
-		segs[nsegs].mr = mr;
-		segs[nsegs].addr = sge->addr;
-		segs[nsegs].length = sge->length;
 		nsegs++;
 	}
 
@@ -7214,28 +7222,30 @@ static int tbv_prepare_read_segments(struct tbv_qp *tqp,
 				     struct tbv_read_segment *segs,
 				     int *nsegs_out, u32 *length_out)
 {
-	struct tbv_send_segment send_segs[TBV_IBDEV_MAX_SGE];
 	u32 total = 0;
 	int nsegs = 0;
-	int copied = 0;
-	int ret;
+	int ret = 0;
 	int i;
 
-	ret = tbv_prepare_send_segments(tqp, wr, send_segs, &nsegs, &total);
-	if (ret)
-		return ret;
+	if (wr->send_flags & IB_SEND_INLINE)
+		return -EOPNOTSUPP;
+	if (wr->num_sge > TBV_IBDEV_MAX_SGE)
+		return -EINVAL;
+	if (wr->num_sge && !wr->sg_list)
+		return -EINVAL;
 
-	for (i = 0; i < nsegs; i++) {
-		if (send_segs[i].mr &&
-		    !(send_segs[i].mr->access & IB_ACCESS_LOCAL_WRITE)) {
-			ret = -EACCES;
+	for (i = 0; i < wr->num_sge; i++) {
+		const struct ib_sge *sge = &wr->sg_list[i];
+
+		if (!sge->length)
+			continue;
+		ret = tbv_prepare_one_segment(tqp, sge, &total, true,
+					      &segs[nsegs].mr,
+					      &segs[nsegs].addr,
+					      &segs[nsegs].length);
+		if (ret)
 			goto err_release;
-		}
-		segs[i].mr = send_segs[i].mr;
-		segs[i].addr = send_segs[i].addr;
-		segs[i].length = send_segs[i].length;
-		memset(&send_segs[i], 0, sizeof(send_segs[i]));
-		copied++;
+		nsegs++;
 	}
 
 	*nsegs_out = nsegs;
@@ -7243,8 +7253,7 @@ static int tbv_prepare_read_segments(struct tbv_qp *tqp,
 	return 0;
 
 err_release:
-	tbv_release_read_segments(segs, copied);
-	tbv_release_send_segments(send_segs, nsegs);
+	tbv_release_read_segments(segs, nsegs);
 	return ret;
 }
 
@@ -8286,7 +8295,7 @@ static void tbv_qp_kick_held_sends_locked(struct tbv_qp *tqp)
 {
 	lockdep_assert_held(&tqp->lock);
 	if (tbv_qp_held_send_ready_locked(tqp))
-		tbv_qp_schedule_timeout_delay_locked(tqp, 1, true);
+		tbv_qp_schedule_timeout_delay_locked(tqp, 0, true);
 }
 
 /*
@@ -8674,12 +8683,9 @@ static bool tbv_qp_send_wr_signaled(const struct tbv_qp *tqp,
 
 static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
-	struct tbv_read_segment segs[TBV_IBDEV_MAX_SGE];
 	const struct ib_rdma_wr *rwr = rdma_wr(wr);
 	struct tbv_read_ctx *ctx;
-	u32 total_len = 0;
 	u64 remote_end;
-	int nsegs = 0;
 	int ret;
 
 	if (!tbv_qp_has_dest_qp(tqp))
@@ -8692,44 +8698,42 @@ static int tbv_post_rdma_read(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		return -EINVAL;
 	atomic64_inc(&tqp->owner->data_wr_live);
 
-	ret = tbv_prepare_read_segments(tqp, wr, segs, &nsegs, &total_len);
-	if (ret) {
-		atomic64_inc(&tqp->owner->data_wr_copy_error);
-		goto err_put_qp;
-	}
-	if (check_add_overflow(rwr->remote_addr, (u64)total_len,
-			       &remote_end)) {
-		ret = -EINVAL;
-		goto err_release_segs;
-	}
-
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx) {
 		ret = -ENOMEM;
-		goto err_release_segs;
+		goto err_put_qp;
 	}
 	ctx->tqp = tqp;
 	refcount_set(&ctx->refs, 1);
 	spin_lock_init(&ctx->lock);
 	mutex_init(&ctx->data_lock);
 	INIT_LIST_HEAD(&ctx->resp_frags);
+	INIT_LIST_HEAD(&ctx->node);
+	INIT_LIST_HEAD(&ctx->sqe.node);
+
+	ret = tbv_prepare_read_segments(tqp, wr, ctx->segs, &ctx->nsegs,
+					&ctx->total_len);
+	if (ret) {
+		atomic64_inc(&tqp->owner->data_wr_copy_error);
+		goto err_put_ctx;
+	}
+	if (check_add_overflow(rwr->remote_addr, (u64)ctx->total_len,
+			       &remote_end)) {
+		ret = -EINVAL;
+		goto err_put_ctx;
+	}
+
 	ctx->wr_id = wr->wr_id;
 	ctx->remote_addr = rwr->remote_addr;
 	ctx->rkey = rwr->rkey;
 	ctx->signaled = tbv_qp_send_wr_signaled(tqp, wr);
-	ctx->total_len = total_len;
-	ctx->nfrags = tbv_msg_nfrags(total_len);
-	ctx->nsegs = nsegs;
-	memcpy(ctx->segs, segs, sizeof(ctx->segs));
-	memset(segs, 0, sizeof(segs));
-	INIT_LIST_HEAD(&ctx->node);
+	ctx->nfrags = tbv_msg_nfrags(ctx->total_len);
 
 	ret = tbv_qp_reserve_sendq(tqp);
 	if (ret)
 		goto err_put_ctx;
 	ctx->sq_counted = true;
 
-	INIT_LIST_HEAD(&ctx->sqe.node);
 	ret = tbv_qp_queue_read(tqp, ctx);
 	if (ret)
 		goto err_put_ctx;
@@ -8745,8 +8749,6 @@ err_put_ctx:
 		tbv_qp_release_sendq_counted(tqp, &ctx->sq_counted);
 	tbv_read_ctx_put(ctx);
 	return ret;
-err_release_segs:
-	tbv_release_read_segments(segs, nsegs);
 err_put_qp:
 	atomic64_dec(&tqp->owner->data_wr_live);
 	tbv_qp_put(tqp);
@@ -9211,11 +9213,8 @@ static int tbv_post_local_op(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 
 static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
-	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE] = {};
 	struct tbv_send_ctx *ctx;
 	unsigned long flags;
-	u32 total_len = 0;
-	int nsegs = 0;
 	bool credit_consumed = false;
 	u32 credit_gen = 0;
 	bool recv_credit_required;
@@ -9260,23 +9259,39 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		return -EINVAL;
 	atomic64_inc(&tqp->owner->data_wr_live);
 
-	ret = tbv_prepare_send_segments(tqp, wr, segs, &nsegs, &total_len);
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		ret = -ENOMEM;
+		goto err_put_qp;
+	}
+	ctx->tqp = tqp;
+	refcount_set(&ctx->refs, 1);
+	spin_lock_init(&ctx->lock);
+	INIT_LIST_HEAD(&ctx->node);
+	INIT_LIST_HEAD(&ctx->retry_node);
+	INIT_LIST_HEAD(&ctx->hold_node);
+	INIT_LIST_HEAD(&ctx->sqe.node);
+	atomic_set(&ctx->tx_pending, 0);
+
+	ret = tbv_prepare_send_segments(tqp, wr, ctx->segs, &ctx->nsegs,
+					&ctx->total_len);
 	if (ret) {
 		atomic64_inc(&tqp->owner->data_wr_copy_error);
-		goto err_put_qp;
+		goto err_put_ctx;
 	}
 	if (tbv_dmabuf_verbs_enabled()) {
 		int i;
 
-		for (i = 0; i < nsegs; i++) {
-			if (!segs[i].mr || !segs[i].mr->dmabuf)
+		for (i = 0; i < ctx->nsegs; i++) {
+			if (!ctx->segs[i].mr || !ctx->segs[i].mr->dmabuf)
 				continue;
 			/* One contiguous GPU output lease; host scatter/gather still
 			 * works via ordinary-MR staging in descriptor mode. */
-			if (nsegs != 1 || (segs[i].addr - segs[i].mr->start) % SZ_4K ||
-			    total_len % 32) {
+			if (ctx->nsegs != 1 ||
+			    (ctx->segs[i].addr - ctx->segs[i].mr->start) % SZ_4K ||
+			    ctx->total_len % 32) {
 				ret = -EOPNOTSUPP;
-				goto err_release_segs;
+				goto err_put_ctx;
 			}
 		}
 	}
@@ -9284,10 +9299,10 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		const struct ib_rdma_wr *rwr = rdma_wr(wr);
 		u64 remote_end;
 
-		if (check_add_overflow(rwr->remote_addr, (u64)total_len,
+		if (check_add_overflow(rwr->remote_addr, (u64)ctx->total_len,
 				       &remote_end)) {
 			ret = -EINVAL;
-			goto err_release_segs;
+			goto err_put_ctx;
 		}
 	}
 
@@ -9311,31 +9326,14 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 			atomic64_inc(&tqp->owner->data_wr_no_recv_credit);
 			ret = 0;
 		} else {
-			goto err_release_segs;
+			goto err_put_ctx;
 		}
 	}
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx) {
-		ret = -ENOMEM;
-		goto err_return_credit;
-	}
-	ctx->tqp = tqp;
-	refcount_set(&ctx->refs, 1);
-	spin_lock_init(&ctx->lock);
 	ctx->wr_id = wr->wr_id;
 	ctx->signaled = tbv_qp_send_wr_signaled(tqp, wr);
 	ctx->wc_opcode = is_write ? IB_WC_RDMA_WRITE : IB_WC_SEND;
-	INIT_LIST_HEAD(&ctx->node);
-	INIT_LIST_HEAD(&ctx->retry_node);
-	INIT_LIST_HEAD(&ctx->hold_node);
-	atomic_set(&ctx->tx_pending, 0);
-	ctx->total_len = total_len;
-	ctx->nfrags = tbv_msg_nfrags(total_len);
-	ctx->nsegs = nsegs;
-	memcpy(ctx->segs, segs, sizeof(ctx->segs));
-	memset(segs, 0, sizeof(segs));
-	nsegs = 0;
+	ctx->nfrags = tbv_msg_nfrags(ctx->total_len);
 	ctx->opcode = send_with_imm ? TBV_NATIVE_DATA_OP_SEND_IMM :
 		      is_send ? TBV_NATIVE_DATA_OP_SEND :
 		      write_with_imm ? TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM :
@@ -9365,7 +9363,6 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	 * of the lock numbers, queues and holds the send, so the queue stays
 	 * in PSN order and a send is held only while it is queued.
 	 */
-	INIT_LIST_HEAD(&ctx->sqe.node);
 	tbv_send_ctx_get(ctx);
 	spin_lock_irqsave(&tqp->lock, flags);
 	ret = tbv_qp_queue_send_locked(tqp, ctx);
@@ -9426,11 +9423,6 @@ err_put_ctx:
 	if (credit_consumed)
 		tbv_qp_return_remote_recv_credit(tqp, credit_gen);
 	return ret;
-err_return_credit:
-	if (credit_consumed)
-		tbv_qp_return_remote_recv_credit(tqp, credit_gen);
-err_release_segs:
-	tbv_release_send_segments(segs, nsegs);
 err_put_qp:
 	atomic64_dec(&tqp->owner->data_wr_live);
 	tbv_qp_put(tqp);
@@ -12305,7 +12297,7 @@ tbv_read_resp_ctx_alloc(struct tbv_qp *tqp, struct tbv_mr *mr,
 	ctx->data_len = req->imm_data;
 	ctx->nfrags = tbv_msg_nfrags(ctx->data_len);
 	if (ctx->data_len) {
-		ctx->data = vmalloc(ctx->data_len);
+		ctx->data = kvmalloc(ctx->data_len, GFP_KERNEL);
 		if (!ctx->data) {
 			if (status)
 				*status = -ENOMEM;
@@ -12337,8 +12329,35 @@ static int tbv_send_read_response_ctx(struct tbv_read_resp_ctx *ctx)
 	unsigned long flags;
 	bool selected_ref = false;
 
-	path = tbv_select_read_response_path(state, tqp, ctx->rx_path,
-					     &selected_ref);
+	if (!READ_ONCE(tqp->route_dst) &&
+	    total_len >= state->native_write_stripe_min_bytes) {
+		struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS] = {};
+		u32 path_count;
+		u32 i;
+
+		mutex_lock(&state->lock);
+		path_count = tbv_collect_native_data_paths_for_qp_locked(
+			tqp, paths, ARRAY_SIZE(paths));
+		mutex_unlock(&state->lock);
+		if (path_count > 1) {
+			u32 idx = req->psn % path_count;
+
+			path = paths[idx];
+			selected_ref = true;
+			for (i = 0; i < path_count; i++) {
+				if (i != idx)
+					tbv_release_path_refs(&paths[i], 1);
+			}
+		} else {
+			tbv_release_path_refs(paths, path_count);
+			path = tbv_select_read_response_path(state, tqp,
+							     ctx->rx_path,
+							     &selected_ref);
+		}
+	} else {
+		path = tbv_select_read_response_path(state, tqp, ctx->rx_path,
+						     &selected_ref);
+	}
 	if (!path)
 		return -ENOTCONN;
 	if (!selected_ref) {
