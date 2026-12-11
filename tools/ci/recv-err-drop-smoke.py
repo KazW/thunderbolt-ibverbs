@@ -85,7 +85,7 @@ enum ib_wc_status { IB_WC_SUCCESS, IB_WC_LOC_LEN_ERR, IB_WC_LOC_PROT_ERR = 4,
 		    IB_WC_GENERAL_ERR = 21 };
 enum ib_wc_opcode { IB_WC_RECV = 128, IB_WC_RECV_RDMA_WITH_IMM };
 enum { IB_WC_WITH_IMM = 2, IB_ACCESS_REMOTE_WRITE = 2 };
-struct ib_qp { void *recv_cq; u32 qp_num; };
+struct ib_qp { void *pd; void *recv_cq; u32 qp_num; };
 struct ib_wc { u64 wr_id; void *wr_cqe; enum ib_wc_status status;
 	       enum ib_wc_opcode opcode; struct ib_qp *qp; u32 byte_len;
 	       u32 src_qp; int pkey_index; int port_num; int wc_flags;
@@ -132,7 +132,7 @@ struct tbv_rx_reorder_msg {
 	u32 src_qp, psn, total_len, imm_data, rkey, received, retry_frags;
 	bool with_imm, congested, linked;
 };
-struct tbv_mr { u32 access; };
+struct tbv_mr { struct { void *pd; } base; u32 access; };
 static struct tbv_mr the_mr = { .access = IB_ACCESS_REMOTE_WRITE };
 static struct tbv_mr *tbv_mr_get(struct tbv_state *s, u32 key)
 {

@@ -234,6 +234,7 @@ struct tbv_recv_wqe {
 	u32 length;
 	u32 lkey;
 	bool kernel_cqe;
+	bool kernel_dma;
 };
 
 struct tbv_send_segment {
@@ -901,7 +902,8 @@ static bool tbv_qp_is_kernel_gsi(const struct tbv_qp *tqp)
 static bool tbv_qp_accepts_kernel_dma_lkey(const struct tbv_qp *tqp,
 					   u32 lkey)
 {
-	return tbv_qp_is_kernel_gsi(tqp) &&
+	return tqp && !tqp->base.uobject &&
+	       (tqp->type == IB_QPT_GSI || tqp->type == IB_QPT_RC) &&
 	       lkey == tqp->base.pd->local_dma_lkey &&
 	       ib_uses_virt_dma(tqp->base.device);
 }
@@ -4998,6 +5000,10 @@ static int tbv_query_device(struct ib_device *ibdev,
 	attr->fw_ver = 0;
 	attr->sys_image_guid = ibdev->node_guid;
 	attr->device_cap_flags = IB_DEVICE_CHANGE_PHY_PORT;
+	if (!tbv_dmabuf_verbs_enabled()) {
+		attr->device_cap_flags |= IB_DEVICE_MEM_MGT_EXTENSIONS;
+		attr->max_fast_reg_page_list_len = TBV_IBDEV_MAX_FAST_REG_PAGES;
+	}
 	attr->kernel_cap_flags = IBK_LOCAL_DMA_LKEY;
 	attr->max_mr_size = U64_MAX;
 	attr->page_size_cap = TBV_IBDEV_PAGE_SIZE_CAP;
@@ -7115,7 +7121,7 @@ static void tbv_get_send_segments(struct tbv_send_segment *dst,
 	for (i = 0; i < nsegs; i++) {
 		dst[i] = src[i];
 		if (dst[i].mr)
-			refcount_inc(&dst[i].mr->refs);
+			tbv_mr_ref_op(dst[i].mr);
 	}
 }
 
@@ -7152,6 +7158,18 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 		if (check_add_overflow(sge->addr, (u64)sge->length, &end)) {
 			ret = -EINVAL;
 			goto err_release;
+		}
+
+		if (tbv_qp_accepts_kernel_dma_lkey(tqp, sge->lkey)) {
+			if (!ib_virt_dma_to_ptr(sge->addr)) {
+				ret = -EFAULT;
+				goto err_release;
+			}
+			segs[nsegs].mr = NULL;
+			segs[nsegs].addr = sge->addr;
+			segs[nsegs].length = sge->length;
+			nsegs++;
+			continue;
 		}
 
 		mr = tbv_mr_get(tqp->owner, sge->lkey);
@@ -7208,7 +7226,8 @@ static int tbv_prepare_read_segments(struct tbv_qp *tqp,
 		return ret;
 
 	for (i = 0; i < nsegs; i++) {
-		if (!(send_segs[i].mr->access & IB_ACCESS_LOCAL_WRITE)) {
+		if (send_segs[i].mr &&
+		    !(send_segs[i].mr->access & IB_ACCESS_LOCAL_WRITE)) {
 			ret = -EACCES;
 			goto err_release;
 		}
@@ -7253,17 +7272,30 @@ static int tbv_copy_send_range(const struct tbv_send_segment *segs, int nsegs,
 			seg_off = offset - skipped;
 
 		chunk = min_t(u32, seg->length - seg_off, length - copied);
-		ret = tbv_mr_copy_pages(seg->mr,
-					ib_umem_offset(seg->mr->umem) +
-						seg->addr + seg_off -
-						seg->mr->start,
-					(u8 *)dst + copied, chunk, false);
-		if (ret == -ENOENT)
-			ret = ib_umem_copy_from((u8 *)dst + copied,
-						seg->mr->umem,
-						seg->addr + seg_off -
-							seg->mr->start,
-						chunk);
+		if (!seg->mr) {
+			const void *src = ib_virt_dma_to_ptr(seg->addr + seg_off);
+
+			if (!src)
+				return -EFAULT;
+			memcpy((u8 *)dst + copied, src, chunk);
+			ret = 0;
+		} else {
+			ret = tbv_mr_copy_pages(seg->mr,
+						tbv_mr_page_offset(seg->mr,
+								   seg->addr +
+								   seg_off),
+						(u8 *)dst + copied, chunk,
+						false);
+			if (ret == -ENOENT) {
+				if (!seg->mr->umem)
+					return -EFAULT;
+				ret = ib_umem_copy_from((u8 *)dst + copied,
+							seg->mr->umem,
+							seg->addr + seg_off -
+								seg->mr->start,
+							chunk);
+			}
+		}
 		if (ret)
 			return ret;
 		copied += chunk;
@@ -7388,6 +7420,8 @@ static bool tbv_send_segments_zcopy_safe(struct tbv_send_segment *segs,
 
 			remaining = min_t(u32, seg->length - seg_off,
 					  total_len - offset);
+			if (!seg->mr)
+				return false;
 			ret = tbv_umem_page_from_addr(seg->mr,
 						      seg->addr + seg_off,
 						      remaining, &page,
@@ -9030,6 +9064,10 @@ static enum ib_wc_opcode tbv_wr_wc_opcode(enum ib_wr_opcode opcode)
 		return IB_WC_RDMA_WRITE;
 	case IB_WR_RDMA_READ:
 		return IB_WC_RDMA_READ;
+	case IB_WR_REG_MR:
+		return IB_WC_REG_MR;
+	case IB_WR_LOCAL_INV:
+		return IB_WC_LOCAL_INV;
 	default:
 		return IB_WC_SEND;
 	}
@@ -9099,6 +9137,78 @@ static int tbv_post_send_flushed(struct tbv_qp *tqp,
 	return 0;
 }
 
+static int tbv_post_local_op(struct tbv_qp *tqp, const struct ib_send_wr *wr)
+{
+	struct tbv_send_ctx *ctx;
+	unsigned long flags;
+	int ret;
+
+	if (tqp->type != IB_QPT_RC || tbv_dmabuf_verbs_enabled())
+		return -EOPNOTSUPP;
+	if (!tbv_qp_get_live(tqp))
+		return -EINVAL;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		tbv_qp_put(tqp);
+		return -ENOMEM;
+	}
+	atomic64_inc(&tqp->owner->data_wr_live);
+	ctx->tqp = tqp;
+	refcount_set(&ctx->refs, 1);
+	spin_lock_init(&ctx->lock);
+	INIT_LIST_HEAD(&ctx->node);
+	INIT_LIST_HEAD(&ctx->retry_node);
+	INIT_LIST_HEAD(&ctx->hold_node);
+	INIT_LIST_HEAD(&ctx->sqe.node);
+	ctx->wr_id = wr->wr_id;
+	ctx->wc_opcode = tbv_wr_wc_opcode(wr->opcode);
+	ctx->signaled = tbv_qp_send_wr_signaled(tqp, wr);
+	ctx->completed = true;
+
+	ret = tbv_qp_reserve_sendq(tqp);
+	if (ret) {
+		tbv_send_ctx_put(ctx);
+		return ret;
+	}
+	ctx->sq_counted = true;
+
+	if (wr->opcode == IB_WR_REG_MR)
+		ret = tbv_mr_reg_fast(tqp->owner, tqp->base.pd, reg_wr(wr));
+	else
+		ret = tbv_mr_local_inv(tqp->owner, tqp->base.pd,
+				       wr->ex.invalidate_rkey);
+	if (ret) {
+		tbv_qp_release_sendq_counted(tqp, &ctx->sq_counted);
+		tbv_send_ctx_put(ctx);
+		return ret;
+	}
+
+	memset(&ctx->sqe.wc, 0, sizeof(ctx->sqe.wc));
+	ctx->sqe.wc.wr_id = ctx->wr_id;
+	ctx->sqe.wc.status = IB_WC_SUCCESS;
+	ctx->sqe.wc.opcode = ctx->wc_opcode;
+	ctx->sqe.wc.qp = &tqp->base;
+	ctx->sqe.wc.port_num = 1;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (!tbv_qp_takes_posts_locked(tqp)) {
+		tbv_qp_release_sendq_counted_locked(tqp, &ctx->sq_counted);
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		tbv_send_ctx_put(ctx);
+		return -EINVAL;
+	}
+	ctx->sqe.is_read = false;
+	ctx->sqe.done = true;
+	ctx->sqe.report = ctx->signaled;
+	ctx->sqe.discard = false;
+	list_add_tail(&ctx->sqe.node, &tqp->sq_order);
+	spin_unlock_irqrestore(&tqp->lock, flags);
+
+	tbv_qp_sq_release(tqp);
+	return 0;
+}
+
 static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE] = {};
@@ -9112,7 +9222,8 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	bool held;
 	bool pace_deferred;
 	bool is_send = wr->opcode == IB_WR_SEND ||
-		       wr->opcode == IB_WR_SEND_WITH_IMM;
+		       wr->opcode == IB_WR_SEND_WITH_IMM ||
+		       wr->opcode == IB_WR_SEND_WITH_INV;
 	bool send_with_imm = wr->opcode == IB_WR_SEND_WITH_IMM;
 	bool is_write = wr->opcode == IB_WR_RDMA_WRITE ||
 			wr->opcode == IB_WR_RDMA_WRITE_WITH_IMM;
@@ -9121,6 +9232,9 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 
 	if (tqp->type == IB_QPT_GSI)
 		return tbv_post_gsi_send(tqp, wr);
+
+	if (wr->opcode == IB_WR_REG_MR || wr->opcode == IB_WR_LOCAL_INV)
+		return tbv_post_local_op(tqp, wr);
 
 	if (wr->opcode == IB_WR_RDMA_READ && tbv_dmabuf_verbs_enabled())
 		return -EOPNOTSUPP;
@@ -9155,7 +9269,7 @@ static int tbv_post_send_normal(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		int i;
 
 		for (i = 0; i < nsegs; i++) {
-			if (!segs[i].mr->dmabuf)
+			if (!segs[i].mr || !segs[i].mr->dmabuf)
 				continue;
 			/* One contiguous GPU output lease; host scatter/gather still
 			 * works via ordinary-MR staging in descriptor mode. */
@@ -9490,6 +9604,8 @@ retry_wr:
 		tqp->recvq[tqp->recv_tail].addr = sge ? sge->addr : 0;
 		tqp->recvq[tqp->recv_tail].length = sge ? sge->length : 0;
 		tqp->recvq[tqp->recv_tail].lkey = sge ? sge->lkey : 0;
+		tqp->recvq[tqp->recv_tail].kernel_dma =
+			sge && tbv_qp_accepts_kernel_dma_lkey(tqp, sge->lkey);
 		tqp->recv_tail = (tqp->recv_tail + 1) % tqp->recvq_size;
 		tqp->recv_count++;
 		posted++;
@@ -9961,8 +10077,18 @@ static int tbv_copy_to_read_segments(struct tbv_read_ctx *read, u32 offset,
 			seg_off = offset - skipped;
 
 		chunk = min_t(u32, seg->length - seg_off, len - copied);
-		ret = tbv_umem_copy_to(seg->mr, seg->addr + seg_off,
-				       (const u8 *)payload + copied, chunk);
+		if (!seg->mr) {
+			void *dst = ib_virt_dma_to_ptr(seg->addr + seg_off);
+
+			if (!dst)
+				return -EFAULT;
+			memcpy(dst, (const u8 *)payload + copied, chunk);
+			ret = 0;
+		} else {
+			ret = tbv_umem_copy_to(seg->mr, seg->addr + seg_off,
+					       (const u8 *)payload + copied,
+					       chunk);
+		}
 		if (ret)
 			return ret;
 
@@ -10071,6 +10197,18 @@ static int tbv_rx_copy_to_wqe(struct tbv_state *state,
 		copy_len = min_t(u32, len, wqe->length - offset);
 	if (!copy_len)
 		return 0;
+
+	if (wqe->kernel_dma) {
+		void *dst = ib_virt_dma_to_ptr(wqe->addr + offset);
+
+		if (!dst) {
+			atomic64_inc(&state->data_rx_copy_error);
+			return -EFAULT;
+		}
+		memcpy(dst, payload, copy_len);
+		*delivered += copy_len;
+		return 0;
+	}
 
 	mr = tbv_mr_get(state, wqe->lkey);
 	if (!mr) {
@@ -10743,7 +10881,8 @@ static bool tbv_rx_deliver_reorder_write_locked(struct tbv_state *state,
 		atomic64_inc(&state->data_rx_copy_error);
 		status = IB_WC_LOC_PROT_ERR;
 		ret = -EINVAL;
-	} else if (!(mr->access & IB_ACCESS_REMOTE_WRITE)) {
+	} else if (mr->base.pd != tqp->base.pd ||
+		   !(mr->access & IB_ACCESS_REMOTE_WRITE)) {
 		atomic64_inc(&state->data_rx_copy_error);
 		status = IB_WC_LOC_PROT_ERR;
 		ret = -EACCES;
@@ -11838,7 +11977,8 @@ static void tbv_rx_handle_block_write_fragment(struct tbv_state *state,
 	ret = 0;
 	if (hdr->length) {
 		mr = tbv_mr_get(state, rkey);
-		if (!mr || !(mr->access & IB_ACCESS_REMOTE_WRITE) ||
+		if (!mr || mr->base.pd != tqp->base.pd ||
+		    !(mr->access & IB_ACCESS_REMOTE_WRITE) ||
 		    check_add_overflow(remote_addr, (u64)hdr->frag_offset,
 				       &copy_addr))
 			ret = -EFAULT;
@@ -12102,7 +12242,8 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 			return;
 		}
 
-		if (!(mr->access & IB_ACCESS_REMOTE_WRITE)) {
+		if (mr->base.pd != tqp->base.pd ||
+		    !(mr->access & IB_ACCESS_REMOTE_WRITE)) {
 			atomic64_inc(&state->data_rx_copy_error);
 			tbv_mr_put(mr);
 			tbv_rx_fail_active_write_locked(
@@ -12157,8 +12298,6 @@ tbv_read_resp_ctx_alloc(struct tbv_qp *tqp, struct tbv_mr *mr,
 	INIT_LIST_HEAD(&ctx->node);
 	INIT_LIST_HEAD(&ctx->retry_node);
 	ctx->tqp = tqp;
-	refcount_inc(&mr->refs);
-	ctx->mr = mr;
 	ctx->rx_path = tbv_path_get_for_response(rx_path);
 	refcount_set(&ctx->refs, 1);
 	ctx->req = *req;
@@ -12316,7 +12455,8 @@ static void tbv_read_req_workfn(struct work_struct *work)
 		ret = -EACCES;
 		goto out_put_qp_status;
 	}
-	if (!(mr->access & IB_ACCESS_REMOTE_READ)) {
+	if (mr->base.pd != tqp->base.pd ||
+	    !(mr->access & IB_ACCESS_REMOTE_READ)) {
 		atomic64_inc(&state->data_rx_read_req_mr_access);
 		ret = -EACCES;
 		goto out_put_mr_status;
@@ -13051,9 +13191,18 @@ static int tbv_dmabuf_send_copy(void *context, u32 offset, void *data,
 			continue;
 		}
 		chunk = min_t(u32, seg->length - offset, bytes - copied);
-		ret = tbv_umem_copy_from_iova(seg->mr,
-			seg->mr->virt_addr + seg->addr - seg->mr->start + offset,
-			data + copied, chunk);
+		if (!seg->mr) {
+			const void *src = ib_virt_dma_to_ptr(seg->addr + offset);
+
+			if (!src)
+				return -EFAULT;
+			memcpy(data + copied, src, chunk);
+			ret = 0;
+		} else {
+			ret = tbv_umem_copy_from_iova(seg->mr,
+				seg->mr->virt_addr + seg->addr - seg->mr->start + offset,
+				data + copied, chunk);
+		}
 		if (ret)
 			return ret;
 		copied += chunk;
@@ -13124,12 +13273,14 @@ static int tbv_dmabuf_post_send(struct tbv_send_ctx *ctx)
 	unsigned long timeout;
 	int ret;
 
-	if (ctx->nsegs == 1 && ctx->segs[0].mr->dmabuf) {
+	if (ctx->nsegs == 1 && ctx->segs[0].mr && ctx->segs[0].mr->dmabuf) {
 		buffer.mr = ctx->segs[0].mr->dmabuf;
 		buffer.offset = ctx->segs[0].addr - ctx->segs[0].mr->start;
 		atomic64_inc(&ctx->tqp->owner->data_wr_zcopy);
-	} else if (ctx->nsegs == 1 && tbv_host_dma_eligible(ctx->segs[0].mr,
-		   ctx->segs[0].addr - ctx->segs[0].mr->start, ctx->total_len)) {
+	} else if (ctx->nsegs == 1 && ctx->segs[0].mr &&
+		   tbv_host_dma_eligible(ctx->segs[0].mr,
+					 ctx->segs[0].addr - ctx->segs[0].mr->start,
+					 ctx->total_len)) {
 		buffer.host_mr = ctx->segs[0].mr;
 		buffer.offset = ctx->segs[0].addr - ctx->segs[0].mr->start;
 	} else {
@@ -13522,6 +13673,8 @@ static const struct ib_device_ops tbv_ibdev_ops = {
 	.req_notify_cq = tbv_req_notify_cq,
 	.reg_user_mr = tbv_reg_user_mr,
 	.reg_user_mr_dmabuf = tbv_reg_user_mr_dmabuf,
+	.alloc_mr = tbv_alloc_mr,
+	.map_mr_sg = tbv_map_mr_sg,
 	.dereg_mr = tbv_dereg_mr,
 
 	INIT_RDMA_OBJ_SIZE(ib_ucontext, tbv_ucontext, base),

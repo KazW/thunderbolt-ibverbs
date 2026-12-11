@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/highmem.h>
+#include <linux/idr.h>
 #include <linux/mmzone.h>
 #include <linux/overflow.h>
 #include <linux/scatterlist.h>
@@ -13,7 +14,12 @@
 #include "tbv.h"
 #include "verbs_internal.h"
 
-static atomic_t tbv_mr_key = ATOMIC_INIT(1);
+#define TBV_MR_INDEX_SHIFT 8
+#define TBV_MR_INDEX_MAX 0x00ffffffU
+#define TBV_FRWR_ACCESS_MASK \
+	(IB_ACCESS_LOCAL_WRITE | IB_ACCESS_REMOTE_WRITE | IB_ACCESS_REMOTE_READ)
+
+static DEFINE_IDA(tbv_mr_ida);
 static bool dmabuf_host_direct = true;
 static unsigned int dmabuf_host_direct_min_bytes = SZ_4K;
 static atomic64_t host_dma_maps, host_dma_active;
@@ -163,13 +169,16 @@ static void tbv_host_dma_release(struct tbv_mr *mr)
 struct tbv_mr *tbv_mr_get(struct tbv_state *state, u32 key)
 {
 	struct tbv_mr *mr;
-	XA_STATE(xas, &state->verbs_mrs_xa, key);
+	XA_STATE(xas, &state->verbs_mrs_xa, key >> TBV_MR_INDEX_SHIFT);
 	unsigned long flags;
 
 	xas_lock_irqsave(&xas, flags);
 	mr = xas_load(&xas);
-	if (mr && !mr->closing && refcount_inc_not_zero(&mr->refs))
+	if (mr && !mr->closing && mr->state == TBV_MR_STATE_VALID &&
+	    key == mr->base.lkey && refcount_inc_not_zero(&mr->refs)) {
+		atomic_inc(&mr->active_ops);
 		goto out;
+	}
 	mr = NULL;
 out:
 	xas_unlock_irqrestore(&xas, flags);
@@ -183,6 +192,8 @@ static void tbv_mr_free(struct tbv_mr *mr)
 	kvfree(mr->pages);
 	if (mr->umem)
 		ib_umem_release(mr->umem);
+	if (mr->xa_index)
+		ida_free(&tbv_mr_ida, mr->xa_index);
 	if (mr->owner)
 		atomic_dec(&mr->owner->verbs_mrs);
 	kfree(mr);
@@ -195,7 +206,7 @@ static void tbv_mr_free_work(struct work_struct *work)
 	tbv_mr_free(mr);
 }
 
-void tbv_mr_put(struct tbv_mr *mr)
+static void tbv_mr_unref(struct tbv_mr *mr)
 {
 	if (!mr)
 		return;
@@ -204,6 +215,29 @@ void tbv_mr_put(struct tbv_mr *mr)
 		queue_work(mr->owner && mr->owner->workqueue ?
 			   mr->owner->workqueue : system_unbound_wq,
 			   &mr->free_work);
+}
+
+void tbv_mr_ref_op(struct tbv_mr *mr)
+{
+	refcount_inc(&mr->refs);
+	atomic_inc(&mr->active_ops);
+}
+
+void tbv_mr_put(struct tbv_mr *mr)
+{
+	if (!mr)
+		return;
+
+	if (atomic_dec_and_test(&mr->active_ops))
+		wake_up_all(&mr->inv_wq);
+	tbv_mr_unref(mr);
+}
+
+size_t tbv_mr_page_offset(const struct tbv_mr *mr, u64 addr)
+{
+	if (mr->umem)
+		return ib_umem_offset(mr->umem) + (addr - mr->start);
+	return mr->page_off + (addr - mr->start);
 }
 
 /*
@@ -294,9 +328,8 @@ int tbv_umem_copy_to(struct tbv_mr *mr, u64 addr, const void *src,
 
 	if (!len)
 		return 0;
-	if (mr->dma_mr || mr->dmabuf)
+	if (mr->dma_mr || mr->dmabuf || (!mr->umem && !mr->pages))
 		return -EOPNOTSUPP;
-	sgt = &mr->umem->sgt_append.sgt;
 	if (check_add_overflow(addr, (u64)len, &end))
 		return -EINVAL;
 	if (check_add_overflow(mr->start, mr->length, &mr_end))
@@ -304,10 +337,13 @@ int tbv_umem_copy_to(struct tbv_mr *mr, u64 addr, const void *src,
 	if (addr < mr->start || end > mr_end)
 		return -EFAULT;
 
-	offset = ib_umem_offset(mr->umem) + addr - mr->start;
+	offset = tbv_mr_page_offset(mr, addr);
 	ret = tbv_mr_copy_pages(mr, offset, (void *)src, len, true);
 	if (ret != -ENOENT)
 		return ret;
+	if (!mr->umem)
+		return -EFAULT;
+	sgt = &mr->umem->sgt_append.sgt;
 	copied = sg_pcopy_from_buffer(sgt->sgl, sgt->orig_nents, src, len,
 				      offset);
 	return copied == len ? 0 : -EFAULT;
@@ -370,10 +406,12 @@ int tbv_umem_copy_from_iova(struct tbv_mr *mr, u64 iova,
 	if (ret)
 		return ret;
 
-	ret = tbv_mr_copy_pages(mr, ib_umem_offset(mr->umem) + addr - mr->start,
+	ret = tbv_mr_copy_pages(mr, tbv_mr_page_offset(mr, addr),
 				dst, len, false);
 	if (ret != -ENOENT)
 		return ret;
+	if (!mr->umem)
+		return -EFAULT;
 	return ib_umem_copy_from(dst, mr->umem, addr - mr->start, len);
 }
 
@@ -390,9 +428,8 @@ int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 
 	if (!max_len)
 		return -EINVAL;
-	if (mr->dma_mr || mr->dmabuf)
+	if (mr->dma_mr || mr->dmabuf || (!mr->umem && !mr->pages))
 		return -EOPNOTSUPP;
-	sgt = &mr->umem->sgt_append.sgt;
 	if (check_add_overflow(addr, (u64)max_len, &end))
 		return -EINVAL;
 	if (check_add_overflow(mr->start, mr->length, &mr_end))
@@ -400,7 +437,7 @@ int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 	if (addr < mr->start || end > mr_end)
 		return -EFAULT;
 
-	offset = ib_umem_offset(mr->umem) + addr - mr->start;
+	offset = tbv_mr_page_offset(mr, addr);
 	if (mr->pages) {
 		unsigned long idx = offset >> PAGE_SHIFT;
 		size_t page_off = offset_in_page(offset);
@@ -414,6 +451,9 @@ int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 		*len_out = chunk;
 		return 0;
 	}
+	if (!mr->umem)
+		return -EFAULT;
+	sgt = &mr->umem->sgt_append.sgt;
 	for_each_sgtable_sg(sgt, sg, i) {
 		size_t seg_len = sg->length;
 		size_t seg_off;
@@ -448,9 +488,16 @@ static int tbv_mr_publish(struct tbv_mr *mr, struct ib_pd *pd)
 	struct tbv_state *owner = tbv_ibdev_state(pd->device);
 	unsigned long flags;
 	u32 key;
+	int idx;
 	int ret;
 
-	key = atomic_inc_return(&tbv_mr_key);
+	idx = ida_alloc_range(&tbv_mr_ida, 1, TBV_MR_INDEX_MAX, GFP_KERNEL);
+	if (idx < 0)
+		return idx;
+
+	key = ((u32)idx << TBV_MR_INDEX_SHIFT) | 1U;
+	mr->xa_index = idx;
+	mr->state = mr->fast_reg ? TBV_MR_STATE_FREE : TBV_MR_STATE_VALID;
 	mr->base.device = pd->device;
 	mr->base.pd = pd;
 	mr->base.lkey = key;
@@ -458,15 +505,151 @@ static int tbv_mr_publish(struct tbv_mr *mr, struct ib_pd *pd)
 	mr->owner = owner;
 	mutex_init(&mr->host_dma_lock);
 	refcount_set(&mr->refs, 1);
+	atomic_set(&mr->active_ops, 0);
+	init_waitqueue_head(&mr->inv_wq);
 	INIT_WORK(&mr->free_work, tbv_mr_free_work);
 
 	xa_lock_irqsave(&owner->verbs_mrs_xa, flags);
-	ret = __xa_insert(&owner->verbs_mrs_xa, key, mr, GFP_KERNEL);
+	ret = __xa_insert(&owner->verbs_mrs_xa, idx, mr, GFP_KERNEL);
 	xa_unlock_irqrestore(&owner->verbs_mrs_xa, flags);
+	if (ret) {
+		ida_free(&tbv_mr_ida, idx);
+		mr->xa_index = 0;
+		return ret;
+	}
+
+	atomic_inc(&owner->verbs_mrs);
+	return 0;
+}
+
+struct ib_mr *tbv_alloc_mr(struct ib_pd *pd, enum ib_mr_type mr_type,
+			   u32 max_num_sg)
+{
+	struct tbv_mr *mr;
+	int ret;
+
+	if (tbv_dmabuf_verbs_enabled())
+		return ERR_PTR(-EOPNOTSUPP);
+	if (mr_type != IB_MR_TYPE_MEM_REG)
+		return ERR_PTR(-EOPNOTSUPP);
+	if (!max_num_sg || max_num_sg > TBV_IBDEV_MAX_FAST_REG_PAGES)
+		return ERR_PTR(-EINVAL);
+
+	mr = kzalloc(sizeof(*mr), GFP_KERNEL);
+	if (!mr)
+		return ERR_PTR(-ENOMEM);
+
+	mr->pages = kvcalloc(max_num_sg, sizeof(*mr->pages), GFP_KERNEL);
+	if (!mr->pages) {
+		kfree(mr);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	mr->fast_reg = true;
+	mr->max_pages = max_num_sg;
+	mr->base.type = IB_MR_TYPE_MEM_REG;
+	mr->base.page_size = PAGE_SIZE;
+
+	ret = tbv_mr_publish(mr, pd);
+	if (ret) {
+		kvfree(mr->pages);
+		kfree(mr);
+		return ERR_PTR(ret);
+	}
+
+	return &mr->base;
+}
+
+static int tbv_set_page(struct ib_mr *ibmr, u64 addr)
+{
+	struct tbv_mr *mr = container_of(ibmr, struct tbv_mr, base);
+
+	if (mr->npages >= mr->max_pages)
+		return -ENOMEM;
+
+	mr->pages[mr->npages++] = ib_virt_dma_to_page(addr);
+	return 0;
+}
+
+int tbv_map_mr_sg(struct ib_mr *ibmr, struct scatterlist *sg, int sg_nents,
+		  unsigned int *sg_offset)
+{
+	struct tbv_mr *mr = container_of(ibmr, struct tbv_mr, base);
+	int ret;
+
+	if (!mr->fast_reg || ibmr->page_size != PAGE_SIZE)
+		return -EINVAL;
+
+	mr->npages = 0;
+	mr->page_off = 0;
+	ret = ib_sg_to_pages(ibmr, sg, sg_nents, sg_offset, tbv_set_page);
+	if (ret > 0)
+		mr->page_off = ibmr->iova & ~PAGE_MASK;
+	return ret;
+}
+
+int tbv_mr_reg_fast(struct tbv_state *state, struct ib_pd *pd,
+		    const struct ib_reg_wr *rwr)
+{
+	struct tbv_mr *mr;
+	unsigned long flags;
+	u64 mr_end;
+	int ret = 0;
+
+	if (!rwr || !rwr->mr)
+		return -EINVAL;
+	if (rwr->access & ~TBV_FRWR_ACCESS_MASK)
+		return -EINVAL;
+
+	mr = container_of(rwr->mr, struct tbv_mr, base);
+	if (mr->owner != state || mr->base.pd != pd || !mr->fast_reg)
+		return -EINVAL;
+	if ((rwr->key >> TBV_MR_INDEX_SHIFT) != mr->xa_index)
+		return -EINVAL;
+	if (!mr->npages || !rwr->mr->length ||
+	    check_add_overflow(rwr->mr->iova, rwr->mr->length, &mr_end))
+		return -EINVAL;
+
+	xa_lock_irqsave(&state->verbs_mrs_xa, flags);
+	if (mr->closing || mr->state != TBV_MR_STATE_FREE) {
+		ret = -EINVAL;
+	} else {
+		mr->start = rwr->mr->iova;
+		mr->virt_addr = rwr->mr->iova;
+		mr->length = rwr->mr->length;
+		mr->access = rwr->access;
+		mr->base.lkey = rwr->key;
+		mr->base.rkey = rwr->key;
+		mr->state = TBV_MR_STATE_VALID;
+	}
+	xa_unlock_irqrestore(&state->verbs_mrs_xa, flags);
+	return ret;
+}
+
+int tbv_mr_local_inv(struct tbv_state *state, struct ib_pd *pd, u32 key)
+{
+	struct tbv_mr *mr;
+	XA_STATE(xas, &state->verbs_mrs_xa, key >> TBV_MR_INDEX_SHIFT);
+	unsigned long flags;
+	int ret = -EINVAL;
+
+	xas_lock_irqsave(&xas, flags);
+	mr = xas_load(&xas);
+	if (mr && !mr->closing && mr->fast_reg && mr->base.pd == pd &&
+	    mr->state == TBV_MR_STATE_VALID && key == mr->base.lkey &&
+	    refcount_inc_not_zero(&mr->refs)) {
+		mr->state = TBV_MR_STATE_FREE;
+		ret = 0;
+	} else {
+		mr = NULL;
+	}
+	xas_unlock_irqrestore(&xas, flags);
 	if (ret)
 		return ret;
 
-	atomic_inc(&owner->verbs_mrs);
+	if (atomic_read(&mr->active_ops))
+		wait_event(mr->inv_wq, atomic_read(&mr->active_ops) == 0);
+	tbv_mr_unref(mr);
 	return 0;
 }
 
@@ -600,10 +783,13 @@ int tbv_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 	if (mr->owner) {
 		xa_lock_irqsave(&mr->owner->verbs_mrs_xa, flags);
 		mr->closing = true;
-		__xa_erase(&mr->owner->verbs_mrs_xa, ibmr->lkey);
+		__xa_erase(&mr->owner->verbs_mrs_xa, mr->xa_index);
 		xa_unlock_irqrestore(&mr->owner->verbs_mrs_xa, flags);
 	}
 
-	tbv_mr_put(mr);
+	if (mr->fast_reg && atomic_read(&mr->active_ops))
+		wait_event(mr->inv_wq, atomic_read(&mr->active_ops) == 0);
+
+	tbv_mr_unref(mr);
 	return 0;
 }

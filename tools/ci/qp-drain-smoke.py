@@ -47,9 +47,14 @@ enum ib_qp_state { IB_QPS_RESET, IB_QPS_INIT, IB_QPS_RTR, IB_QPS_RTS,
 		   IB_QPS_ERR = 6 };
 enum ib_qp_type { IB_QPT_GSI = 1, IB_QPT_RC = 2 };
 enum ib_wc_status { IB_WC_SUCCESS, IB_WC_WR_FLUSH_ERR = 5 };
-enum ib_wc_opcode { IB_WC_SEND, IB_WC_RDMA_WRITE, IB_WC_RDMA_READ };
-enum ib_wr_opcode { IB_WR_RDMA_WRITE, IB_WR_RDMA_WRITE_WITH_IMM, IB_WR_SEND,
-		    IB_WR_RDMA_READ = 4 };
+enum ib_wc_opcode {
+	IB_WC_SEND, IB_WC_RDMA_WRITE, IB_WC_RDMA_READ,
+	IB_WC_REG_MR, IB_WC_LOCAL_INV,
+};
+enum ib_wr_opcode {
+	IB_WR_RDMA_WRITE, IB_WR_RDMA_WRITE_WITH_IMM, IB_WR_SEND,
+	IB_WR_RDMA_READ = 4, IB_WR_LOCAL_INV, IB_WR_REG_MR,
+};
 struct ib_send_wr { u64 wr_id; enum ib_wr_opcode opcode; };
 struct ib_qp;
 struct ib_wc { u64 wr_id; enum ib_wc_status status; enum ib_wc_opcode opcode;

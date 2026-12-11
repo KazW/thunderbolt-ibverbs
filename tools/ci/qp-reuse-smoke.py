@@ -121,8 +121,8 @@ struct tbv_state {
 };
 struct tbv_ibdev { struct { int unused; } base; struct tbv_state *state; };
 struct tbv_path { int refs; };
-struct tbv_mr { u32 access; int refs; };
-struct ib_qp { struct { int unused; } *device; u32 qp_num; };
+struct tbv_mr { struct { void *pd; } base; u32 access; int refs; };
+struct ib_qp { struct { int unused; } *device; void *pd; u32 qp_num; };
 struct ib_qp_attr {
 	enum ib_qp_state qp_state, cur_qp_state;
 	u32 qp_access_flags, dest_qp_num, rq_psn, sq_psn, qkey;

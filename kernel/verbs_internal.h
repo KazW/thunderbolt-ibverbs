@@ -6,6 +6,7 @@
 #include <linux/refcount.h>
 #include <linux/spinlock.h>
 #include <linux/version.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <rdma/ib_umem.h>
 #include <rdma/ib_verbs.h>
@@ -111,6 +112,13 @@ struct tbv_host_dma_map {
 	unsigned long npages;
 };
 
+#define TBV_IBDEV_MAX_FAST_REG_PAGES 512U
+
+enum tbv_mr_state {
+	TBV_MR_STATE_FREE = 0,
+	TBV_MR_STATE_VALID,
+};
+
 struct tbv_mr {
 	struct ib_mr base;
 	struct tbv_state *owner;
@@ -126,13 +134,20 @@ struct tbv_mr {
 	struct mutex host_dma_lock;
 	struct tbv_host_dma_map host_dma[4];
 	refcount_t refs;
+	atomic_t active_ops;
+	wait_queue_head_t inv_wq;
 	struct work_struct free_work;
 	u64 start;
 	u64 length;
 	u64 virt_addr;
+	u32 xa_index;
+	u32 max_pages;
+	u32 page_off;
+	enum tbv_mr_state state;
 	int access;
 	bool closing;
 	bool dma_mr;
+	bool fast_reg;
 };
 
 bool tbv_host_dma_eligible(struct tbv_mr *mr, u64 offset, u64 length);
@@ -147,7 +162,11 @@ void tbv_ibdev_qps_debugfs_show(struct seq_file *s, struct tbv_state *state);
 
 struct tbv_mr *tbv_mr_get(struct tbv_state *state, u32 key);
 
+void tbv_mr_ref_op(struct tbv_mr *mr);
+
 void tbv_mr_put(struct tbv_mr *mr);
+
+size_t tbv_mr_page_offset(const struct tbv_mr *mr, u64 addr);
 
 int tbv_mr_copy_pages(struct tbv_mr *mr, size_t offset, void *buf,
 			     size_t len, bool to_mr);
@@ -169,6 +188,17 @@ int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 				   u32 *page_off_out, u32 *len_out);
 
 struct ib_mr *tbv_get_dma_mr(struct ib_pd *pd, int access);
+
+struct ib_mr *tbv_alloc_mr(struct ib_pd *pd, enum ib_mr_type mr_type,
+			   u32 max_num_sg);
+
+int tbv_map_mr_sg(struct ib_mr *ibmr, struct scatterlist *sg, int sg_nents,
+		  unsigned int *sg_offset);
+
+int tbv_mr_reg_fast(struct tbv_state *state, struct ib_pd *pd,
+		    const struct ib_reg_wr *rwr);
+
+int tbv_mr_local_inv(struct tbv_state *state, struct ib_pd *pd, u32 key);
 
 struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 				     u64 virt_addr, int access,

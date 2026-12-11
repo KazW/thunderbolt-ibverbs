@@ -10,7 +10,7 @@ ibdev = (ROOT / 'kernel/ibdev.c').read_text()
 # tbv_qp_send_wr_signaled(), which honours the QP's sq_sig_type: the
 # posts are too large to run here.
 signaled = re.findall(r"ctx->signaled = ([^;]*);", ibdev)
-assert signaled == ['tbv_qp_send_wr_signaled(tqp, wr)'] * 2, signaled
+assert signaled == ['tbv_qp_send_wr_signaled(tqp, wr)'] * 3, signaled
 assert ibdev.count("IB_SEND_SIGNALED)") == 1
 assert ibdev.count("sq_sig_type == IB_SIGNAL_ALL_WR") == 1
 body = functions(ibdev, ('tbv_psn_next', 'tbv_qp_release_sendq_counted_locked',

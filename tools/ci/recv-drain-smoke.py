@@ -85,7 +85,7 @@ struct tbv_path;
 struct tbv_state { atomic_t verbs_recv_wqes;
 		   struct workqueue_struct *workqueue; };
 struct tbv_recv_wqe { u64 wr_id; struct ib_cqe *wr_cqe; u64 addr;
-		      u32 length; u32 lkey; bool kernel_cqe; };
+		      u32 length; u32 lkey; bool kernel_cqe; bool kernel_dma; };
 static void tbv_wc_set_recv_wr(struct ib_wc *wc,
 			       const struct tbv_recv_wqe *wqe);
 struct tbv_rx_message { struct tbv_recv_wqe wqe; int status; bool active; };
@@ -131,6 +131,12 @@ static void tbv_qp_put(struct tbv_qp *tqp) { assert(tqp->refs-- > 1); }
 static int tbv_validate_recv_sge(struct tbv_qp *tqp, const struct ib_sge *s)
 {
 	return 0;
+}
+static bool tbv_qp_accepts_kernel_dma_lkey(const struct tbv_qp *tqp, u32 lkey)
+{
+	(void)tqp;
+	(void)lkey;
+	return false;
 }
 static void tbv_qp_advertise_recv_credits(struct tbv_qp *tqp)
 {
