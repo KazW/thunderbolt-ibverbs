@@ -790,8 +790,12 @@ struct tbv_send_page_stream {
 };
 
 struct tbv_gsi_send_ctx {
+	struct work_struct work;
 	struct tbv_qp *tqp;
 	struct ib_cqe *wr_cqe;
+	u8 *frame;
+	u32 packet_len;
+	union ib_gid dgid;
 };
 
 static DEFINE_IDA(tbv_qpn_ida);
@@ -3181,15 +3185,10 @@ static bool tbv_peer_same_nhi(const struct tbv_peer *a,
 }
 
 /* Whether the QP's destination GID is one of this host's own GIDs. */
-static bool tbv_ah_dgid_is_local(struct tbv_ibdev *dev,
-				 const struct rdma_ah_attr *ah)
+static bool tbv_dgid_is_local(struct tbv_ibdev *dev, const union ib_gid *dgid)
 {
 	const struct ib_gid_attr *gid_attr;
-	const union ib_gid *dgid;
 
-	if (!(rdma_ah_get_ah_flags(ah) & IB_AH_GRH))
-		return false;
-	dgid = &rdma_ah_read_grh(ah)->dgid;
 	gid_attr = rdma_find_gid_by_port(&dev->base, dgid,
 					 IB_GID_TYPE_ROCE_UDP_ENCAP, 1, NULL);
 	if (IS_ERR(gid_attr))
@@ -3199,6 +3198,14 @@ static bool tbv_ah_dgid_is_local(struct tbv_ibdev *dev,
 		return false;
 	rdma_put_gid_attr(gid_attr);
 	return true;
+}
+
+static bool tbv_ah_dgid_is_local(struct tbv_ibdev *dev,
+				 const struct rdma_ah_attr *ah)
+{
+	if (!(rdma_ah_get_ah_flags(ah) & IB_AH_GRH))
+		return false;
+	return tbv_dgid_is_local(dev, &rdma_ah_read_grh(ah)->dgid);
 }
 
 static bool tbv_peer_has_gid_locked(const struct tbv_peer *peer,
@@ -8821,6 +8828,43 @@ static int tbv_gsi_get_sgid(struct tbv_qp *tqp, const struct ib_ah *ah,
 	return rdma_query_gid(tqp->base.device, 1, grh->sgid_index, sgid);
 }
 
+static void tbv_gsi_send_work(struct work_struct *work)
+{
+	struct tbv_gsi_send_ctx *ctx = container_of(work,
+						    struct tbv_gsi_send_ctx,
+						    work);
+	struct tbv_qp *tqp = ctx->tqp;
+	struct tbv_state *state = tqp->owner;
+	struct tbv_ibdev *dev = container_of(tqp->base.device,
+					     struct tbv_ibdev, base);
+	struct tbv_path *path;
+	bool local;
+	int ret;
+
+	if (READ_ONCE(tqp->closing)) {
+		kfree(ctx->frame);
+		tbv_gsi_send_done(ctx, -ECANCELED);
+		return;
+	}
+
+	local = tbv_dgid_is_local(dev, &ctx->dgid);
+	mutex_lock(&state->lock);
+	path = tbv_select_gsi_path_locked(tqp, &ctx->dgid, local);
+	mutex_unlock(&state->lock);
+	if (!path) {
+		kfree(ctx->frame);
+		tbv_gsi_send_done(ctx, -ENOTCONN);
+		return;
+	}
+
+	/* tbv_path_send_owned() takes ownership of ctx->frame even on error. */
+	ret = tbv_path_send_owned(path, ctx->frame, ctx->packet_len, 0,
+				  tbv_gsi_send_done, ctx);
+	tbv_release_path_refs(&path, 1);
+	if (ret)
+		tbv_gsi_send_done(ctx, ret);
+}
+
 static int tbv_post_gsi_send(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 {
 	const struct ib_ud_wr *uwr = ud_wr(wr);
@@ -8828,14 +8872,12 @@ static int tbv_post_gsi_send(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	const struct ib_global_route *grh;
 	struct tbv_native_data_header hdr = {};
 	struct tbv_gsi_send_ctx *ctx = NULL;
-	struct tbv_path *path;
 	union ib_gid sgid;
 	u32 payload_len = 0;
 	u32 remote_qkey;
 	u32 packet_len;
 	u32 offset;
 	u8 *frame = NULL;
-	bool local;
 	int len;
 	int ret;
 	int i;
@@ -8844,6 +8886,8 @@ static int tbv_post_gsi_send(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		return -EOPNOTSUPP;
 	if (!tbv_qp_allows_post(tqp))
 		return -EINVAL;
+	if (!tqp->owner || !tqp->owner->workqueue)
+		return -ENODEV;
 	if (!uwr->ah || wr->opcode != IB_WR_SEND || (wr->send_flags & IB_SEND_INLINE))
 		return -EOPNOTSUPP;
 	if (wr->num_sge <= 0 || wr->num_sge > TBV_IBDEV_MAX_SGE)
@@ -8881,15 +8925,21 @@ static int tbv_post_gsi_send(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 	if (!tbv_qp_get_live(tqp))
 		return -EINVAL;
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	/*
+	 * ib_send_mad() invokes ib_post_send() while holding its send_queue
+	 * spinlock, so GSI posting must not sleep: allocate with GFP_ATOMIC
+	 * and defer state->lock path lookup + frame send to state->workqueue.
+	 */
+	ctx = kzalloc(sizeof(*ctx), GFP_ATOMIC);
 	if (!ctx) {
 		ret = -ENOMEM;
 		goto err_put_qp;
 	}
+	INIT_WORK(&ctx->work, tbv_gsi_send_work);
 	ctx->tqp = tqp;
 	ctx->wr_cqe = wr->wr_cqe;
 
-	frame = kmalloc(packet_len, GFP_KERNEL);
+	frame = kmalloc(packet_len, GFP_ATOMIC);
 	if (!frame) {
 		ret = -ENOMEM;
 		goto err_free_ctx;
@@ -8918,22 +8968,10 @@ static int tbv_post_gsi_send(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 		offset += sge->length;
 	}
 
-	local = tbv_ah_dgid_is_local(container_of(tqp->base.device,
-						  struct tbv_ibdev, base),
-				     &tah->attr);
-	mutex_lock(&tqp->owner->lock);
-	path = tbv_select_gsi_path_locked(tqp, &grh->dgid, local);
-	mutex_unlock(&tqp->owner->lock);
-	if (!path) {
-		ret = -ENOTCONN;
-		goto err_free_frame;
-	}
-
-	ret = tbv_path_send_owned(path, frame, packet_len, 0,
-				  tbv_gsi_send_done, ctx);
-	tbv_release_path_refs(&path, 1);
-	if (ret)
-		goto err_free_ctx;
+	ctx->frame = frame;
+	ctx->packet_len = packet_len;
+	ctx->dgid = grh->dgid;
+	queue_work(tqp->owner->workqueue, &ctx->work);
 	return 0;
 
 err_free_frame:
