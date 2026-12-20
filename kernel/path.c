@@ -142,7 +142,8 @@ static u32 tbv_path_tx_control_frame_reserve(const struct tbv_path *path)
 	return clamp_t(u32, reserve, 1, TBV_DATA_CREDIT_CONTROL_RESERVE);
 }
 
-static int tbv_path_configure_ring_throttling(struct tbv_path *path)
+static int tbv_path_configure_rings_throttling(struct tb_ring *tx_ring,
+					       struct tb_ring *rx_ring)
 {
 	u32 interval = READ_ONCE(nhi_interrupt_throttle_ns);
 	int ret;
@@ -154,14 +155,14 @@ static int tbv_path_configure_ring_throttling(struct tbv_path *path)
 		return 0;
 	}
 
-	ret = tbv_ring_throttling(path->tx_ring, interval);
+	ret = tbv_ring_throttling(tx_ring, interval);
 	if (ret) {
 		pr_warn("TX ring throttling interval %u ns failed ret=%d\n",
 			interval, ret);
 		return ret;
 	}
 
-	ret = tbv_ring_throttling(path->rx_ring, interval);
+	ret = tbv_ring_throttling(rx_ring, interval);
 	if (ret) {
 		pr_warn("RX ring throttling interval %u ns failed ret=%d\n",
 			interval, ret);
@@ -169,6 +170,12 @@ static int tbv_path_configure_ring_throttling(struct tbv_path *path)
 	}
 
 	return 0;
+}
+
+static int tbv_path_configure_ring_throttling(struct tbv_path *path)
+{
+	return tbv_path_configure_rings_throttling(path->tx_ring,
+						   path->rx_ring);
 }
 
 static struct tb_ring *tbv_hw_ring_alloc_tx(struct tb_nhi *nhi, int hop,
@@ -2358,19 +2365,17 @@ err:
 	return ret;
 }
 
-static void tbv_path_free_frames(struct tbv_path *path, bool tx)
+static void tbv_path_free_frames_dev(struct tbv_path *path, bool tx,
+				     struct device *dma_dev)
 {
 	struct tbv_data_frame *frames = tx ? path->tx_frames : path->rx_frames;
 	u32 count = tx ? path->tx_frame_count : path->rx_frame_count;
-	struct tb_ring *ring = tx ? path->tx_ring : path->rx_ring;
-	struct device *dma_dev;
 	u32 i;
 
-	if (!frames || !ring)
+	if (!frames)
 		return;
 
-	dma_dev = path->ring_ops->dma_device(ring);
-	if (!tbv_dma_device_ready(dma_dev)) {
+	if (dma_dev && !tbv_dma_device_ready(dma_dev)) {
 		pr_warn_ratelimited("%s ring DMA device is not ready for unmapping\n",
 				    tx ? "TX" : "RX");
 		dma_dev = NULL;
@@ -2397,6 +2402,16 @@ static void tbv_path_free_frames(struct tbv_path *path, bool tx)
 		path->rx_frame_count = 0;
 	}
 	kfree(frames);
+}
+
+static void tbv_path_free_frames(struct tbv_path *path, bool tx)
+{
+	struct tb_ring *ring = tx ? path->tx_ring : path->rx_ring;
+
+	if (!ring)
+		return;
+
+	tbv_path_free_frames_dev(path, tx, path->ring_ops->dma_device(ring));
 }
 
 static int tbv_path_alloc_control_packets(struct tbv_path *path)
@@ -2634,6 +2649,183 @@ int tbv_path_start_rings(struct tbv_path *path)
 		tbv_path_rx_progress_queue(path,
 				msecs_to_jiffies(native_rx_recheck_ms), false);
 	return 0;
+}
+
+/*
+ * Reallocates @path's hardware TX and RX rings to switch E2E flow control
+ * on or off after HELLO negotiation and before enabling the USB4 tunnel.
+ * Preserves local_transmit_path (already announced in HELLO) and existing
+ * staged frame buffers/DMA mappings (same NHI DMA device). Caller holds
+ * peer->control_lock and must not hold state->lock.
+ */
+int tbv_path_reconfigure_e2e(struct tbv_path *path, struct tb_xdomain *xd,
+			     bool enable)
+{
+	struct tbv_state *state = tbv_path_state(path);
+	struct tb_ring *old_tx;
+	struct tb_ring *old_rx;
+	struct tb_ring *new_tx = NULL;
+	struct tb_ring *new_rx = NULL;
+	struct device *dma_dev;
+	unsigned int new_tx_flags;
+	unsigned int new_rx_flags;
+	bool rx_progress;
+	int old_tx_hop;
+	int old_rx_hop;
+	int e2e_tx_hop;
+	u32 posted = 0;
+	u32 i;
+	int ret;
+
+	if (path->cfg.e2e == enable)
+		return 0;
+	if (!xd || !xd->tb || !xd->tb->nhi ||
+	    path->ring_ops != &tbv_hw_ring_ops ||
+	    !path->tx_ring || !path->rx_ring)
+		return -EOPNOTSUPP;
+	if (path->rail && READ_ONCE(path->rail->rings_stopped))
+		return -ESHUTDOWN;
+	if (path->state != TBV_PATH_RING_STARTED)
+		return -EINVAL;
+
+	if (path->tunnel_kept) {
+		if (READ_ONCE(path->tunnel_pinned))
+			return -EBUSY;
+		ret = tbv_path_disable_tunnel(path, xd);
+		if (ret)
+			return ret;
+	}
+
+	cancel_delayed_work_sync(&path->tx_poll_work);
+	cancel_delayed_work_sync(&path->rx_supp_poll_work);
+	cancel_delayed_work_sync(&path->rx_watch_work);
+	cancel_delayed_work_sync(&path->credit_probe_work);
+	rx_progress = READ_ONCE(path->rx_progress_enabled);
+	tbv_path_rx_progress_disable(path);
+
+	dma_dev = path->ring_ops->dma_device(path->tx_ring);
+	old_tx_hop = path->local_tx_hop;
+	old_rx_hop = path->local_rx_hop;
+
+	path->ring_ops->stop(path->rx_ring);
+	path->ring_ops->stop(path->tx_ring);
+
+	if (state)
+		mutex_lock(&state->lock);
+	old_tx = path->tx_ring;
+	old_rx = path->rx_ring;
+	path->tx_ring = NULL;
+	path->rx_ring = NULL;
+	path->local_tx_hop = -1;
+	path->local_rx_hop = -1;
+	if (state)
+		mutex_unlock(&state->lock);
+
+	path->ring_ops->free(old_rx);
+	path->ring_ops->free(old_tx);
+
+	new_tx_flags = path->cfg.tx_flags;
+	new_rx_flags = path->cfg.rx_flags;
+	if (enable) {
+		new_tx_flags |= RING_FLAG_E2E;
+		new_rx_flags |= RING_FLAG_E2E;
+	} else {
+		new_tx_flags &= ~RING_FLAG_E2E;
+		new_rx_flags &= ~RING_FLAG_E2E;
+	}
+
+	new_tx = path->ring_ops->alloc_tx(xd->tb->nhi, old_tx_hop,
+					  path->cfg.tx_ring_size, new_tx_flags);
+	if (!new_tx)
+		new_tx = path->ring_ops->alloc_tx(xd->tb->nhi, -1,
+						  path->cfg.tx_ring_size,
+						  new_tx_flags);
+	if (!new_tx) {
+		ret = -ENOMEM;
+		goto err_stopped;
+	}
+
+	e2e_tx_hop = enable ? new_tx->hop : 0;
+	new_rx = path->ring_ops->alloc_rx(xd->tb->nhi, old_rx_hop,
+					  path->cfg.rx_ring_size, new_rx_flags,
+					  e2e_tx_hop, path->cfg.sof_mask,
+					  path->cfg.eof_mask,
+					  path->rx_progress_use ?
+						tbv_path_rx_start_poll : NULL,
+					  path->rx_progress_use ? path : NULL);
+	if (!new_rx)
+		new_rx = path->ring_ops->alloc_rx(xd->tb->nhi, -1,
+						  path->cfg.rx_ring_size,
+						  new_rx_flags, e2e_tx_hop,
+						  path->cfg.sof_mask,
+						  path->cfg.eof_mask,
+						  path->rx_progress_use ?
+							tbv_path_rx_start_poll :
+							NULL,
+						  path->rx_progress_use ?
+							path : NULL);
+	if (!new_rx) {
+		ret = -ENOMEM;
+		goto err_free_new_tx;
+	}
+
+	ret = tbv_path_configure_rings_throttling(new_tx, new_rx);
+	if (ret)
+		goto err_free_new_rx;
+
+	if (state)
+		mutex_lock(&state->lock);
+	path->tx_ring = new_tx;
+	path->rx_ring = new_rx;
+	path->local_tx_hop = new_tx->hop;
+	path->local_rx_hop = new_rx->hop;
+	path->tx_ring_vector = new_tx->vector;
+	path->tx_ring_irq = new_tx->irq;
+	path->rx_ring_vector = new_rx->vector;
+	path->rx_ring_irq = new_rx->irq;
+	path->cfg.e2e = enable;
+	path->cfg.tx_flags = new_tx_flags;
+	path->cfg.rx_flags = new_rx_flags;
+	if (state)
+		mutex_unlock(&state->lock);
+
+	if (rx_progress)
+		WRITE_ONCE(path->rx_progress_enabled, true);
+	path->ring_ops->start(path->tx_ring);
+	path->ring_ops->start(path->rx_ring);
+	for (i = 0; i < path->rx_frame_count; i++) {
+		ret = tbv_path_post_rx_frame(&path->rx_frames[i]);
+		if (ret)
+			pr_warn_ratelimited("rail %u: post RX frame %u/%u after E2E reconfigure failed: %d\n",
+					    path->rail ? path->rail->rail_id : 0,
+					    i, path->rx_frame_count, ret);
+		else
+			posted++;
+	}
+	tbv_ring_clear_int(path->rx_ring);
+	path->rx_watch_seen = false;
+	tbv_path_queue_delayed_work(path, &path->rx_watch_work,
+				    msecs_to_jiffies(TBV_RX_WATCH_MS));
+	if (rx_progress && native_rx_recheck_ms)
+		tbv_path_rx_progress_queue(path,
+				msecs_to_jiffies(native_rx_recheck_ms), false);
+
+	pr_info("peer %u rail %u: native auto-E2E %s (tx_hop=%d rx_hop=%d)\n",
+		path->rail && path->rail->peer ? path->rail->peer->peer_id : 0,
+		path->rail ? path->rail->rail_id : 0,
+		enable ? "enabled" : "disabled",
+		path->local_tx_hop, path->local_rx_hop);
+	return posted == path->rx_frame_count ? 0 : -EIO;
+
+err_free_new_rx:
+	path->ring_ops->free(new_rx);
+err_free_new_tx:
+	path->ring_ops->free(new_tx);
+err_stopped:
+	tbv_path_free_frames_dev(path, false, dma_dev);
+	tbv_path_free_frames_dev(path, true, dma_dev);
+	tbv_path_set_state(path, TBV_PATH_STOPPED);
+	return ret;
 }
 
 int tbv_path_enable_tunnel(struct tbv_path *path, struct tb_xdomain *xd,

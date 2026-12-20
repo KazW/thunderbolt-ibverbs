@@ -930,6 +930,11 @@ struct tbv_rail_users {
 void tbv_ibdev_rail_users(struct tbv_state *state, struct tbv_rail *rail,
 			  struct tbv_rail_users *users);
 void tbv_peer_wait_rail_teardowns(struct tbv_state *state);
+bool tbv_rail_nhi_is_intel(const struct tbv_rail *rail);
+bool tbv_rail_native_e2e_advertise(const struct tbv_rail *rail);
+bool tbv_rail_native_e2e_target(const struct tbv_rail *rail, u32 remote_caps);
+bool tbv_rail_native_e2e_remote_target(const struct tbv_rail *rail,
+				       u32 remote_caps, u32 remote_path_flags);
 void tbv_path_default_config(struct tbv_path_config *cfg);
 void tbv_path_init_optional_symbols(void);
 void tbv_path_exit_optional_symbols(void);
@@ -939,6 +944,8 @@ const char *tbv_path_state_name(enum tbv_path_state state);
 int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 			 int requested_transmit_path);
 int tbv_path_start_rings(struct tbv_path *path);
+int tbv_path_reconfigure_e2e(struct tbv_path *path, struct tb_xdomain *xd,
+			     bool enable);
 int tbv_path_enable_tunnel(struct tbv_path *path, struct tb_xdomain *xd,
 			   int remote_transmit_path);
 int tbv_path_disable_tunnel(struct tbv_path *path, struct tb_xdomain *xd);

@@ -96,12 +96,51 @@ enum tbv_native_wire_cap {
 	 * restarted remote rail, so the path is reset before it is used again.
 	 */
 	TBV_NATIVE_WIRE_CAP_RAIL_DOWN = 1u << 7,
+	/*
+	 * The sender's local NHI supports and prefers hardware E2E flow
+	 * control (Intel NHI in auto mode, or explicit native_e2e=1). In auto
+	 * mode a rail enables E2E if and only if both ends advertise this bit;
+	 * AMD NHIs and older builds omit it, keeping AMD<->AMD, Intel<->AMD,
+	 * and mixed-version links at e2e=0.
+	 */
+	TBV_NATIVE_WIRE_CAP_E2E_AUTO = 1u << 8,
 };
 
 enum tbv_native_wire_path_flag {
 	TBV_NATIVE_WIRE_PATH_FRAME = 1u << 0,
 	TBV_NATIVE_WIRE_PATH_E2E = 1u << 1,
 };
+
+#define TBV_NATIVE_E2E_AUTO	(-1)
+
+static inline bool tbv_native_e2e_advertise_auto(int mode,
+						 bool local_intel_nhi)
+{
+	if (mode == 0)
+		return false;
+	if (mode > 0)
+		return true;
+	return local_intel_nhi;
+}
+
+static inline bool tbv_native_e2e_target(int mode, bool local_intel_nhi,
+					 tbv_wire_u32 remote_caps)
+{
+	if (mode >= 0)
+		return mode > 0;
+	return local_intel_nhi &&
+	       !!(remote_caps & TBV_NATIVE_WIRE_CAP_E2E_AUTO);
+}
+
+static inline bool tbv_native_e2e_remote_target(int mode, bool local_intel_nhi,
+						tbv_wire_u32 remote_caps,
+						tbv_wire_u32 remote_path_flags)
+{
+	if (remote_path_flags & TBV_NATIVE_WIRE_PATH_E2E)
+		return true;
+	return !!(remote_caps & TBV_NATIVE_WIRE_CAP_E2E_AUTO) &&
+	       tbv_native_e2e_advertise_auto(mode, local_intel_nhi);
+}
 
 struct tbv_native_wire_info {
 	tbv_wire_u16 op;

@@ -10,27 +10,25 @@
 #include <linux/thunderbolt.h>
 #include <linux/wait_bit.h>
 
+#include "../proto/native_wire.h"
 #include "tbv.h"
 #include "verbs_control.h"
-
-#define TBV_NATIVE_E2E_AUTO	(-1)
 
 static int native_e2e = TBV_NATIVE_E2E_AUTO;
 #ifdef TBV_DEV_PARAMS
 module_param(native_e2e, int, 0444);
 MODULE_PARM_DESC(native_e2e,
-		 "Native Linux data ring E2E mode: -1 auto, 0 off, 1 on");
+		 "Native Linux data ring E2E mode: -1 auto (Intel<->Intel), 0 off, 1 on");
 #endif
 
 static bool tbv_native_e2e_auto_enabled(const struct tbv_peer *peer)
 {
 	/*
-	 * E2E must be on at both ends of a path or at neither. Each end used
-	 * to decide from its own NHI vendor alone, so an Intel host linked to
-	 * an AMD host ran E2E on one side only and lost data fragments. The
-	 * software data credit scheme already provides flow control (AMD uses
-	 * it alone), so auto mode keeps E2E off everywhere; native_e2e=1
-	 * turns it on explicitly when both ends are known to support it.
+	 * E2E must be on at both ends of a path or at neither. Before HELLO
+	 * we do not know the remote NHI vendor, so auto mode starts every
+	 * rail with E2E off; once HELLO confirms both ends advertise
+	 * TBV_NATIVE_WIRE_CAP_E2E_AUTO (Intel<->Intel), native control
+	 * reconfigures the rail's rings to E2E before enabling the tunnel.
 	 */
 	return false;
 }
@@ -41,6 +39,45 @@ static bool tbv_native_e2e_enabled(const struct tbv_peer *peer)
 		return native_e2e > 0;
 
 	return tbv_native_e2e_auto_enabled(peer);
+}
+
+bool tbv_rail_nhi_is_intel(const struct tbv_rail *rail)
+{
+	struct device *dev;
+
+	if (!rail)
+		return false;
+	dev = rail->nhi;
+	if (!dev && rail->peer && rail->peer->xd) {
+		const struct tb_xdomain *xd = rail->peer->xd;
+
+		if (!READ_ONCE(xd->is_unplugged) && !READ_ONCE(xd->removing) &&
+		    xd->tb && xd->tb->nhi)
+			dev = xd->tb->nhi->dev;
+	}
+	if (!dev || !dev_is_pci(dev))
+		return false;
+	return to_pci_dev(dev)->vendor == PCI_VENDOR_ID_INTEL;
+}
+
+bool tbv_rail_native_e2e_advertise(const struct tbv_rail *rail)
+{
+	return tbv_native_e2e_advertise_auto(native_e2e,
+					     tbv_rail_nhi_is_intel(rail));
+}
+
+bool tbv_rail_native_e2e_target(const struct tbv_rail *rail, u32 remote_caps)
+{
+	return tbv_native_e2e_target(native_e2e, tbv_rail_nhi_is_intel(rail),
+				     remote_caps);
+}
+
+bool tbv_rail_native_e2e_remote_target(const struct tbv_rail *rail,
+				       u32 remote_caps, u32 remote_path_flags)
+{
+	return tbv_native_e2e_remote_target(native_e2e,
+					    tbv_rail_nhi_is_intel(rail),
+					    remote_caps, remote_path_flags);
 }
 
 struct tbv_peer *tbv_peer_get_or_create(struct tbv_state *state,

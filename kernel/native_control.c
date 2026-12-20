@@ -44,7 +44,8 @@ MODULE_PARM_DESC(credit_sync,
 		 "Advertise and use cumulative path credit returns (CREDIT_SYNC) with peers that support them; 0 keeps delta credit frames (default: 1)");
 
 static u32 tbv_native_control_caps(const struct tbv_state *state,
-				   const struct tbv_peer *peer)
+				   const struct tbv_peer *peer,
+				   const struct tbv_rail *rail)
 {
 	u32 caps = 0;
 
@@ -57,6 +58,8 @@ static u32 tbv_native_control_caps(const struct tbv_state *state,
 		caps |= TBV_NATIVE_WIRE_CAP_CREDIT_SYNC;
 	caps |= TBV_NATIVE_WIRE_CAP_MULTIHOP;
 	caps |= TBV_NATIVE_WIRE_CAP_RAIL_DOWN;
+	if (tbv_rail_native_e2e_advertise(rail))
+		caps |= TBV_NATIVE_WIRE_CAP_E2E_AUTO;
 	return caps;
 }
 
@@ -98,13 +101,13 @@ static void tbv_native_control_fill_hello(const struct tbv_state *state,
 					  struct tbv_native_wire_hello *hello)
 {
 	memset(hello, 0, sizeof(*hello));
-	hello->capabilities = tbv_native_control_caps(state, peer);
+	hello->capabilities = tbv_native_control_caps(state, peer, rail);
 	hello->rail_id = rail->rail_id;
 	hello->route = rail->key.route;
-	hello->tx_hop = rail->path.tx_ring ?
-			rail->path.tx_ring->hop : U32_MAX;
-	hello->rx_hop = rail->path.rx_ring ?
-			rail->path.rx_ring->hop : U32_MAX;
+	hello->tx_hop = rail->path.local_tx_hop >= 0 ?
+			(u32)rail->path.local_tx_hop : U32_MAX;
+	hello->rx_hop = rail->path.local_rx_hop >= 0 ?
+			(u32)rail->path.local_rx_hop : U32_MAX;
 	hello->transmit_path = rail->path.local_transmit_path >= 0 ?
 			rail->path.local_transmit_path : U32_MAX;
 	hello->tx_ring_size = rail->path.cfg.tx_ring_size;
@@ -374,11 +377,20 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 				goto out;
 			}
 
-			if (!!(remote->path_flags & TBV_NATIVE_WIRE_PATH_E2E) !=
-			    rail->path.cfg.e2e)
+			if (tbv_rail_native_e2e_remote_target(rail,
+							      remote->capabilities,
+							      remote->path_flags) !=
+			    tbv_rail_native_e2e_target(rail,
+						       remote->capabilities))
 				pr_warn_ratelimited("native rail %u: E2E mismatch (local %u, remote %u); data path will lose frames\n",
-						    rail->rail_id, rail->path.cfg.e2e,
-						    !!(remote->path_flags & TBV_NATIVE_WIRE_PATH_E2E));
+						    rail->rail_id,
+						    tbv_rail_native_e2e_target(
+							    rail,
+							    remote->capabilities),
+						    tbv_rail_native_e2e_remote_target(
+							    rail,
+							    remote->capabilities,
+							    remote->path_flags));
 			/*
 			 * A rail sends HELLO only until it is negotiated, so a
 			 * HELLO comes from a new remote rail whose credit counts
@@ -483,10 +495,23 @@ static int tbv_native_control_mark_remote_ready(struct tbv_state *state,
 		}
 
 		list_for_each_entry(rail, &peer->rails, node) {
+			bool expected_e2e;
+
 			if (rail->key.route != info->route ||
 			    rail->rail_id != remote->rail_id)
 				continue;
 
+			expected_e2e = rail->path.state ==
+				       TBV_PATH_TUNNEL_ENABLED ?
+				       rail->path.cfg.e2e :
+				       tbv_rail_native_e2e_target(
+					       rail, rail->remote_caps);
+			if (!!(remote->path_flags & TBV_NATIVE_WIRE_PATH_E2E) !=
+			    expected_e2e)
+				pr_warn_ratelimited("native rail %u: READY E2E mismatch (local %u, remote %u); data path will lose frames\n",
+						    rail->rail_id, expected_e2e,
+						    !!(remote->path_flags &
+						       TBV_NATIVE_WIRE_PATH_E2E));
 			rail->native_remote_ready = true;
 			ret = 0;
 			/*
@@ -1614,6 +1639,26 @@ static int tbv_native_control_tunnel_check_locked(struct tbv_state *state,
 	return 0;
 }
 
+static int tbv_native_control_apply_auto_e2e(struct tbv_peer *peer,
+					     struct tbv_rail *rail)
+{
+	struct tbv_state *state = peer->state;
+	bool target_e2e = false;
+	int ret;
+
+	mutex_lock(&peer->control_lock);
+	mutex_lock(&state->lock);
+	ret = tbv_native_control_tunnel_check_locked(state, rail);
+	if (!ret)
+		target_e2e = tbv_rail_native_e2e_target(rail, rail->remote_caps);
+	mutex_unlock(&state->lock);
+	if (!ret && rail->path.cfg.e2e != target_e2e)
+		ret = tbv_path_reconfigure_e2e(&rail->path, peer->xd,
+					       target_e2e);
+	mutex_unlock(&peer->control_lock);
+	return ret;
+}
+
 static int tbv_native_control_enable_tunnel_once(struct tbv_peer *peer,
 						 struct tbv_rail *rail)
 {
@@ -1692,6 +1737,22 @@ static void tbv_native_control_work(struct work_struct *work)
 		    rail->remote_transmit_path < 0) {
 			ret = -ENOTCONN;
 			rail->native_last_error = ret;
+			goto out;
+		}
+
+		ret = tbv_native_control_apply_auto_e2e(peer, rail);
+		if (ret) {
+			rail->native_last_error = ret;
+			if (ret == -ESHUTDOWN)
+				goto out;
+			attempt = ++rail->native_tunnel_attempts;
+			if (attempt < TBV_NATIVE_TUNNEL_RETRIES) {
+				retry = true;
+			} else {
+				pr_warn("native auto-E2E route=0x%llx rail=0x%x failed after %u attempts: %d\n",
+					rail->key.route, rail->rail_id,
+					attempt, ret);
+			}
 			goto out;
 		}
 
