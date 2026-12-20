@@ -9487,11 +9487,19 @@ static int tbv_post_send_impl(struct ib_qp *qp, const struct ib_send_wr *wr,
 {
 	struct tbv_qp *tqp = container_of(qp, struct tbv_qp, base);
 	const struct ib_send_wr *cur;
+	const struct ib_send_wr *next;
 	int ret;
 	if (tbv_dmabuf_verbs_enabled())
 		mutex_lock(&tqp->post_lock);
 
-	for (cur = wr; cur; cur = cur->next) {
+	/*
+	 * Snapshot cur->next before posting cur: once tbv_post_send_one()
+	 * publishes the WR, its completion can run on another CPU before
+	 * tbv_post_send_one() returns, letting the ULP free or recycle cur
+	 * into another chain (e.g. svcrdma's send_ctxt / rw_ctxt pools).
+	 */
+	for (cur = wr; cur; cur = next) {
+		next = cur->next;
 		ret = tbv_post_send_one(tqp, cur);
 		if (ret) {
 			if (bad_wr)
@@ -9573,15 +9581,23 @@ static int tbv_post_recv_impl(struct ib_qp *qp, const struct ib_recv_wr *wr,
 	struct tbv_qp *tqp = container_of(qp, struct tbv_qp, base);
 	unsigned long flags;
 	const struct ib_recv_wr *cur;
+	const struct ib_recv_wr *next;
 	u32 posted = 0;
 	bool flush = false;
 	u32 gen = 0;
 	int ret;
 
-	for (cur = wr; cur; cur = cur->next) {
+	/*
+	 * Snapshot cur->next before queuing cur: dropping tqp->lock exposes
+	 * the WQE to RX immediately, so the ULP may complete and free or
+	 * recycle cur before the next loop iteration.
+	 */
+	for (cur = wr; cur; cur = next) {
 		const struct ib_sge *sge = NULL;
 		bool in_err = (READ_ONCE(tqp->state) == IB_QPS_ERR);
 		bool sge_validated = false;
+
+		next = cur->next;
 
 retry_wr:
 		if (!in_err && !sge_validated) {
