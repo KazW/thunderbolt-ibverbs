@@ -2487,9 +2487,45 @@ const char *tbv_path_state_name(enum tbv_path_state state)
 	}
 }
 
+int tbv_path_prepare_deferred_rings(struct tbv_path *path,
+				    struct tb_xdomain *xd,
+				    int requested_transmit_path)
+{
+	int transmit_path;
+
+	if (path->state != TBV_PATH_NEW && path->state != TBV_PATH_STOPPED)
+		return -EBUSY;
+	if (!xd)
+		return -EINVAL;
+	if (requested_transmit_path < 0)
+		requested_transmit_path = path->cfg.transmit_path;
+	if (path->local_transmit_path >= 0)
+		return 0;
+
+	transmit_path = tb_xdomain_alloc_out_hopid(xd, requested_transmit_path);
+	if (transmit_path < 0)
+		return transmit_path;
+
+	path->local_transmit_path = transmit_path;
+	return 0;
+}
+
+void tbv_path_apply_e2e_config(struct tbv_path *path, bool enable)
+{
+	path->cfg.e2e = enable;
+	if (enable) {
+		path->cfg.tx_flags |= RING_FLAG_E2E;
+		path->cfg.rx_flags |= RING_FLAG_E2E;
+	} else {
+		path->cfg.tx_flags &= ~RING_FLAG_E2E;
+		path->cfg.rx_flags &= ~RING_FLAG_E2E;
+	}
+}
+
 int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 			 int requested_transmit_path)
 {
+	bool out_hop_allocated = false;
 	int e2e_tx_hop = 0;
 	int transmit_path;
 	int tx_hop;
@@ -2524,7 +2560,7 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 	path->tx_ring_vector = path->tx_ring->vector;
 	path->tx_ring_irq = path->tx_ring->irq;
 
-	if (xd) {
+	if (xd && path->local_transmit_path < 0) {
 		transmit_path = tb_xdomain_alloc_out_hopid(xd,
 							   requested_transmit_path);
 		if (transmit_path < 0) {
@@ -2532,6 +2568,7 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 			goto err_tx_ring;
 		}
 		path->local_transmit_path = transmit_path;
+		out_hop_allocated = true;
 	}
 	path->local_tx_hop = path->tx_ring->hop;
 
@@ -2595,7 +2632,7 @@ err_rx_ring:
 	path->rx_ring = NULL;
 	path->local_rx_hop = -1;
 err_out_hop:
-	if (xd && path->local_transmit_path >= 0) {
+	if (xd && out_hop_allocated && path->local_transmit_path >= 0) {
 		tb_xdomain_release_out_hopid(xd, path->local_transmit_path);
 		path->local_transmit_path = -1;
 	}

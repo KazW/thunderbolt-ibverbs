@@ -6,13 +6,15 @@ from smoke_support import ROOT, functions, run_c
 
 peer_c = (ROOT / 'kernel/peer.c').read_text()
 path_c = (ROOT / 'kernel/path.c').read_text()
+service_c = (ROOT / 'kernel/service.c').read_text()
 native_control_c = (ROOT / 'kernel/native_control.c').read_text()
+ibdev_c = (ROOT / 'kernel/ibdev.c').read_text()
 
-# Source-level ordering checks.
+# Source-level ordering & atomic-context checks.
 native_work = functions(native_control_c, ('tbv_native_control_work',))
 assert native_work.index('tbv_native_control_apply_auto_e2e(peer, rail)') < \
     native_work.index('tbv_native_control_enable_tunnel_once(peer, rail)'), \
-    'native_control.c: auto-E2E must reconfigure rings before enabling tunnel'
+    'native_control.c: auto-E2E must prepare/reconfigure rings before enabling tunnel'
 caps_fn = functions(native_control_c, ('tbv_native_control_caps',))
 assert 'TBV_NATIVE_WIRE_CAP_E2E_AUTO' in caps_fn and \
     'tbv_rail_native_e2e_advertise(rail)' in caps_fn, \
@@ -21,19 +23,33 @@ fill_hello = functions(native_control_c, ('tbv_native_control_fill_hello',))
 assert 'rail->path.local_tx_hop' in fill_hello and \
     'rail->path.local_rx_hop' in fill_hello, \
     'native_control.c: fill_hello must read local_tx_hop/local_rx_hop without dereferencing rings'
+probe_fn = functions(service_c, ('tbv_service_probe',))
+assert 'tbv_rail_native_e2e_defer_rings(rail)' in probe_fn and \
+    'tbv_path_prepare_deferred_rings(&rail->path, xd,' in probe_fn, \
+    'service.c: Intel auto-E2E rails must defer ring allocation until after HELLO'
+post_gsi = functions(ibdev_c, ('tbv_post_gsi_send',))
+assert 'mutex_lock' not in post_gsi and 'GFP_KERNEL' not in post_gsi and \
+    'GFP_ATOMIC' in post_gsi and 'queue_work(tqp->owner->workqueue, &ctx->work)' in post_gsi, \
+    'ibdev.c: tbv_post_gsi_send() must never sleep (no mutex_lock / GFP_KERNEL)'
 
 peer_funcs = functions(peer_c, (
     'tbv_rail_nhi_is_intel',
+    'tbv_rail_native_e2e_defer_rings',
     'tbv_rail_native_e2e_advertise',
     'tbv_rail_native_e2e_target',
     'tbv_rail_native_e2e_remote_target',
 ))
 path_funcs = functions(path_c, (
+    'tbv_path_prepare_deferred_rings',
+    'tbv_path_apply_e2e_config',
     'tbv_path_reconfigure_e2e',
 ))
 ctrl_funcs = functions(native_control_c, (
     'tbv_native_control_tunnel_check_locked',
     'tbv_native_control_apply_auto_e2e',
+))
+gsi_funcs = functions(ibdev_c, (
+    'tbv_gsi_send_work',
 ))
 
 shim = r'''
@@ -62,9 +78,12 @@ typedef uint64_t u64;
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define container_of(ptr, type, member) \
+	((type *)((char *)(ptr) - offsetof(type, member)))
 #define pr_info(...) do {} while (0)
 #define pr_warn_ratelimited(...) do {} while (0)
 #define msecs_to_jiffies(ms) (ms)
+#define kfree(p) free(p)
 
 struct mutex { int held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
@@ -125,6 +144,7 @@ enum tbv_path_state {
 };
 
 struct tbv_path_config {
+	int transmit_path;
 	u32 tx_ring_size;
 	u32 rx_ring_size;
 	unsigned int tx_flags;
@@ -206,6 +226,9 @@ static int g_rx_progress_queue_count;
 static int g_rx_watch_queue_count;
 static int g_post_rx_count;
 static int g_free_frames_dev_count;
+static int g_deferred_alloc_rings_count;
+static int g_deferred_start_rings_count;
+static int g_out_hopid_alloc_count;
 static int g_reject_exact_tx_hop = -1;
 static int g_reject_exact_rx_hop = -1;
 static bool g_fail_next_alloc_tx;
@@ -228,6 +251,9 @@ static void reset_counters(void)
 	g_rx_watch_queue_count = 0;
 	g_post_rx_count = 0;
 	g_free_frames_dev_count = 0;
+	g_deferred_alloc_rings_count = 0;
+	g_deferred_start_rings_count = 0;
+	g_out_hopid_alloc_count = 0;
 	g_reject_exact_tx_hop = -1;
 	g_reject_exact_rx_hop = -1;
 	g_fail_next_alloc_tx = false;
@@ -418,6 +444,119 @@ static const struct tbv_ring_ops tbv_hw_ring_ops = {
 	.stop = fake_stop,
 	.dma_device = fake_dma_device,
 };
+
+static int tb_xdomain_alloc_out_hopid(struct tb_xdomain *xd, int requested)
+{
+	(void)xd;
+	g_out_hopid_alloc_count++;
+	return requested >= 0 ? requested : 11;
+}
+
+static int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
+				int requested_transmit_path)
+{
+	(void)requested_transmit_path;
+	assert(path->state == TBV_PATH_NEW);
+	assert(path->local_transmit_path >= 0);
+	assert(xd && xd->tb && xd->tb->nhi);
+	g_deferred_alloc_rings_count++;
+	path->tx_ring = fake_alloc_tx(xd->tb->nhi, 1, path->cfg.tx_ring_size,
+				      path->cfg.tx_flags);
+	path->rx_ring = fake_alloc_rx(xd->tb->nhi, 2, path->cfg.rx_ring_size,
+				      path->cfg.rx_flags,
+				      path->cfg.e2e ? path->tx_ring->hop : 0,
+				      0, 0, tbv_path_rx_start_poll, path);
+	path->local_tx_hop = path->tx_ring->hop;
+	path->local_rx_hop = path->rx_ring->hop;
+	path->state = TBV_PATH_RING_ALLOCATED;
+	return 0;
+}
+
+static int tbv_path_start_rings(struct tbv_path *path)
+{
+	assert(path->state == TBV_PATH_RING_ALLOCATED);
+	g_deferred_start_rings_count++;
+	fake_start(path->tx_ring);
+	fake_start(path->rx_ring);
+	path->state = TBV_PATH_RING_STARTED;
+	return 0;
+}
+
+/* Minimal GSI send work stubs to exercise production tbv_gsi_send_work(). */
+struct work_struct { int unused; };
+struct ib_device { int unused; };
+struct tbv_ibdev { struct ib_device base; };
+struct ib_qp { struct ib_device *device; };
+struct ib_cqe { int unused; };
+union ib_gid { u8 raw[16]; };
+struct tbv_qp {
+	struct ib_qp base;
+	struct tbv_state *owner;
+	bool closing;
+};
+struct tbv_gsi_send_ctx {
+	struct work_struct work;
+	struct tbv_qp *tqp;
+	struct ib_cqe *wr_cqe;
+	u8 *frame;
+	u32 packet_len;
+	union ib_gid dgid;
+};
+
+static struct tbv_path *g_gsi_selected_path;
+static int g_gsi_send_owned_ret;
+static int g_gsi_done_called;
+static int g_gsi_done_status;
+static int g_gsi_path_refs_released;
+static int g_gsi_path_send_called;
+
+static bool tbv_dgid_is_local(struct tbv_ibdev *dev, const union ib_gid *dgid)
+{
+	(void)dev;
+	(void)dgid;
+	return false;
+}
+
+static struct tbv_path *tbv_select_gsi_path_locked(struct tbv_qp *tqp,
+						   const union ib_gid *dgid,
+						   bool local)
+{
+	(void)dgid;
+	(void)local;
+	assert(tqp->owner->lock.held);
+	return g_gsi_selected_path;
+}
+
+static void tbv_gsi_send_done(void *ctx, int status)
+{
+	struct tbv_gsi_send_ctx *send = ctx;
+
+	g_gsi_done_called++;
+	g_gsi_done_status = status;
+	free(send);
+}
+
+static int tbv_path_send_owned(struct tbv_path *path, void *data, u32 len,
+			       unsigned int flags,
+			       void (*done)(void *, int), void *done_ctx)
+{
+	(void)path;
+	(void)len;
+	(void)flags;
+	g_gsi_path_send_called++;
+	/* Matches production tbv_path_send_owned(): always owns/frees data. */
+	free(data);
+	if (g_gsi_send_owned_ret)
+		return g_gsi_send_owned_ret;
+	done(done_ctx, 0);
+	return 0;
+}
+
+static void tbv_release_path_refs(struct tbv_path **paths, int count)
+{
+	(void)paths;
+	g_gsi_path_refs_released += count;
+}
 '''
 
 tests = r'''
@@ -666,6 +805,164 @@ static void test_intel_upgrade_and_amd_noop(void)
 	cleanup_rail(&rail);
 }
 
+static void test_deferred_ring_alloc_after_hello(void)
+{
+	struct pci_dev intel = { .dev = { .is_pci = true }, .vendor = PCI_VENDOR_ID_INTEL };
+	struct pci_dev amd = { .dev = { .is_pci = true }, .vendor = PCI_VENDOR_ID_AMD };
+	struct tbv_state state;
+	struct tbv_peer peer;
+	struct tbv_rail rail;
+	struct tb_xdomain xd;
+	struct tb tb;
+	struct tb_nhi nhi;
+
+	/* Only Intel in AUTO mode defers ring allocation until after HELLO. */
+	memset(&rail, 0, sizeof(rail));
+	rail.nhi = &intel.dev;
+	native_e2e = TBV_NATIVE_E2E_AUTO;
+	assert(tbv_rail_native_e2e_defer_rings(&rail));
+	native_e2e = 0;
+	assert(!tbv_rail_native_e2e_defer_rings(&rail));
+	native_e2e = 1;
+	assert(!tbv_rail_native_e2e_defer_rings(&rail));
+	native_e2e = TBV_NATIVE_E2E_AUTO;
+	rail.nhi = &amd.dev;
+	assert(!tbv_rail_native_e2e_defer_rings(&rail));
+
+	/* Intel<->Intel deferred alloc: allocates & starts ONCE with e2e=1, 0 stop/free. */
+	memset(&state, 0, sizeof(state));
+	memset(&peer, 0, sizeof(peer));
+	memset(&rail, 0, sizeof(rail));
+	memset(&xd, 0, sizeof(xd));
+	memset(&tb, 0, sizeof(tb));
+	memset(&nhi, 0, sizeof(nhi));
+	reset_counters();
+	g_state_for_lock_check = &state;
+	nhi.dev = &intel.dev;
+	tb.nhi = &nhi;
+	xd.tb = &tb;
+	peer.state = &state;
+	peer.xd = &xd;
+	rail.peer = &peer;
+	rail.nhi = &intel.dev;
+	rail.native_negotiated = true;
+	rail.remote_caps = TBV_NATIVE_WIRE_CAP_E2E_AUTO;
+	rail.path.rail = &rail;
+	rail.path.ring_ops = &tbv_hw_ring_ops;
+	rail.path.state = TBV_PATH_NEW;
+	rail.path.cfg.transmit_path = -1;
+	rail.path.cfg.tx_ring_size = 256;
+	rail.path.cfg.rx_ring_size = 256;
+	rail.path.cfg.tx_flags = RING_FLAG_FRAME;
+	rail.path.cfg.rx_flags = RING_FLAG_FRAME;
+	rail.path.local_transmit_path = -1;
+	rail.path.local_tx_hop = -1;
+	rail.path.local_rx_hop = -1;
+
+	assert(tbv_path_prepare_deferred_rings(&rail.path, &xd, -1) == 0);
+	assert(g_out_hopid_alloc_count == 1 && rail.path.local_transmit_path == 11);
+	assert(rail.path.tx_ring == NULL && rail.path.rx_ring == NULL);
+	assert(tbv_native_control_apply_auto_e2e(&peer, &rail) == 0);
+	assert(rail.path.state == TBV_PATH_RING_STARTED);
+	assert(rail.path.cfg.e2e == true);
+	assert((rail.path.tx_ring->flags & RING_FLAG_E2E) != 0);
+	assert((rail.path.rx_ring->flags & RING_FLAG_E2E) != 0);
+	assert(rail.path.rx_ring->e2e_tx_hop == rail.path.tx_ring->hop);
+	assert(g_deferred_alloc_rings_count == 1 && g_deferred_start_rings_count == 1);
+	assert(g_stop_count == 0 && g_free_count == 0);
+	cleanup_rail(&rail);
+
+	/* Intel<->AMD deferred alloc: allocates & starts ONCE with e2e=0, 0 stop/free. */
+	memset(&state, 0, sizeof(state));
+	memset(&peer, 0, sizeof(peer));
+	memset(&rail, 0, sizeof(rail));
+	reset_counters();
+	g_state_for_lock_check = &state;
+	peer.state = &state;
+	peer.xd = &xd;
+	rail.peer = &peer;
+	rail.nhi = &intel.dev;
+	rail.native_negotiated = true;
+	rail.remote_caps = 0;
+	rail.path.rail = &rail;
+	rail.path.ring_ops = &tbv_hw_ring_ops;
+	rail.path.state = TBV_PATH_NEW;
+	rail.path.cfg.transmit_path = -1;
+	rail.path.cfg.tx_ring_size = 256;
+	rail.path.cfg.rx_ring_size = 256;
+	rail.path.cfg.tx_flags = RING_FLAG_FRAME;
+	rail.path.cfg.rx_flags = RING_FLAG_FRAME;
+	rail.path.local_transmit_path = -1;
+	assert(tbv_path_prepare_deferred_rings(&rail.path, &xd, -1) == 0);
+	assert(tbv_native_control_apply_auto_e2e(&peer, &rail) == 0);
+	assert(rail.path.state == TBV_PATH_RING_STARTED);
+	assert(rail.path.cfg.e2e == false);
+	assert((rail.path.tx_ring->flags & RING_FLAG_E2E) == 0);
+	assert(rail.path.rx_ring->e2e_tx_hop == 0);
+	assert(g_deferred_alloc_rings_count == 1 && g_deferred_start_rings_count == 1);
+	assert(g_stop_count == 0 && g_free_count == 0);
+	cleanup_rail(&rail);
+}
+
+static void test_gsi_send_work_non_sleeping_paths(void)
+{
+	struct tbv_state state = { 0 };
+	struct tbv_ibdev dev = { 0 };
+	struct tbv_qp tqp = { .base = { .device = &dev.base }, .owner = &state };
+	struct tbv_path fake_path = { 0 };
+	struct tbv_gsi_send_ctx *ctx;
+
+	/* (a) Happy path: selects path under state->lock, sends, releases ref. */
+	g_gsi_selected_path = &fake_path;
+	g_gsi_send_owned_ret = 0;
+	g_gsi_done_called = 0;
+	g_gsi_path_refs_released = 0;
+	g_gsi_path_send_called = 0;
+	ctx = calloc(1, sizeof(*ctx));
+	ctx->tqp = &tqp;
+	ctx->frame = malloc(64);
+	ctx->packet_len = 64;
+	tbv_gsi_send_work(&ctx->work);
+	assert(g_gsi_path_send_called == 1 && g_gsi_path_refs_released == 1);
+	assert(g_gsi_done_called == 1 && g_gsi_done_status == 0);
+	assert(!state.lock.held);
+
+	/* (b) No path: frees frame and completes with -ENOTCONN. */
+	g_gsi_selected_path = NULL;
+	g_gsi_done_called = 0;
+	ctx = calloc(1, sizeof(*ctx));
+	ctx->tqp = &tqp;
+	ctx->frame = malloc(64);
+	ctx->packet_len = 64;
+	tbv_gsi_send_work(&ctx->work);
+	assert(g_gsi_done_called == 1 && g_gsi_done_status == -ENOTCONN);
+
+	/* (c) tbv_path_send_owned failure: no double-free, completes with error. */
+	g_gsi_selected_path = &fake_path;
+	g_gsi_send_owned_ret = -EAGAIN;
+	g_gsi_done_called = 0;
+	g_gsi_path_refs_released = 0;
+	ctx = calloc(1, sizeof(*ctx));
+	ctx->tqp = &tqp;
+	ctx->frame = malloc(64);
+	ctx->packet_len = 64;
+	tbv_gsi_send_work(&ctx->work);
+	assert(g_gsi_path_refs_released == 1);
+	assert(g_gsi_done_called == 1 && g_gsi_done_status == -EAGAIN);
+
+	/* (d) Closing QP: frees frame and completes with -ECANCELED without sending. */
+	tqp.closing = true;
+	g_gsi_done_called = 0;
+	g_gsi_path_send_called = 0;
+	ctx = calloc(1, sizeof(*ctx));
+	ctx->tqp = &tqp;
+	ctx->frame = malloc(64);
+	ctx->packet_len = 64;
+	tbv_gsi_send_work(&ctx->work);
+	assert(g_gsi_path_send_called == 0);
+	assert(g_gsi_done_called == 1 && g_gsi_done_status == -ECANCELED);
+}
+
 static void test_downgrade_fallback_oom_and_shutdown(void)
 {
 	struct pci_dev intel = { .dev = { .is_pci = true }, .vendor = PCI_VENDOR_ID_INTEL };
@@ -734,11 +1031,13 @@ int main(void)
 {
 	test_wire_roundtrip_and_truth_table();
 	test_vendor_detection();
+	test_deferred_ring_alloc_after_hello();
 	test_intel_upgrade_and_amd_noop();
 	test_downgrade_fallback_oom_and_shutdown();
-	puts("intel auto-e2e: PASS (wire cap, full mode/vendor truth table, Intel<->Intel ring upgrade, AMD/mixed no-op, tunnel_kept downgrade, hop fallback, OOM cleanup, shutdown guard)");
+	test_gsi_send_work_non_sleeping_paths();
+	puts("intel auto-e2e: PASS (wire cap, full mode/vendor truth table, deferred Intel ring alloc, AMD/mixed no-op, tunnel_kept downgrade, hop fallback, OOM cleanup, shutdown guard, non-sleeping GSI send work)");
 	return 0;
 }
 '''
 
-run_c('intel-auto-e2e', '\n'.join((shim, peer_funcs, path_funcs, ctrl_funcs, tests)))
+run_c('intel-auto-e2e', '\n'.join((shim, peer_funcs, path_funcs, ctrl_funcs, gsi_funcs, tests)))

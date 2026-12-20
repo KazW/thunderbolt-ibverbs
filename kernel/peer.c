@@ -60,6 +60,12 @@ bool tbv_rail_nhi_is_intel(const struct tbv_rail *rail)
 	return to_pci_dev(dev)->vendor == PCI_VENDOR_ID_INTEL;
 }
 
+bool tbv_rail_native_e2e_defer_rings(const struct tbv_rail *rail)
+{
+	return native_e2e == TBV_NATIVE_E2E_AUTO &&
+	       tbv_rail_nhi_is_intel(rail);
+}
+
 bool tbv_rail_native_e2e_advertise(const struct tbv_rail *rail)
 {
 	return tbv_native_e2e_advertise_auto(native_e2e,

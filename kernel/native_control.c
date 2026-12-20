@@ -1478,7 +1478,9 @@ static int tbv_native_control_exchange_once(struct tbv_state *state,
 	struct tbv_native_wire_info info;
 	int ret;
 
-	if (rail->path.state != TBV_PATH_RING_STARTED)
+	if (rail->path.state != TBV_PATH_RING_STARTED &&
+	    !(rail->path.state == TBV_PATH_NEW &&
+	      rail->path.local_transmit_path >= 0))
 		return -EINVAL;
 
 	/*
@@ -1644,17 +1646,32 @@ static int tbv_native_control_apply_auto_e2e(struct tbv_peer *peer,
 {
 	struct tbv_state *state = peer->state;
 	bool target_e2e = false;
+	bool deferred_alloc = false;
 	int ret;
 
 	mutex_lock(&peer->control_lock);
 	mutex_lock(&state->lock);
 	ret = tbv_native_control_tunnel_check_locked(state, rail);
-	if (!ret)
+	if (!ret) {
 		target_e2e = tbv_rail_native_e2e_target(rail, rail->remote_caps);
+		deferred_alloc = rail->path.state == TBV_PATH_NEW;
+	}
 	mutex_unlock(&state->lock);
-	if (!ret && rail->path.cfg.e2e != target_e2e)
+	if (!ret && deferred_alloc) {
+		tbv_path_apply_e2e_config(&rail->path, target_e2e);
+		ret = tbv_path_alloc_rings(&rail->path, peer->xd, -1);
+		if (!ret)
+			ret = tbv_path_start_rings(&rail->path);
+		if (!ret)
+			pr_info("peer %u rail %u: native auto-E2E %s (deferred alloc, tx_hop=%d rx_hop=%d)\n",
+				peer->peer_id, rail->rail_id,
+				target_e2e ? "enabled" : "disabled",
+				rail->path.local_tx_hop,
+				rail->path.local_rx_hop);
+	} else if (!ret && rail->path.cfg.e2e != target_e2e) {
 		ret = tbv_path_reconfigure_e2e(&rail->path, peer->xd,
 					       target_e2e);
+	}
 	mutex_unlock(&peer->control_lock);
 	return ret;
 }
@@ -1711,7 +1728,9 @@ static void tbv_native_control_work(struct work_struct *work)
 		return;
 
 	if (rail->path.state != TBV_PATH_RING_STARTED &&
-	    rail->path.state != TBV_PATH_TUNNEL_ENABLED)
+	    rail->path.state != TBV_PATH_TUNNEL_ENABLED &&
+	    !(rail->path.state == TBV_PATH_NEW &&
+	      rail->path.local_transmit_path >= 0))
 		return;
 
 	if (state->negotiate_native && !rail->native_negotiated) {
@@ -1732,7 +1751,8 @@ static void tbv_native_control_work(struct work_struct *work)
 	}
 
 	if (state->enable_tunnels &&
-	    rail->path.state == TBV_PATH_RING_STARTED) {
+	    (rail->path.state == TBV_PATH_RING_STARTED ||
+	     rail->path.state == TBV_PATH_NEW)) {
 		if (!rail->native_negotiated ||
 		    rail->remote_transmit_path < 0) {
 			ret = -ENOTCONN;

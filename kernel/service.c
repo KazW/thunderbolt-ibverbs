@@ -268,34 +268,49 @@ static int tbv_service_probe(struct tb_service *svc,
 	rail->link_width = xd->link_width;
 
 	if (tbv_service_state->allocate_rings) {
-		ret = tbv_path_alloc_rings(&rail->path, xd, -1);
-		if (ret)
-			goto err_remove_rail;
-
-		if (!rail->path.tx_ring || !rail->path.rx_ring) {
-			ret = -EIO;
-			goto err_remove_rail;
-		}
-
-		pr_debug("allocated rings service id=%d native_lane=%u tx_hop=%d rx_hop=%d out_hop=%d\n",
-			svc->id, native_lane,
-			rail->path.tx_ring->hop,
-			rail->path.rx_ring->hop,
-			rail->path.local_transmit_path);
-
-		if (tbv_service_state->start_rings) {
-			ret = tbv_path_start_rings(&rail->path);
+		if (tbv_service_state->start_rings &&
+		    tbv_service_state->negotiate_native &&
+		    !tbv_dmabuf_verbs_enabled() &&
+		    tbv_rail_native_e2e_defer_rings(rail)) {
+			ret = tbv_path_prepare_deferred_rings(&rail->path, xd,
+							      -1);
 			if (ret)
 				goto err_remove_rail;
 
-			pr_debug("started rings service id=%d native_lane=%u tx_hop=%d rx_hop=%d\n",
-				svc->id, native_lane,
-				rail->path.tx_ring->hop,
-				rail->path.rx_ring->hop);
+			pr_debug("deferred ring allocation service id=%d native_lane=%u out_hop=%d\n",
+				 svc->id, native_lane,
+				 rail->path.local_transmit_path);
+			tbv_native_control_queue_rail(tbv_service_state, rail);
+		} else {
+			ret = tbv_path_alloc_rings(&rail->path, xd, -1);
+			if (ret)
+				goto err_remove_rail;
 
-			if (tbv_service_state->negotiate_native)
-				tbv_native_control_queue_rail(tbv_service_state,
-							      rail);
+			if (!rail->path.tx_ring || !rail->path.rx_ring) {
+				ret = -EIO;
+				goto err_remove_rail;
+			}
+
+			pr_debug("allocated rings service id=%d native_lane=%u tx_hop=%d rx_hop=%d out_hop=%d\n",
+				 svc->id, native_lane,
+				 rail->path.tx_ring->hop,
+				 rail->path.rx_ring->hop,
+				 rail->path.local_transmit_path);
+
+			if (tbv_service_state->start_rings) {
+				ret = tbv_path_start_rings(&rail->path);
+				if (ret)
+					goto err_remove_rail;
+
+				pr_debug("started rings service id=%d native_lane=%u tx_hop=%d rx_hop=%d\n",
+					 svc->id, native_lane,
+					 rail->path.tx_ring->hop,
+					 rail->path.rx_ring->hop);
+
+				if (tbv_service_state->negotiate_native)
+					tbv_native_control_queue_rail(
+						tbv_service_state, rail);
+			}
 		}
 	}
 
